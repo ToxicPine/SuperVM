@@ -1,0 +1,186 @@
+From b18534462adbba9e7951649216e99a9a42210bdc Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:36:07 +0000
+Subject: [PATCH] Authenticate and negotiate host control hello
+
+---
+ snix/Cargo.lock                          |   2 +
+ snix/Cargo.nix                           |   9 ++
+ snix/cli/nix-daemon/Cargo.toml           |   2 +
+ snix/cli/nix-daemon/src/control_hello.rs | 101 +++++++++++++++++++++++
+ snix/cli/nix-daemon/src/main.rs          |   3 +-
+ 5 files changed, 116 insertions(+), 1 deletion(-)
+ create mode 100644 snix/cli/nix-daemon/src/control_hello.rs
+
+diff --git a/snix/Cargo.lock b/snix/Cargo.lock
+index ab0b95898..f691c53fe 100644
+--- a/snix/Cargo.lock
++++ b/snix/Cargo.lock
+@@ -5487,6 +5487,8 @@ dependencies = [
+  "mimalloc",
+  "nix-compat",
+  "nix-daemon",
++ "serde",
++ "serde_json",
+  "snix-build",
+  "snix-castore",
+  "snix-cli",
+diff --git a/snix/Cargo.nix b/snix/Cargo.nix
+index a9b8ea378..98ca2f3ae 100644
+--- a/snix/Cargo.nix
++++ b/snix/Cargo.nix
+@@ -24427,6 +24427,15 @@ rec {
+             name = "nix-daemon";
+             packageId = "nix-daemon";
+           }
++          {
++            name = "serde";
++            packageId = "serde";
++            features = [ "derive" ];
++          }
++          {
++            name = "serde_json";
++            packageId = "serde_json";
++          }
+           {
+             name = "snix-build";
+             packageId = "snix-build";
+diff --git a/snix/cli/nix-daemon/Cargo.toml b/snix/cli/nix-daemon/Cargo.toml
+index a77584267..88825402d 100644
+--- a/snix/cli/nix-daemon/Cargo.toml
++++ b/snix/cli/nix-daemon/Cargo.toml
+@@ -13,6 +13,8 @@ clap = { workspace = true, features = ["derive", "env"] }
+ mimalloc.workspace = true
+ nix-compat.path = "../../nix-compat"
+ nix-daemon.path = "../../nix-daemon"
++serde = { workspace = true, features = ["derive"] }
++serde_json.workspace = true
+ snix-build.path = "../../build/"
+ snix-castore.path = "../../castore"
+ snix-cli = { path = "../base", features = ["listener"] }
+diff --git a/snix/cli/nix-daemon/src/control_hello.rs b/snix/cli/nix-daemon/src/control_hello.rs
+new file mode 100644
+index 000000000..af447ca71
+--- /dev/null
++++ b/snix/cli/nix-daemon/src/control_hello.rs
+@@ -0,0 +1,101 @@
++use super::control_frame::{read_frame, write_frame};
++use std::{io, time::Duration};
++use tokio::{net::UnixStream, time::timeout};
++
++#[derive(serde::Deserialize)]
++#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
++enum Hello {
++    Hello { version: u32 },
++}
++
++/// Authenticate before reading the first frame. The caller closes the
++/// connection on error; success permits registration, not guest access.
++async fn authenticate_hello(
++    socket: &mut UnixStream,
++    allowed_uid: u32,
++    deadline: Duration,
++) -> io::Result<()> {
++    if socket.peer_cred()?.uid() != allowed_uid {
++        return Err(io::Error::new(
++            io::ErrorKind::PermissionDenied,
++            "control peer denied",
++        ));
++    }
++    timeout(deadline, async {
++        let body = read_frame(socket).await?;
++        let Hello::Hello { version } = serde_json::from_str(&body)
++            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
++        if version != 1 {
++            write_frame(socket, r#"{"op":"error","code":"unsupported_version"}"#).await?;
++            return Err(io::Error::new(
++                io::ErrorKind::Unsupported,
++                "control protocol version",
++            ));
++        }
++        write_frame(socket, r#"{"op":"hello","version":1}"#).await
++    })
++    .await
++    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control hello deadline"))?
++}
++
++#[tokio::test]
++async fn authenticates_unix_peer_and_negotiates_v1() {
++    let (mut client, mut server) = UnixStream::pair().unwrap();
++    let uid = server.peer_cred().unwrap().uid();
++    let hello = r#"{"op":"hello","version":1}"#;
++    write_frame(&mut client, hello).await.unwrap();
++    authenticate_hello(&mut server, uid, Duration::from_secs(1))
++        .await
++        .unwrap();
++    assert_eq!(read_frame(&mut client).await.unwrap(), hello);
++}
++
++#[tokio::test]
++async fn refuses_wrong_peer_and_invalid_hello() {
++    let (mut client, mut server) = UnixStream::pair().unwrap();
++    let uid = server.peer_cred().unwrap().uid();
++    assert_eq!(
++        authenticate_hello(&mut server, uid ^ 1, Duration::from_secs(1))
++            .await
++            .unwrap_err()
++            .kind(),
++        io::ErrorKind::PermissionDenied
++    );
++    write_frame(&mut client, r#"{"op":"hello","version":2}"#)
++        .await
++        .unwrap();
++    assert_eq!(
++        authenticate_hello(&mut server, uid, Duration::from_secs(1))
++            .await
++            .unwrap_err()
++            .kind(),
++        io::ErrorKind::Unsupported
++    );
++    assert_eq!(
++        read_frame(&mut client).await.unwrap(),
++        r#"{"op":"error","code":"unsupported_version"}"#
++    );
++    for body in [
++        r#"{"op":"hello","version":1,"version":1}"#,
++        r#"{"op":"hello","version":1,"extra":0}"#,
++        r#"{"op":"hello","version":1} {}"#,
++        r#"{"op":"register","version":1}"#,
++    ] {
++        assert!(serde_json::from_str::<Hello>(body).is_err(), "{body}");
++    }
++}
++
++#[tokio::test]
++async fn incomplete_hello_expires() {
++    use tokio::io::AsyncWriteExt;
++    let (mut client, mut server) = UnixStream::pair().unwrap();
++    let uid = server.peer_cred().unwrap().uid();
++    client.write_all(&[0]).await.unwrap();
++    assert_eq!(
++        authenticate_hello(&mut server, uid, Duration::from_millis(10))
++            .await
++            .unwrap_err()
++            .kind(),
++        io::ErrorKind::TimedOut
++    );
++}
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index 36ef5b9d8..b1b9eb94b 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -1,9 +1,10 @@
+ #[cfg(test)]
+ mod control_frame;
+ #[cfg(test)]
++mod control_hello;
++#[cfg(test)]
+ mod control_leases;
+ 
+-
+ use clap::Parser;
+ use mimalloc::MiMalloc;
+ use nix_compat::{
+-- 
+2.54.0
+
