@@ -156,10 +156,18 @@ a known barrier does not prove the pre-seal invariant.
 
 For the manual x86 seal-only recipe, add crosvm's `--suspended-vcpus`
 flag and keep its log visible. Before anyone resumes it, run
-`bash tests/native-seal-transition.sh PID SOCKET SEALED_KIB UNSELECTED_KIB NEW_EVIDENCE_DIR`
+`bash tests/native-seal-transition.sh PID SOCKET SEALED_KIB UNSELECTED_KIB NEW_EVIDENCE_DIR seal-only`
 from another host terminal. Use the expected sizes from the fixture,
 not the observed snapshot. The script asserts the pre-seal baseline,
 resumes through crosvm's control socket, and captures the read-only
 state after you confirm the seal-completion log. Both snapshots are saved.
 This checks host mappings only, not write rejection in KVM or KSM merging.
 Native execution has not been verified here.
+
+For an explicitly merge-enabled fixture, start crosvm with
+`--private-ram-mergeable` instead of `--private-ram-seal`, and pass `ksm`
+as the final test argument. The test requires that the host scanner is
+already running and does not change its configuration. Capture evidence
+for both compatible guests after convergence. Positive KSM accounting
+proves that the tested private VMAs have merged pages, but does not
+identify which process shares those pages.
