@@ -66,6 +66,11 @@
 
           supervm = supervmLauncherFor system;
           guest-boot-artifacts = self.lib.supervm.mkBootArtifacts { inherit system; };
+          guest-boot-artifacts-no-dax = self.lib.supervm.mkBootArtifacts {
+            inherit system;
+            daxMode = "never";
+          };
+
 
 
           # Imported rather than callPackage'd: callPackage would replace the

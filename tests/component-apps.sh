@@ -14,6 +14,11 @@ nix eval --impure --expr '
   in
     assert pkgs.guest-boot-artifacts.drvPath == (f.lib.supervm.mkBootArtifacts { system = "x86_64-linux"; }).drvPath;
 
+    assert boot.daxMode == "inode";
+    assert pkgs.guest-boot-artifacts-no-dax.bootDescriptor.daxMode == "never";
+    assert pkgs.guest-boot-artifacts-no-dax.bootDescriptor.sealing == boot.sealing;
+    assert pkgs.guest-boot-artifacts-no-dax.drvPath != pkgs.guest-boot-artifacts.drvPath;
+
     assert !boot.storeOnDisk;
     assert builtins.length boot.volumes == 1;
     assert state.initialSizeMiB == 4096 && state.fsType == "ext4";

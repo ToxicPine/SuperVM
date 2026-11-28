@@ -52,10 +52,15 @@ an actual Linux guest here.
 ## Attach the default x86_64 guest
 
 This is an experimental single-guest recipe for a trusted 4 KiB-page x86_64
-Linux KVM host. Build the default bundle with `daxMode = "never"` using
-`lib.supervm.mkBootArtifacts`; the ordinary package defaults to inode DAX
-and is not suitable for this recipe. Use matching crosvm and Snix packages
-from the same checkout. The x86 private-memory path requires
+Linux KVM host. Build the matching no-DAX bundle before starting:
+
+```sh
+nix build .#guest-boot-artifacts-no-dax --out-link boot-artifacts
+bundle=$(readlink -f boot-artifacts)
+```
+
+Do not substitute the ordinary bundle: it defaults to inode DAX. Use
+matching crosvm and Snix packages from the same checkout. The x86 private-memory path requires
 `--disable-sandbox`; do not use it for mutually untrusted workloads.
 
 Before starting the metadata listener above, set all four service URLs
