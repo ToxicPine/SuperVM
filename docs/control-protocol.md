@@ -361,3 +361,14 @@ larger files; a forced mapping for such a file fails before opening or
 materializing its backing file, even on a cache hit. This applies to the
 full blob, not the requested extent. It is opt-in and does not bound
 total cache growth, for which operators still need a separate budget.
+
+`--dax-cache-max-bytes BYTES` optionally caps published logical bytes in a
+DAX cache directory. Configure the same cap on **every** writer for that
+directory, and stop old writers before enabling it. On a miss, a
+cross-process lock covers inventory, materialization, and publication.
+A miss can fail with storage-full or lock contention; cache hits do not
+scan the directory. This conservative implementation serializes cold
+misses and scans published entries on each miss. It does not evict,
+account for staging leftovers or disk block overhead, or constrain
+writers that ignore the cap. Use a filesystem quota as well where a hard
+physical disk limit is required. Native throughput remains unmeasured.

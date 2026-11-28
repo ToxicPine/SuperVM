@@ -1,0 +1,201 @@
+From 2591af6e6900f17e3d763d82177556de7350dac4 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:51:59 +0000
+Subject: [PATCH] Bound published DAX cache bytes with serialized admission
+
+---
+ snix/castore/src/fs/dax.rs | 86 +++++++++++++++++++++++++++++++++-----
+ snix/cli/store/src/main.rs | 11 ++++-
+ 2 files changed, 85 insertions(+), 12 deletions(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index e66860574..3dfbe5eb5 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -101,7 +101,11 @@ fn digest_policy_reports_precedence_and_enforcement() {
+ /// Cloning is cheap; clones share the underlying cache. Multiple processes may
+ /// share one directory concurrently.
+ #[derive(Clone)]
+-pub struct DaxCache(Arc<CacheHandle>, Option<std::num::NonZeroU64>);
++pub struct DaxCache {
++    handle: Arc<CacheHandle>,
++    blob_limit: Option<std::num::NonZeroU64>,
++    cache_limit: Option<std::num::NonZeroU64>,
++}
+ 
+ struct CacheHandle {
+     dir: PathBuf,
+@@ -149,23 +153,56 @@ impl DaxCache {
+         fs::create_dir_all(dir.join(".locks"))?;
+ 
+         let worker_lease = lifecycle_lock(&dir, false)?;
+-        Ok(Self(
+-            Arc::new(CacheHandle {
++        Ok(Self {
++            handle: Arc::new(CacheHandle {
+                 dir,
+                 _worker_lease: worker_lease,
+             }),
+-            None,
+-        ))
++            blob_limit: None,
++            cache_limit: None,
++        })
+     }
+ 
+     /// Set a per-worker admission cap without affecting the shared cache lock.
+     pub fn with_blob_limit(mut self, limit: std::num::NonZeroU64) -> Self {
+-        self.1 = Some(limit);
++        self.blob_limit = Some(limit);
+         self
+     }
+ 
+     pub fn admits_blob_size(&self, size: u64) -> bool {
+-        self.1.is_none_or(|limit| size <= limit.get())
++        self.blob_limit.is_none_or(|limit| size <= limit.get())
++    }
++
++    /// Cap published logical bytes. All writers to this directory must
++    /// use the same cap. Cache hits need neither a scan nor a budget lock.
++    pub fn with_cache_limit(mut self, limit: std::num::NonZeroU64) -> Self {
++        self.cache_limit = Some(limit);
++        self
++    }
++
++    fn reserve_publish(&self, size: u64) -> io::Result<Option<fs::File>> {
++        let Some(limit) = self.cache_limit else {
++            return Ok(None);
++        };
++        let lock = open_cache_lock(&self.dir().join(".locks/budget"))?;
++        lock_stripe(&lock, Duration::from_secs(2))?;
++        let full = || {
++            io::Error::new(
++                io::ErrorKind::StorageFull,
++                "DAX cache logical byte budget exhausted",
++            )
++        };
++        let mut remaining = limit.get().checked_sub(size).ok_or_else(full)?;
++        for entry in fs::read_dir(self.dir())? {
++            let entry = entry?;
++            if is_digest_filename(&entry.file_name()) {
++                let metadata = fs::symlink_metadata(entry.path())?;
++                if metadata.is_file() {
++                    remaining = remaining.checked_sub(metadata.len()).ok_or_else(full)?;
++                }
++            }
++        }
++        Ok(Some(lock))
+     }
+ 
+     /// Scan or remove published files and abandoned staging while excluding workers.
+@@ -177,9 +214,7 @@ impl DaxCache {
+         let mut stats = CachePruneStats::default();
+         for entry in fs::read_dir(dir)? {
+             let entry = entry?;
+-            let name = entry.file_name();
+-            let name = name.as_encoded_bytes();
+-            if name.len() != 64 || !name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
++            if !is_digest_filename(&entry.file_name()) {
+                 continue;
+             }
+             let metadata = fs::symlink_metadata(entry.path())?;
+@@ -221,7 +256,7 @@ impl DaxCache {
+ 
+     /// The directory backing this cache.
+     pub fn dir(&self) -> &Path {
+-        self.0.dir.as_path()
++        self.handle.dir.as_path()
+     }
+ 
+     /// The path at which `digest` is (or would be) materialized.
+@@ -278,6 +313,7 @@ impl DaxCache {
+                 match Self::open_entry(&path) {
+                     Ok(file) => file,
+                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
++                        let _budget = self.reserve_publish(expected_size)?;
+                         self.materialize(
+                             digest,
+                             expected_size,
+@@ -427,6 +463,11 @@ impl DaxCache {
+     }
+ }
+ 
++fn is_digest_filename(name: &std::ffi::OsStr) -> bool {
++    let name = name.as_encoded_bytes();
++    name.len() == 64 && name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
++}
++
+ fn open_cache_lock(path: &Path) -> io::Result<fs::File> {
+     let file = fs::OpenOptions::new()
+         .read(true)
+@@ -527,6 +568,29 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn cache_budget_counts_published_files_and_serializes_admission() {
++        let dir = TempDir::new().unwrap();
++        let cache = DaxCache::new(dir.path())
++            .unwrap()
++            .with_cache_limit(8u64.try_into().unwrap());
++        std::fs::write(dir.path().join("ab".repeat(32)), b"data").unwrap();
++        std::fs::write(dir.path().join("unrelated"), b"not a cache entry").unwrap();
++        let lock = cache.reserve_publish(4).unwrap().unwrap();
++        let peer = super::open_cache_lock(&dir.path().join(".locks/budget")).unwrap();
++        assert_eq!(
++            super::lock_stripe(&peer, std::time::Duration::ZERO)
++                .unwrap_err()
++                .kind(),
++            std::io::ErrorKind::WouldBlock
++        );
++        drop(lock);
++        assert_eq!(
++            cache.reserve_publish(5).unwrap_err().kind(),
++            std::io::ErrorKind::StorageFull
++        );
++    }
++
+     #[tokio::test]
+     async fn blob_budget_rejects_before_materialization_and_allows_exact_size() {
+         let dir = TempDir::new().unwrap();
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index 1aded98e7..5a9dfc663 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -206,6 +206,10 @@ enum Command {
+         #[arg(long, requires = "dax_backing_dir")]
+         dax_max_blob_bytes: Option<std::num::NonZeroU64>,
+ 
++        /// Cap published logical bytes; all writers sharing the cache must use this cap.
++        #[arg(long, requires = "dax_backing_dir")]
++        dax_cache_max_bytes: Option<std::num::NonZeroU64>,
++
+         /// Permit DAX mappings for regular files without a DAX policy declaration.
+         #[arg(long, requires = "dax_backing_dir")]
+         dax_allow_unmarked: bool,
+@@ -869,6 +873,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             dax_backing_dir,
+             dax_cache_domain,
+             dax_max_blob_bytes,
++            dax_cache_max_bytes,
+             dax_allow_unmarked,
+             dax_allow_digest,
+             dax_deny_digest,
+@@ -900,9 +905,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                         None => root,
+                     };
+                     let cache = DaxCache::new(dir)?;
+-                    Ok::<_, std::io::Error>(match dax_max_blob_bytes {
++                    let cache = match dax_max_blob_bytes {
+                         Some(limit) => cache.with_blob_limit(limit),
+                         None => cache,
++                    };
++                    Ok::<_, std::io::Error>(match dax_cache_max_bytes {
++                        Some(limit) => cache.with_cache_limit(limit),
++                        None => cache,
+                     })
+                 })
+                 .transpose()?;
+-- 
+2.54.0
+
