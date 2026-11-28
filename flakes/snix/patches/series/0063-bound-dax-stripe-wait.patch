@@ -1,0 +1,72 @@
+From 81b16e156ef100ff7735efdd1c3ceea59b7401bb Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:57:22 +0000
+Subject: [PATCH] Bound DAX stripe lock wait and return backpressure
+
+---
+ snix/castore/src/fs/dax.rs | 35 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index bedecd437..b6a41c40e 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -24,6 +24,7 @@ use std::{
+     os::unix::fs::OpenOptionsExt,
+     path::{Path, PathBuf},
+     sync::Arc,
++    time::{Duration, Instant},
+ };
+ 
+ use data_encoding::HEXLOWER;
+@@ -101,7 +102,7 @@ impl DaxCache {
+                     .create(true)
+                     .truncate(false)
+                     .open(&stripe_path)?;
+-                lock.lock()?;
++                lock_stripe(&lock, Duration::from_secs(2))?;
+                 match Self::open_entry(&path) {
+                     Ok(file) => file,
+                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
+@@ -254,6 +255,38 @@ impl DaxCache {
+     }
+ }
+ 
++fn lock_stripe(lock: &fs::File, wait: Duration) -> io::Result<()> {
++    let deadline = Instant::now() + wait;
++    loop {
++        match lock.try_lock() {
++            Ok(()) => return Ok(()),
++            Err(fs::TryLockError::Error(err)) => return Err(err),
++            Err(fs::TryLockError::WouldBlock) => {
++                let remaining = deadline.saturating_duration_since(Instant::now());
++                if remaining.is_zero() {
++                    return Err(io::Error::new(
++                        io::ErrorKind::WouldBlock,
++                        "DAX cache stripe busy",
++                    ));
++                }
++                std::thread::sleep(remaining.min(Duration::from_millis(10)));
++            }
++        }
++    }
++}
++
++#[test]
++fn busy_stripe_has_bounded_wait_and_can_be_reused() {
++    let temp = tempfile::NamedTempFile::new().unwrap();
++    let first = temp.reopen().unwrap();
++    let second = temp.reopen().unwrap();
++    first.lock().unwrap();
++    let err = lock_stripe(&second, Duration::from_millis(10)).unwrap_err();
++    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
++    drop(first);
++    lock_stripe(&second, Duration::ZERO).unwrap();
++}
++
+ impl std::fmt::Debug for DaxCache {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("DaxCache").field("dir", &self.0).finish()
+-- 
+2.54.0
+
