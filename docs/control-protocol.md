@@ -354,3 +354,10 @@ are 1–64 lowercase ASCII letters, digits, dashes, or underscores.
 The root must be private to trusted host operators; the domain setting
 does not sandbox a worker, partition the authoritative store, or affect
 KSM. Omitting it uses the backing directory directly.
+
+`--dax-max-blob-bytes BYTES` sets a per-worker upper bound on the size of
+any blob it can map through DAX. Per-inode mode does not advertise DAX for
+larger files; a forced mapping for such a file fails before opening or
+materializing its backing file, even on a cache hit. This applies to the
+full blob, not the requested extent. It is opt-in and does not bound
+total cache growth, for which operators still need a separate budget.
