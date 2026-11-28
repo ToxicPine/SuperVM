@@ -60,6 +60,8 @@
             ./patches/0010-plan-guest-seal-slots.patch
             ./patches/0011-use-one-slot-selection-for-sealing.patch
             ./patches/0012-stage-seal-report.patch
+            ./patches/0013-explicit-seal-selection.patch
+
 
 
           ];

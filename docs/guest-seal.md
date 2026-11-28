@@ -92,3 +92,9 @@ guest RAM. An invalid write or any submission consumes the staging
 instance; there is no retry that could turn a rejected request into a
 successful seal. This does not allocate device addresses or expose a live
 guest endpoint. Five standalone parser, slot, and staging tests passed.
+
+Patch 0013 makes the hypervisor take explicit private slot indices and
+a separate host KSM decision. It rejects empty, unordered, unknown or
+non-private selections before any KVM mutation. The current x86 control
+caller still passes its configured private slots with KSM enabled; report
+transport has not been connected to that caller.
