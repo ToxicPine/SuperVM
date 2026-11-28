@@ -1,0 +1,100 @@
+From 3fffc35dbc49566aaa407543087909dfcafe250c Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:20:23 +0000
+Subject: [PATCH] Preflight exact reference coverage before closure upload
+
+---
+ snix/cli/store/src/upload_closure.rs | 45 +++++++++++++++++++++++++---
+ 1 file changed, 41 insertions(+), 4 deletions(-)
+
+diff --git a/snix/cli/store/src/upload_closure.rs b/snix/cli/store/src/upload_closure.rs
+index d20ebf983..c672ee320 100644
+--- a/snix/cli/store/src/upload_closure.rs
++++ b/snix/cli/store/src/upload_closure.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ 
+ use futures::{FutureExt, StreamExt, TryStreamExt, future::ready};
+ use futures_dag::FuturesDag;
+@@ -117,6 +117,27 @@ fn already_imported_metadata_must_match() {
+     assert!(!same_content_metadata(&info, &path, &metadata));
+ }
+ 
++fn validate_reference_coverage(graph: &[(StorePath, PathMetadata)]) -> std::io::Result<()> {
++    let paths: HashMap<_, _> = graph
++        .iter()
++        .map(|(path, _)| (path.digest(), path))
++        .collect();
++    for (source, metadata) in graph {
++        for reference in &metadata.references {
++            if !paths
++                .get(reference.digest())
++                .is_some_and(|path| path.name() == reference.name())
++            {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("reference graph is missing {reference}, referenced by {source}"),
++                ));
++            }
++        }
++    }
++    Ok(())
++}
++
+ /// Takes a closure of store path metadata (keyed by StorePath),
+ /// and uploads it to the passed services.
+ ///
+@@ -141,6 +162,7 @@ where
+     BE: BlobEngine,
+ {
+     validate_unique_paths(reference_graph.iter().map(|(path, _)| path))?;
++    validate_reference_coverage(&reference_graph)?;
+     let closure_span = Span::current();
+     closure_span.pb_set_style(&snix_tracing::PB_PROGRESS_STYLE);
+     closure_span.pb_set_message("Uploading closure");
+@@ -167,7 +189,12 @@ where
+                 [].into(), // we transitively assume this also means all children exist.
+                 ready(Ok::<_, Error>(None)).boxed(),
+             )
+-            .expect("failed to insert empty metadata task");
++            .map_err(|_| {
++                std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    "failed to insert empty metadata task",
++                )
++            })?;
+ 
+             closure_span.pb_inc(1);
+ 
+@@ -209,7 +236,12 @@ where
+             })
+             .boxed(),
+         )
+-        .expect("failed to insert ingestion task");
++        .map_err(|_| {
++            std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "failed to insert ingestion task",
++            )
++        })?;
+ 
+         dag.insert(
+             DagKey::PathInfo { store_path },
+@@ -245,7 +277,12 @@ where
+             })
+             .boxed(),
+         )
+-        .expect("failed to insert metadata task");
++        .map_err(|_| {
++            std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "failed to insert metadata task",
++            )
++        })?;
+     }
+ 
+     ingestion_span.pb_set_length(ingestion_tasks_total);
+-- 
+2.54.0
+
