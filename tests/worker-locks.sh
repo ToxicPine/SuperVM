@@ -6,6 +6,7 @@ source super/cli/launch.sh
 work=$(mktemp -d /tmp/svml.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 runtime_dir=$work
+vm_runtime_dir=$work
 vm_id=fixture
 dax_mode=never
 lower_store_tag=snix
@@ -25,6 +26,13 @@ import socket, sys
 with socket.socket(socket.AF_UNIX) as sock:
     sock.bind(sys.argv[1])
 PY
+  local marker=
+  while (($#)); do
+    if [[ $1 == --ready-file ]]; then marker=$2; break; fi
+    shift
+  done
+  [[ $marker == "$work/filesystem.ready" ]]
+  printf 'ready\n' >"$marker"
   # Wait for the launcher to observe readiness.
   while [[ ! -e $work/release ]]; do sleep 0.02; done
 }

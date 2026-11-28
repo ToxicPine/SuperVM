@@ -59,6 +59,9 @@ find_lower_store_tag() {
 start_vm_filesystem() {
   local attempt supervisor_pid=$BASHPID
   local -a dax_args=()
+  local ready_file=${vm_runtime_dir}/filesystem.ready marker
+  rm -f -- "$ready_file" || fail "could not reset filesystem readiness"
+
 
   if [[ ${dax_mode} != never ]]; then
     dax_args=(--dax-backing-dir "${state_dir}/dax-backing" --dax-window-size "${dax_window}")
@@ -85,6 +88,7 @@ start_vm_filesystem() {
     python3 "$SUPERVM_OWNED_WORKER" "$supervisor_pid" snix store virtiofs \
     --closure-root "${system}" \
     "${dax_args[@]}" \
+    --ready-file "$ready_file" \
     --tag "${lower_store_tag}" \
     "${lower_store_fs_socket}" >"${runtime_dir}/${vm_id}-fs.log" 2>&1 6>&- 8>&- &
   fs_pid=$!
@@ -96,11 +100,13 @@ start_vm_filesystem() {
   for ((attempt = 0; attempt < 600; attempt++)); do
     kill -0 "${fs_pid}" 2>/dev/null ||
       fail "lower-store filesystem exited during startup"
-    [[ -S ${lower_store_fs_socket} ]] && break
+    if [[ -S ${lower_store_fs_socket} && -f $ready_file ]] &&
+       IFS= read -r marker <"$ready_file" && [[ $marker == ready ]]; then
+      return
+    fi
     sleep 0.05
   done
-  [[ -S ${lower_store_fs_socket} ]] ||
-    fail "timed out starting lower-store filesystem"
+  fail "timed out starting lower-store filesystem"
 }
 
 reserve_pooled_vsock_cid() {

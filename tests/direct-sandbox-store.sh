@@ -29,10 +29,11 @@ snix store index "$state/index"
 test -s "$state/index"
 
 snix store virtiofs --closure-root "$root" \
-  --metadata-index "$state/index" --tag snix "$state/fs.sock" >"$state/log" 2>&1 &
+  --metadata-index "$state/index" --ready-file "$state/fs.ready" --tag snix "$state/fs.sock" >"$state/log" 2>&1 &
 pid=$!
 for ((attempt=0; attempt<100; attempt++)); do
-  if [[ -S "$state/fs.sock" ]] && kill -0 "$pid" 2>/dev/null; then
+  if [[ -S "$state/fs.sock" && -f "$state/fs.ready" ]] &&
+     IFS= read -r marker <"$state/fs.ready" && [[ $marker == ready ]] && kill -0 "$pid" 2>/dev/null; then
     echo 'PASS: local Snix ingestion, index creation and scoped worker socket'
     exit 0
   fi
