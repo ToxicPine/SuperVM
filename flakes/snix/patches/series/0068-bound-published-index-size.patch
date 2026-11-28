@@ -1,0 +1,94 @@
+From 6bf10b093660bb83796aa3ca741bc63add9fdd27 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:30:58 +0000
+Subject: [PATCH] Bound published metadata index size at direct Snix boundaries
+
+---
+ snix/castore/src/fs/index/mmap.rs |  6 ++++++
+ snix/castore/src/fs/index/mod.rs  | 15 +++++++++++++++
+ snix/cli/store/src/main.rs        | 12 +++++++++++-
+ 3 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/snix/castore/src/fs/index/mmap.rs b/snix/castore/src/fs/index/mmap.rs
+index 42ff51491..6c6fb6e2f 100644
+--- a/snix/castore/src/fs/index/mmap.rs
++++ b/snix/castore/src/fs/index/mmap.rs
+@@ -43,6 +43,12 @@ impl Mmap {
+             ));
+         }
+         let len = metadata.len();
++        if len > super::MAX_PUBLISHED_BYTES as u64 {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "metadata index exceeds 256 MiB",
++            ));
++        }
+ 
+         let len: usize = len
+             .try_into()
+diff --git a/snix/castore/src/fs/index/mod.rs b/snix/castore/src/fs/index/mod.rs
+index c1b532d8f..6b393c974 100644
+--- a/snix/castore/src/fs/index/mod.rs
++++ b/snix/castore/src/fs/index/mod.rs
+@@ -41,6 +41,9 @@ use std::{fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::Path};
+ 
+ use self::mmap::Mmap;
+ 
++/// Maximum published index size accepted by a serving process.
++pub const MAX_PUBLISHED_BYTES: usize = 256 * 1024 * 1024;
++
+ /// Where a [SharedIndex] keeps its bytes: an `mmap` of the index file in
+ /// production, or an owned buffer for building and for tests.
+ pub enum Backing {
+@@ -90,6 +93,18 @@ impl SharedIndex {
+ 
+ #[cfg(test)]
+ mod open_tests {
++    #[test]
++    fn rejects_oversized_sparse_index_before_parsing() {
++        let file = tempfile::NamedTempFile::new().unwrap();
++        file.as_file()
++            .set_len(super::MAX_PUBLISHED_BYTES as u64 + 1)
++            .unwrap();
++        let err = super::SharedIndex::open(file.path())
++            .err()
++            .expect("oversized index");
++        assert_eq!(err.to_string(), "metadata index exceeds 256 MiB");
++    }
++
+     #[test]
+     fn rejects_directory_and_fifo_without_mapping() {
+         use std::os::unix::ffi::OsStrExt;
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index fca4e85de..37713cc87 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -912,7 +912,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             output,
+             service_addrs,
+         } => {
+-            use snix_castore::fs::{RootNodes, index::build_from_root_nodes};
++            use snix_castore::fs::{
++                RootNodes,
++                index::{MAX_PUBLISHED_BYTES, build_from_root_nodes},
++            };
+ 
+             let (
+                 _blob_store,
+@@ -944,6 +947,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             )
+             .await?;
+ 
++            if bytes.len() > MAX_PUBLISHED_BYTES {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    "metadata index exceeds 256 MiB",
++                )
++                .into());
++            }
+             write_atomically(&output, &bytes)?;
+             info!(output=?output, bytes = bytes.len(), "wrote metadata index");
+         }
+-- 
+2.54.0
+

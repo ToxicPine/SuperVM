@@ -273,3 +273,8 @@ waiting for a writer and checks the file can be represented as a Rust slice
 before mapping it. Index files must remain immutable for the entire mapping
 lifetime: never truncate or edit a live inode in place. The regular-file
 check does not enforce immutability against another host process.
+
+Patch 0068 applies the prototype's 256 MiB per-index limit to direct Snix
+commands as well. Serving rejects an oversized index before mapping or
+parsing it; the CLI refuses to publish oversized output. The publication
+check does not bound the builder's temporary memory or root traversal.
