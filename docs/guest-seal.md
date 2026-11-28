@@ -134,3 +134,9 @@ after KSM converges, substituting the actual unselected and selected
 host mapping sizes. The check rejects KSM advice or accounting on
 writable private VMAs. It does not replace the KVM write-rejection
 test. The synthetic checker suite is `bash tests/sealed-smaps-test.sh`.
+
+Patch 0016 adds `--private-ram-seal` for direct x86 boot without KSM.
+It requires a private RAM map and is mutually exclusive with
+`--private-ram-mergeable`, which opts the selected slots into KSM after
+protection. Both modes require the same guest report; the guest cannot
+choose KSM policy.

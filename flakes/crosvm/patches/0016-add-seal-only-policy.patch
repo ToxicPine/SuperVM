@@ -1,0 +1,181 @@
+From 00f57823c018ab4647942283933938394c2c9f74 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:13:43 +0000
+Subject: [PATCH] Expose read-only guest sealing without enabling KSM
+
+---
+ src/crosvm/cmdline.rs               | 6 ++++++
+ src/crosvm/config.rs                | 5 +++++
+ src/crosvm/sys/linux.rs             | 6 +++---
+ src/crosvm/sys/linux/boot_memory.rs | 6 ++++--
+ src/crosvm/sys/linux/config.rs      | 9 ++++++++-
+ vm_control/src/lib.rs               | 8 ++++----
+ 6 files changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/src/crosvm/cmdline.rs b/src/crosvm/cmdline.rs
+index 62205e9f0..e540988bf 100644
+--- a/src/crosvm/cmdline.rs
++++ b/src/crosvm/cmdline.rs
+@@ -1702,6 +1702,11 @@ pub struct RunCommand {
+     /// Requires a compatible kernel; ranges remain unmerged until the handshake.
+     pub private_ram_mergeable: bool,
+ 
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[argh(switch)]
++    /// seal guest-selected private RAM without making it KSM-eligible.
++    pub private_ram_seal: bool,
++
+     #[cfg(feature = "process-invariants")]
+     #[argh(option, arg_name = "PATH")]
+     /// shared read-only memory address for a serialized EmulatorProcessInvariants proto
+@@ -2514,6 +2519,7 @@ impl TryFrom<RunCommand> for super::config::Config {
+         {
+             cfg.private_ram_map = cmd.private_ram_map;
+             cfg.private_ram_mergeable = cmd.private_ram_mergeable;
++            cfg.private_ram_seal = cmd.private_ram_seal;
+             cfg.lock_guest_memory = cmd.lock_guest_memory.unwrap_or_default();
+             cfg.boost_uclamp = cmd.boost_uclamp.unwrap_or_default();
+         }
+diff --git a/src/crosvm/config.rs b/src/crosvm/config.rs
+index 2a3ae9cb7..326cbbe83 100644
+--- a/src/crosvm/config.rs
++++ b/src/crosvm/config.rs
+@@ -702,6 +702,9 @@ pub struct Config {
+     pub private_ram_map: Option<PathBuf>,
+     #[cfg(any(target_os = "android", target_os = "linux"))]
+     pub private_ram_mergeable: bool,
++
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    pub private_ram_seal: bool,
+     #[cfg(feature = "process-invariants")]
+     pub process_invariants_data_handle: Option<u64>,
+     #[cfg(feature = "process-invariants")]
+@@ -942,6 +945,8 @@ impl Default for Config {
+             private_ram_map: None,
+             #[cfg(any(target_os = "android", target_os = "linux"))]
+             private_ram_mergeable: false,
++            #[cfg(any(target_os = "android", target_os = "linux"))]
++            private_ram_seal: false,
+             #[cfg(feature = "process-invariants")]
+             process_invariants_data_handle: None,
+             #[cfg(feature = "process-invariants")]
+diff --git a/src/crosvm/sys/linux.rs b/src/crosvm/sys/linux.rs
+index 4375c4d58..99eb05cb2 100644
+--- a/src/crosvm/sys/linux.rs
++++ b/src/crosvm/sys/linux.rs
+@@ -2446,7 +2446,7 @@ fn run_vm(
+         })
+         .collect();
+ 
+-    if cfg.private_ram_mergeable {
++    if cfg.private_ram_seal || cfg.private_ram_mergeable {
+         components.extra_kernel_params.push("supervm_seal".into());
+     }
+ 
+@@ -2478,9 +2478,9 @@ fn run_vm(
+     )
+     .context("the architecture failed to build the vm")?;
+ 
+-    if cfg.private_ram_mergeable {
++    if cfg.private_ram_seal || cfg.private_ram_mergeable {
+         #[cfg(target_arch = "x86_64")]
+-        boot_memory::install(&mut linux)?;
++        boot_memory::install(&mut linux, cfg.private_ram_mergeable)?;
+         #[cfg(not(target_arch = "x86_64"))]
+         bail!("boot memory sealing requires x86-64");
+     }
+diff --git a/src/crosvm/sys/linux/boot_memory.rs b/src/crosvm/sys/linux/boot_memory.rs
+index 065441e26..0cd516185 100644
+--- a/src/crosvm/sys/linux/boot_memory.rs
++++ b/src/crosvm/sys/linux/boot_memory.rs
+@@ -28,6 +28,7 @@ const PENDING: u32 = 0x53564d03;
+ struct BootMemory {
+     vm: Arc<dyn VmArch>,
+     requested: bool,
++    enable_ksm: bool,
+     report: Option<StagedReport>,
+     control: Tube,
+ }
+@@ -115,7 +116,7 @@ impl BusDevice for BootMemory {
+         self.requested = true;
+         info!("boot-memory state=sealing");
+         // Do not block this vCPU waiting for a reply: the main loop must suspend it.
+-        if let Err(e) = self.control.send(&VmRequest::SealBootMemory { slots }) {
++        if let Err(e) = self.control.send(&VmRequest::SealBootMemory { slots, enable_ksm: self.enable_ksm }) {
+             violation(&format!("cannot request seal: {e}"));
+         }
+     }
+@@ -139,7 +140,7 @@ impl BusDevice for ProtectedBootMemory {
+ }
+ impl Suspendable for ProtectedBootMemory {}
+ 
+-pub fn install(linux: &mut RunnableLinuxVm) -> anyhow::Result<()> {
++pub fn install(linux: &mut RunnableLinuxVm, enable_ksm: bool) -> anyhow::Result<()> {
+     anyhow::ensure!(
+         linux.vm.check_capability(VmCap::ReadOnlyMemoryRegion),
+         "boot memory sealing requires KVM read-only memory"
+@@ -153,6 +154,7 @@ pub fn install(linux: &mut RunnableLinuxVm) -> anyhow::Result<()> {
+             Arc::new(Mutex::new(BootMemory {
+                 vm: linux.vm.clone(),
+                 requested: false,
++                enable_ksm,
+                 report: None,
+                 control,
+             })),
+diff --git a/src/crosvm/sys/linux/config.rs b/src/crosvm/sys/linux/config.rs
+index dd5475573..124643bad 100644
+--- a/src/crosvm/sys/linux/config.rs
++++ b/src/crosvm/sys/linux/config.rs
+@@ -67,7 +67,14 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
+         return Err("`private-ram-mergeable` requires `private-ram-map`".to_string());
+     }
+ 
+-    if cfg.private_ram_mergeable {
++    if cfg.private_ram_seal && cfg.private_ram_map.is_none() {
++        return Err("`private-ram-seal` requires `private-ram-map`".to_string());
++    }
++    if cfg.private_ram_seal && cfg.private_ram_mergeable {
++        return Err("choose either `private-ram-seal` or `private-ram-mergeable`".to_string());
++    }
++
++    if cfg.private_ram_seal || cfg.private_ram_mergeable {
+         if !cfg!(target_arch = "x86_64")
+             || cfg.restore_path.is_some()
+             || !matches!(
+diff --git a/vm_control/src/lib.rs b/vm_control/src/lib.rs
+index edea6b250..fdc5266d4 100644
+--- a/vm_control/src/lib.rs
++++ b/vm_control/src/lib.rs
+@@ -1762,7 +1762,7 @@ pub enum VmRequest {
+     /// Suspend the VM's VCPUs until resume.
+     SuspendVcpus,
+     /// Complete the one-way direct boot memory transition with all vCPUs stopped.
+-    SealBootMemory { slots: Vec<usize> },
++    SealBootMemory { slots: Vec<usize>, enable_ksm: bool },
+     /// Swap the memory content into files on a disk
+     Swap(SwapCommand),
+     /// Resume the VM's VCPUs that were previously suspended.
+@@ -2154,17 +2154,17 @@ impl VmRequest {
+                     VmResponse::Err(SysError::new(ENOTSUP))
+                 }
+             }
+-            VmRequest::SealBootMemory { slots } => {
++            VmRequest::SealBootMemory { slots, enable_ksm } => {
+                 // Never drop the guard and resume a partially protected VM on failure.
+                 let guard = VcpuSuspendGuard::new(&kick_vcpus, vcpu_size).unwrap_or_else(|e| {
+                     error!("cannot stop vCPUs for boot memory sealing: {e:#}");
+                     std::process::exit(1);
+                 });
+-                if let Err(e) = vm.seal_boot_memory(slots, true) {
++                if let Err(e) = vm.seal_boot_memory(slots, *enable_ksm) {
+                     error!("boot memory sealing failed: {e:#}");
+                     std::process::exit(1);
+                 }
+-                info!("boot-memory state=sealed (read-only, KSM-eligible)");
++                info!("boot-memory state=sealed (read-only, KSM-eligible={enable_ksm})");
+                 drop(guard);
+                 VmResponse::Ok
+             }
+-- 
+2.54.0
+
