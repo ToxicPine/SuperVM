@@ -60,11 +60,12 @@ def exercise(binary, allowed_uid, authorized, crosvm=None, registry=None, expect
             if proc.poll() is None:
                 proc.terminate()
             try:
-                proc.wait(timeout=5)
+                assert proc.wait(timeout=5) == 0, "control daemon did not shut down cleanly"
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
                 raise
+            assert not Path(path).exists(), "orderly shutdown leaked the control socket"
 
 
 if __name__ == "__main__":

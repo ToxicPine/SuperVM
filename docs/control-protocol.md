@@ -381,3 +381,8 @@ nonempty IDs. With a registry, unknown or other-UID manifests return
 `unknown_artifact`, invalid admission returns `denied`, and admitted
 manifests still return `endpoint_failed`. The probe allocates no leases
 and does not start guest-facing endpoints.
+
+The control listener refuses to overwrite an existing socket path. On
+orderly shutdown it removes its own bound path if it still names the
+same socket inode. This relies on the operator-owned directory; it is not
+a substitute for directory permissions or cleanup after SIGKILL.
