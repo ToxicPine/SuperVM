@@ -1,0 +1,119 @@
+From b840fa630a09adb13b8ca644afb4b67c9430bb7f Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:37:56 +0000
+Subject: [PATCH] Bind control manifest admission to the authenticated
+ principal
+
+---
+ snix/cli/nix-daemon/src/control_manifest.rs | 85 +++++++++++++++++++++
+ snix/cli/nix-daemon/src/main.rs             |  2 +
+ 2 files changed, 87 insertions(+)
+ create mode 100644 snix/cli/nix-daemon/src/control_manifest.rs
+
+diff --git a/snix/cli/nix-daemon/src/control_manifest.rs b/snix/cli/nix-daemon/src/control_manifest.rs
+new file mode 100644
+index 000000000..7cc2ba104
+--- /dev/null
++++ b/snix/cli/nix-daemon/src/control_manifest.rs
+@@ -0,0 +1,85 @@
++//! Operator-provisioned admission records, not guest-supplied policy.
++use nix_compat::store_path::StorePath;
++use serde::Deserialize;
++use std::collections::BTreeMap;
++
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct Manifest {
++    version: u32,
++    launcher_uid: u32,
++    vm_id: String,
++    trust_domain: String,
++    roots: Vec<StorePath>,
++    sharing_policy: String,
++    dax_mode: DaxMode,
++    kernel_artifact: String,
++}
++
++#[derive(Debug, Deserialize, PartialEq, Eq)]
++#[serde(rename_all = "snake_case")]
++enum DaxMode {
++    Never,
++    Inode,
++    Always,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Denial {
++    UnknownArtifact,
++    Denied,
++}
++
++pub(crate) fn admit<'a>(
++    manifests: &'a BTreeMap<String, Manifest>,
++    id: &str,
++    peer_uid: u32,
++) -> Result<&'a Manifest, Denial> {
++    let manifest = manifests.get(id).ok_or(Denial::UnknownArtifact)?;
++    if manifest.launcher_uid != peer_uid {
++        // Do not disclose other principals' manifest existence.
++        return Err(Denial::UnknownArtifact);
++    }
++    let nonempty = [
++        &manifest.vm_id,
++        &manifest.trust_domain,
++        &manifest.sharing_policy,
++        &manifest.kernel_artifact,
++    ]
++    .into_iter()
++    .all(|field| !field.trim().is_empty());
++    if manifest.version != 1 || !nonempty || manifest.roots.is_empty() {
++        return Err(Denial::Denied);
++    }
++    Ok(manifest)
++}
++
++#[test]
++fn admission_binds_roots_and_policy_to_authenticated_uid() {
++    let manifest: Manifest = serde_json::from_str(
++        r#"{"version":1,"launcher_uid":1000,"vm_id":"build-1","trust_domain":"builds",
++            "roots":["/nix/store/00000000000000000000000000000000-system"],
++            "sharing_policy":"default","dax_mode":"inode","kernel_artifact":"kernel-v1"}"#,
++    )
++    .unwrap();
++    let mut manifests = BTreeMap::from([("prepared".into(), manifest)]);
++    assert_eq!(admit(&manifests, "prepared", 1000).unwrap().roots.len(), 1);
++    assert_eq!(
++        admit(&manifests, "prepared", 1000).unwrap().dax_mode,
++        DaxMode::Inode
++    );
++
++    assert_eq!(
++        admit(&manifests, "prepared", 1001).unwrap_err(),
++        Denial::UnknownArtifact
++    );
++    assert_eq!(
++        admit(&manifests, "unknown", 1000).unwrap_err(),
++        Denial::UnknownArtifact
++    );
++    manifests.get_mut("prepared").unwrap().roots.clear();
++    assert_eq!(
++        admit(&manifests, "prepared", 1000).unwrap_err(),
++        Denial::Denied
++    );
++}
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index b1b9eb94b..f07a3e851 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -4,6 +4,8 @@ mod control_frame;
+ mod control_hello;
+ #[cfg(test)]
+ mod control_leases;
++#[cfg(test)]
++mod control_manifest;
+ 
+ use clap::Parser;
+ use mimalloc::MiMalloc;
+-- 
+2.54.0
+
