@@ -1,0 +1,180 @@
+From 1e30eeda929595fef9ff7a784220cfc81de26d86 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:33:35 +0000
+Subject: [PATCH] Charge index records and links against the format budget
+ during traversal
+
+---
+ snix/castore/src/fs/index/builder.rs | 65 +++++++++++++++++++++-------
+ snix/cli/store/src/main.rs           |  7 ++-
+ 2 files changed, 56 insertions(+), 16 deletions(-)
+
+diff --git a/snix/castore/src/fs/index/builder.rs b/snix/castore/src/fs/index/builder.rs
+index ccf65c944..0fa6240f5 100644
+--- a/snix/castore/src/fs/index/builder.rs
++++ b/snix/castore/src/fs/index/builder.rs
+@@ -11,7 +11,9 @@ use std::{collections::HashMap, sync::Arc};
+ 
+ use crate::{B3Digest, Node, attrs::AttrTree, directoryservice::DirectoryService};
+ 
+-use super::format::{self, INODE_BASE, RecordAttrs, RecordSpec};
++use super::format::{
++    self, DIRENT_SIZE, HEADER_SIZE, INODE_BASE, RECORD_SIZE, RecordAttrs, RecordSpec,
++};
+ 
+ /// A root to index: its basename, its node, and what the tree declares about
+ /// itself (the attribute subtree applying at and below it).
+@@ -67,6 +69,20 @@ struct Pending {
+     attrs: Arc<AttrTree>,
+ }
+ 
++/// Lower bound on the serialized size. Charge before retaining traversal state.
++struct FixedBudget(usize);
++
++impl FixedBudget {
++    fn new() -> Self {
++        Self(super::MAX_PUBLISHED_BYTES - HEADER_SIZE)
++    }
++
++    fn charge(&mut self, bytes: usize) -> Result<(), BuildError> {
++        self.0 = self.0.checked_sub(bytes).ok_or(BuildError::IndexTooLarge)?;
++        Ok(())
++    }
++}
++
+ #[derive(Default)]
+ struct Builder {
+     records: Vec<RecordSpec>,
+@@ -78,7 +94,12 @@ impl Builder {
+     /// Assigns `node` its inode, allocating a fresh one the first time an
+     /// identity is seen and returning the existing one otherwise. A newly
+     /// allocated directory is queued for expansion.
+-    fn intern(&mut self, node: &Node, attrs: Arc<AttrTree>) -> u64 {
++    fn intern(
++        &mut self,
++        node: &Node,
++        attrs: Arc<AttrTree>,
++        budget: &mut FixedBudget,
++    ) -> Result<u64, BuildError> {
+         let identity = match node {
+             Node::File {
+                 digest, executable, ..
+@@ -88,9 +109,10 @@ impl Builder {
+         };
+ 
+         if let Some(&record) = self.identities.get(&identity) {
+-            return INODE_BASE + record as u64;
++            return Ok(INODE_BASE + record as u64);
+         }
+ 
++        budget.charge(RECORD_SIZE)?;
+         let record = self.records.len();
+         let spec = match node {
+             Node::File {
+@@ -123,7 +145,7 @@ impl Builder {
+ 
+         self.records.push(spec);
+         self.identities.insert(identity, record);
+-        INODE_BASE + record as u64
++        Ok(INODE_BASE + record as u64)
+     }
+ }
+ 
+@@ -140,18 +162,20 @@ pub async fn build_from_roots<DS>(
+ where
+     DS: DirectoryService + ?Sized,
+ {
+-    let mut roots: Vec<Root> = roots.into_iter().collect();
+-    roots.sort_by(|a, b| a.0.cmp(&b.0));
++    let mut budget = FixedBudget::new();
++    let mut sorted_roots = Vec::new();
++    for root in roots {
++        budget.charge(DIRENT_SIZE)?;
++        sorted_roots.push(root);
++    }
++    sorted_roots.sort_by(|a, b| a.0.cmp(&b.0));
+ 
+     let mut builder = Builder::default();
+-
+-    let root_entries: Vec<(Vec<u8>, u64)> = roots
+-        .iter()
+-        .map(|(name, node, attrs)| {
+-            let ino = builder.intern(node, attrs.clone());
+-            (name.as_ref().to_vec(), ino)
+-        })
+-        .collect();
++    let mut root_entries = Vec::new();
++    for (name, node, attrs) in sorted_roots {
++        let ino = builder.intern(&node, attrs, &mut budget)?;
++        root_entries.push((name.as_ref().to_vec(), ino));
++    }
+ 
+     // Expand queued directories in first-encounter (FIFO) order.
+     while let Some(pending) = builder.queue.pop_front() {
+@@ -166,8 +190,9 @@ where
+ 
+         let mut children = Vec::new();
+         for (name, node) in directory.into_nodes() {
++            budget.charge(DIRENT_SIZE)?;
+             let child_attrs = pending.attrs.child(&name);
+-            let ino = builder.intern(&node, child_attrs);
++            let ino = builder.intern(&node, child_attrs, &mut budget)?;
+             children.push((name.as_ref().to_vec(), ino));
+         }
+ 
+@@ -205,7 +230,9 @@ where
+     DS: DirectoryService + ?Sized,
+ {
+     let mut resolved = Vec::new();
++    let mut budget = FixedBudget::new();
+     for (name, node) in roots {
++        budget.charge(DIRENT_SIZE)?;
+         let attrs = resolve_declaration(blob_engine, directory_service, &node, fsmeta_path).await;
+         resolved.push((name, node, attrs));
+     }
+@@ -444,3 +471,11 @@ mod tests {
+         ));
+     }
+ }
++
++#[test]
++fn fixed_budget_accepts_exact_fit_then_refuses_more_work() {
++    let mut budget = FixedBudget(RECORD_SIZE + DIRENT_SIZE);
++    budget.charge(RECORD_SIZE).unwrap();
++    budget.charge(DIRENT_SIZE).unwrap();
++    assert!(matches!(budget.charge(1), Err(BuildError::IndexTooLarge)));
++}
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index 37713cc87..14ed5d4af 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -914,7 +914,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+         } => {
+             use snix_castore::fs::{
+                 RootNodes,
+-                index::{MAX_PUBLISHED_BYTES, build_from_root_nodes},
++                index::{DIRENT_SIZE, HEADER_SIZE, MAX_PUBLISHED_BYTES, build_from_root_nodes},
+             };
+ 
+             let (
+@@ -929,12 +929,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             // The roots are the store paths the PathInfoService lists, exactly as
+             // `snix store virtiofs` serves them.
+             let root_nodes = pathinfoservice::RootNodesWrapper::from(path_info_service);
++            const MAX_ROOTS: usize = (MAX_PUBLISHED_BYTES - HEADER_SIZE) / DIRENT_SIZE;
+             let roots: Vec<_> = root_nodes
+                 .list()
++                .take(MAX_ROOTS + 1)
+                 .try_collect()
+                 .await
+                 .map_err(|e| format!("listing root paths: {e}"))?;
+ 
++            if roots.len() > MAX_ROOTS {
++                return Err(snix_castore::fs::index::BuildError::IndexTooLarge.into());
++            }
+             info!(count = roots.len(), "building metadata index");
+             // The Nix convention for out-of-band metadata about a store path.
+             let fsmeta_path: snix_castore::PathBuf =
+-- 
+2.54.0
+

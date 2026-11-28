@@ -283,3 +283,8 @@ Patch 0069 rejects oversized fixed sections before serializing them and
 checks the exact padded size before allocating the final output buffer.
 Traversal state, interned strings, and temporary sections still consume
 memory; this is not a total peak-memory budget for index construction.
+
+Patch 0070 charges fixed-format inode and directory-entry costs during
+traversal. Once those alone cannot fit in the published index, the builder
+stops rather than expanding more directories. This is a lower-bound
+format budget, not a bound on backend response size or process RSS.
