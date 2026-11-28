@@ -263,3 +263,10 @@ options on kernels that omit the default. A mount option is not evidence
 of SHMEM negotiation or successful DAX mappings; those require separate
 host-side checks. The test also repeats the authorized Nix query after
 the alias denial to detect a listener that stopped serving requests.
+
+Run `bash tests/native-components.sh` on each Linux architecture before
+the KVM gate. It builds the two packages, checks the crosvm-to-Snix hello,
+exercises NAR and signature checks, and starts a scoped virtio-fs backend
+with local storage. This does not attach a virtio-fs frontend, boot a VM,
+or test KSM. The script's syntax and non-Linux rejection were checked;
+neither Linux run has been performed here.
