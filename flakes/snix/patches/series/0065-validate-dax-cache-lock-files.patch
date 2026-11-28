@@ -1,0 +1,81 @@
+From 1b847f1fc1bc64ab9a865f3a925df85e70ab9728 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:26:19 +0000
+Subject: [PATCH] Reject symlink and special-file DAX stripe locks
+
+---
+ snix/castore/src/fs/dax.rs | 32 ++++++++++++++++++++++++--------
+ 1 file changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index 36e195125..24bb95285 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -144,11 +144,7 @@ impl DaxCache {
+                 // across processes and makes requests for one digest share work.
+                 let stripe = digest.as_ref()[0] & 0x0f;
+                 let stripe_path = self.dir().join(".locks").join(format!("{stripe:x}"));
+-                let lock = fs::OpenOptions::new()
+-                    .write(true)
+-                    .create(true)
+-                    .truncate(false)
+-                    .open(&stripe_path)?;
++                let lock = open_cache_lock(&stripe_path)?;
+                 lock_stripe(&lock, Duration::from_secs(2))?;
+                 match Self::open_entry(&path) {
+                     Ok(file) => file,
+@@ -302,7 +298,7 @@ impl DaxCache {
+     }
+ }
+ 
+-fn lifecycle_lock(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
++fn open_cache_lock(path: &Path) -> io::Result<fs::File> {
+     let file = fs::OpenOptions::new()
+         .read(true)
+         .write(true)
+@@ -310,13 +306,18 @@ fn lifecycle_lock(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
+         .truncate(false)
+         .mode(0o600)
+         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+-        .open(dir.join(".locks/lifecycle"))?;
++        .open(path)?;
+     if !file.metadata()?.is_file() {
+         return Err(io::Error::new(
+             io::ErrorKind::InvalidData,
+-            "invalid DAX cache lifecycle lock",
++            "DAX cache lock is not a regular file",
+         ));
+     }
++    Ok(file)
++}
++
++fn lifecycle_lock(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
++    let file = open_cache_lock(&dir.join(".locks/lifecycle"))?;
+     match if exclusive {
+         file.try_lock()
+     } else {
+@@ -397,6 +398,21 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn cache_locks_do_not_follow_symlinks_or_accept_directories() {
++        let dir = TempDir::new().unwrap();
++        let target = dir.path().join("target");
++        let link = dir.path().join("lock");
++        std::fs::write(&target, b"keep").unwrap();
++        std::os::unix::fs::symlink(&target, &link).unwrap();
++        assert_eq!(
++            super::open_cache_lock(&link).unwrap_err().raw_os_error(),
++            Some(libc::ELOOP)
++        );
++        assert!(super::open_cache_lock(dir.path()).is_err());
++        assert_eq!(std::fs::read(target).unwrap(), b"keep");
++    }
++
+     #[test]
+     fn offline_prune_excludes_workers_and_preserves_unrelated_files() {
+         let dir = TempDir::new().unwrap();
+-- 
+2.54.0
+
