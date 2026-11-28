@@ -42,7 +42,7 @@ for ((attempt=0; attempt<100; attempt++)); do
     kill "$pid"
     wait "$pid" || :
     pid=
-    test "$(snix store dax-cache-prune "$state/dax")" = 'dry_run entries=0 logical_bytes=0'
+    test "$(snix store dax-cache-prune "$state/dax")" = 'dry_run entries=0 logical_bytes=0 staging_entries=0 staging_logical_bytes=0'
 
     echo 'PASS: local Snix ingestion, index creation, scoped worker readiness and DAX lease lifecycle'
     exit 0

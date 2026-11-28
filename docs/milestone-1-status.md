@@ -289,12 +289,14 @@ exclusive lease or refuses to proceed. The lease does not cover older workers
 or detect a VMM that retained a descriptor or mapping after its worker exited.
 `--all-vms-stopped` is an operator assertion, not a VMM liveness check. Keep
 launches stopped until maintenance returns. The command removes only regular,
-canonical digest-named files at the top level. It does not remove locks, staging
-files, metadata indexes, or authoritative Snix objects. It is safe to rerun
-against the remaining entries after an interrupted prune.
+canonical digest-named files and, since patch 0066, regular files at the
+sixteen known staging paths. It leaves locks, indexes, and authoritative
+Snix objects in place. It is safe to rerun after an interrupted prune.
 
-Reported bytes are the logical lengths of published files, not measured disk
-blocks freed or memory held by mappings. This is an offline reset, not online
+Published and staging logical bytes are reported separately. They can refer
+to the same inode if a worker crashed after hard-linking a published entry.
+Neither number measures disk blocks freed or memory held by a mapping.
+This is an offline reset, not online
 GC, a disk-growth budget, or protection against stale or mixed-version workers.
 
 The aarch64-darwin FUSE-enabled castore suite passed 379 tests (one ignored),

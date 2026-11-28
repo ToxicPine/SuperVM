@@ -19,10 +19,15 @@ printf 'data' >"$cache/$digest"
 printf 'keep' >"$work/target"
 ln -s "$work/target" "$cache/$link_digest"
 printf 'keep' >"$cache/unrelated"
+printf "part" >"$cache/.locks/f.tmp"
+touch "$cache/.locks/f"
 
-[[ $(store dax-cache-prune "$cache") == 'dry_run entries=1 logical_bytes=4' ]]
-[[ -f "$cache/$digest" ]]
-[[ $(store dax-cache-prune "$cache" --all-vms-stopped) == 'pruned entries=1 logical_bytes=4' ]]
+
+[[ $(store dax-cache-prune "$cache") == 'dry_run entries=1 logical_bytes=4 staging_entries=1 staging_logical_bytes=4' ]]
+[[ -f "$cache/$digest" && -f "$cache/.locks/f.tmp" ]]
+[[ $(store dax-cache-prune "$cache" --all-vms-stopped) == 'pruned entries=1 logical_bytes=4 staging_entries=1 staging_logical_bytes=4' ]]
 [[ ! -e "$cache/$digest" && -L "$cache/$link_digest" && -f "$cache/unrelated" ]]
 [[ $(cat "$work/target") == keep ]]
-[[ $(store dax-cache-prune "$cache" --all-vms-stopped) == 'pruned entries=0 logical_bytes=0' ]]
+[[ ! -e "$cache/.locks/f.tmp" && -f "$cache/.locks/f" ]]
+
+[[ $(store dax-cache-prune "$cache" --all-vms-stopped) == 'pruned entries=0 logical_bytes=0 staging_entries=0 staging_logical_bytes=0' ]]
