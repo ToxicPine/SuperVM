@@ -48,3 +48,55 @@ new deployment. Start a fresh instance instead.
 The initrd archive format and exclusive output creation are covered by
 `bash tests/private-initrd.sh`. This procedure has not been exercised with
 an actual Linux guest here.
+
+## Attach the default x86_64 guest
+
+This is an experimental single-guest recipe for a trusted 4 KiB-page x86_64
+Linux KVM host. Build the default bundle with `daxMode = "never"` using
+`lib.supervm.mkBootArtifacts`; the ordinary package defaults to inode DAX
+and is not suitable for this recipe. Use matching crosvm and Snix packages
+from the same checkout. The x86 private-memory path requires
+`--disable-sandbox`; do not use it for mutually untrusted workloads.
+
+Before starting the metadata listener above, set all four service URLs
+(`BLOB_STORE_ADDR`, `CHUNK_STORE_ADDR`, `DIRECTORY_SERVICE_ADDR`,
+`PATH_INFO_SERVICE_ADDR`) to the authorized host storage service endpoints.
+Use explicitly configured persistent storage. Upload the realized closure
+with `nix path-info --json --json-format 1 --recursive "$root" |
+snix store upload reference-graph -` before bringing up the guest-facing
+listeners. The example assumes the default guest and no additional shares,
+volumes, or network devices.
+
+In the same private directory as the metadata handoff, start the filesystem
+listener. Obtain `tag` from `boot.json` (`virtiofsTag`):
+
+```sh
+tag=$(jq -er '.virtiofsTag' "$bundle/boot.json")
+snix store virtiofs --closure-root "$root" --tag "$tag" \
+  --ready-file "$work/fs.ready" "$work/fs.sock" &
+fs_pid=$!
+```
+
+Check that the worker is still alive, its socket exists, and the new
+readiness file says `ready`. Do not proceed if either listener exits.
+Set `state_image` to an absolute path to a private, writable ext4 image
+used by no other VM. To make a disposable image inside the new private
+directory, run `truncate -s 4G "$work/state.img"` followed by
+`mkfs.ext4 "$work/state.img"`; never format an existing state image.
+
+With the private initrd already assembled, invoke crosvm in the foreground:
+
+```sh
+crosvm run -m 1024 -c 2 --serial type=stdout,console=true,stdin=true \
+  -p "$(cat "$bundle/cmdline")" -s "$work/crosvm.sock" \
+  --block "$state_image,ro=false,o_direct=false" \
+  --vhost-user "type=fs,socket=$work/fs.sock" --vsock "$cid" \
+  --disable-sandbox --private-ram-map "$bundle/ranges.json" --private-ram-seal \
+  --initrd "$work/initrd" "$bundle/kernel"
+```
+
+This selects sealing without KSM and requests no DAX window. It is not
+a parity test for either sharing mechanism. If crosvm returns, stop both
+listeners and wait for both before cleaning up or releasing the CID.
+The flags were checked against the pinned runner and seal patches; the
+full command sequence still needs a native Linux boot.
