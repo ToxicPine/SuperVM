@@ -32,6 +32,13 @@ PY
     shift
   done
   [[ $marker == "$work/filesystem.ready" ]]
+  [[ ! -e $marker ]] || exit 43
+  if [[ ${worker_fixture:-} == no-ready ]]; then
+    # Leave a real socket pathname behind, but never signal readiness.
+    # A launcher trusting socket-file presence would report success.
+    sleep 0.2
+    exit 44
+  fi
   printf 'ready\n' >"$marker"
   # Wait for the launcher to observe readiness.
   while [[ ! -e $work/release ]]; do sleep 0.02; done
@@ -40,3 +47,14 @@ trap 'touch "$work/release"; if [[ -n ${fs_pid:-} ]]; then wait "$fs_pid" || :; 
 start_vm_filesystem
 touch "$work/release"
 wait "$fs_pid"
+
+
+rm -f "$lower_store_fs_socket"
+# The first run left a readiness marker. A new launch must not reuse it.
+[[ -f $work/filesystem.ready ]]
+if (worker_fixture=no-ready; start_vm_filesystem) >"$work/no-ready.log" 2>&1; then
+  echo 'launcher accepted a stale marker or an unready socket' >&2
+  exit 1
+fi
+grep -F 'lower-store filesystem exited during startup' "$work/no-ready.log"
+[[ -S $lower_store_fs_socket && ! -e $work/filesystem.ready ]]
