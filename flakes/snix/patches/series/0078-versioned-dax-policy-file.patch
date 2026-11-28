@@ -1,0 +1,152 @@
+From bde425080e5f4d4301d7b4671392c8b95e2a5470 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:45:50 +0000
+Subject: [PATCH] Load versioned operator DAX policy documents
+
+---
+ snix/cli/store/src/dax_policy.rs | 71 ++++++++++++++++++++++++++++++++
+ snix/cli/store/src/lib.rs        |  3 ++
+ snix/cli/store/src/main.rs       | 24 +++++++++--
+ 3 files changed, 94 insertions(+), 4 deletions(-)
+ create mode 100644 snix/cli/store/src/dax_policy.rs
+
+diff --git a/snix/cli/store/src/dax_policy.rs b/snix/cli/store/src/dax_policy.rs
+new file mode 100644
+index 000000000..3a1e682eb
+--- /dev/null
++++ b/snix/cli/store/src/dax_policy.rs
+@@ -0,0 +1,71 @@
++//! Versioned operator input for per-worker DAX eligibility.
++use std::io::{self, Read};
++
++use serde::Deserialize;
++use snix_castore::{B3Digest, fs::dax::DigestPolicy};
++
++const MAX_POLICY_BYTES: u64 = 64 * 1024;
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct PolicyDocument {
++    version: u32,
++    #[serde(default)]
++    allow: Vec<String>,
++    #[serde(default)]
++    deny: Vec<String>,
++}
++
++pub fn read_policy(source: impl Read) -> io::Result<DigestPolicy> {
++    let mut data = Vec::new();
++    source.take(MAX_POLICY_BYTES + 1).read_to_end(&mut data)?;
++    if data.len() as u64 > MAX_POLICY_BYTES {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "DAX policy exceeds 64 KiB",
++        ));
++    }
++    let document: PolicyDocument = serde_json::from_slice(&data)?;
++    if document.version != 1 {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "unsupported DAX policy version",
++        ));
++    }
++    Ok(DigestPolicy {
++        allow: parse_digests(document.allow)?,
++        deny: parse_digests(document.deny)?,
++    })
++}
++
++fn parse_digests(values: Vec<String>) -> io::Result<std::collections::HashSet<B3Digest>> {
++    values
++        .iter()
++        .map(|s| {
++            s.parse()
++                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
++        })
++        .collect()
++}
++
++#[test]
++fn parses_versioned_policy_and_rejects_invalid_documents() {
++    let digest = B3Digest::EMPTY;
++    let both = format!(r#"{{"version":1,"allow":["{digest}"],"deny":["{digest}"]}}"#);
++    let policy = read_policy(both.as_bytes()).unwrap();
++    assert_eq!(policy.allow.len(), 1);
++    assert!(!policy.decide(&digest, true, true).permits());
++    for input in [
++        r#"{"version":2}"#,
++        r#"{"version":1,"unknown":[]}"#,
++        r#"{"version":1,"allow":["malformed"]}"#,
++        r#"{"version":1,"version":1}"#,
++    ] {
++        assert!(read_policy(input.as_bytes()).is_err(), "{input}");
++    }
++    let oversized = std::io::repeat(b' ').take(MAX_POLICY_BYTES + 1);
++    assert_eq!(
++        read_policy(oversized).err().unwrap().to_string(),
++        "DAX policy exceeds 64 KiB"
++    );
++}
+diff --git a/snix/cli/store/src/lib.rs b/snix/cli/store/src/lib.rs
+index 8184c3a60..46b7b26f7 100644
+--- a/snix/cli/store/src/lib.rs
++++ b/snix/cli/store/src/lib.rs
+@@ -1,3 +1,6 @@
++#[cfg(any(feature = "fuse", feature = "virtiofs"))]
++pub mod dax_policy;
++
+ pub mod path_metadata;
+ pub mod rewrite_directories;
+ pub mod upload_closure;
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index c5d5f5468..d15808628 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -210,6 +210,10 @@ enum Command {
+         #[arg(long, requires = "dax_backing_dir")]
+         dax_deny_digest: Vec<snix_castore::B3Digest>,
+ 
++        /// Load per-worker DAX digest overrides from a versioned JSON file.
++        #[arg(long, requires = "dax_backing_dir")]
++        dax_policy_file: Option<PathBuf>,
++
+         /// Size of the DAX shared-memory window advertised to the VMM, in bytes.
+         /// Must be a non-zero multiple of 2 MiB; only applies with --dax-backing-dir.
+         #[arg(long, default_value_t = 1 << 30, value_name = "BYTES")]
+@@ -819,6 +823,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             dax_allow_unmarked,
+             dax_allow_digest,
+             dax_deny_digest,
++            dax_policy_file,
+             dax_window_size,
+         } => {
+             let (
+@@ -881,10 +886,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             if let Some(dax_cache) = dax_cache {
+                 fs = fs.with_dax_cache(dax_cache);
+             }
+-            fs = fs.with_dax_digest_policy(snix_castore::fs::dax::DigestPolicy {
+-                allow: dax_allow_digest.into_iter().collect(),
+-                deny: dax_deny_digest.into_iter().collect(),
+-            });
++            let mut policy = if let Some(path) = dax_policy_file {
++                if !std::fs::metadata(&path)?.is_file() {
++                    return Err(std::io::Error::new(
++                        std::io::ErrorKind::InvalidData,
++                        "DAX policy must be a regular file",
++                    )
++                    .into());
++                }
++                snix_cli_store::dax_policy::read_policy(std::fs::File::open(path)?)?
++            } else {
++                snix_castore::fs::dax::DigestPolicy::default()
++            };
++            policy.allow.extend(dax_allow_digest);
++            policy.deny.extend(dax_deny_digest);
++            fs = fs.with_dax_digest_policy(policy);
+             if dax_allow_unmarked {
+                 fs = fs.allow_unmarked_dax();
+             }
+-- 
+2.54.0
+

@@ -329,3 +329,13 @@ effective rule: explicit denial, explicit allowance, in-NAR declaration,
 whole-store mode, or unmarked. This explains DAX policy only. Passing it
 does not establish alignment, backing-file availability, or successful
 vhost-user mapping.
+
+Store the same overrides in a versioned operator file with
+`snix store virtiofs --dax-policy-file PATH --dax-backing-dir DIR ...`.
+Version 1 is JSON: `{"version":1,"allow":[],"deny":[]}`. Both arrays are
+optional and contain `blake3-BASE64` strings. A worker loads the file once
+at startup, unions it with explicit digest flags, and fails startup on
+unknown fields, unsupported versions, invalid digests, or input above
+64 KiB. Denials still win across file and CLI. Keep the file and its
+parent directory under host operator control; use a new worker to change
+policy, not an in-place update to a running session.
