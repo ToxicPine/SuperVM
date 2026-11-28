@@ -1,0 +1,131 @@
+From 84f0f3722431079f32940a7c562672fb8c03c7a3 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:40:14 +0000
+Subject: [PATCH] Compose authenticated admission and the control lease
+ lifecycle
+
+---
+ snix/cli/nix-daemon/src/control_hello.rs | 110 +++++++++++++++++++++++
+ 1 file changed, 110 insertions(+)
+
+diff --git a/snix/cli/nix-daemon/src/control_hello.rs b/snix/cli/nix-daemon/src/control_hello.rs
+index eb0999452..ce46ed72c 100644
+--- a/snix/cli/nix-daemon/src/control_hello.rs
++++ b/snix/cli/nix-daemon/src/control_hello.rs
+@@ -280,3 +280,113 @@ async fn disconnect_during_start_revokes_and_drains() {
+         assert_eq!(table.reserve(3).is_err(), fail_drain);
+     }
+ }
++
++async fn serve_registration<E: Endpoints>(
++    socket: &mut UnixStream,
++    launcher_uid: u32,
++    manifests: &std::collections::BTreeMap<String, super::control_manifest::Manifest>,
++    table: &std::sync::Mutex<super::control_leases::Leases>,
++    make_endpoints: impl FnOnce(&super::control_manifest::Manifest, u32, String) -> E,
++    deadline: Duration,
++) -> io::Result<()> {
++    authenticate_hello(socket, launcher_uid, deadline).await?;
++    let Request::Register {
++        manifest_id,
++        cid,
++        instance_id,
++    } = read_request(socket, Some(deadline), deadline).await?
++    else {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "expected registration",
++        ));
++    };
++    if instance_id.is_empty() || instance_id.len() > 128 {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "invalid instance id",
++        ));
++    }
++    let manifest = super::control_manifest::admit(manifests, &manifest_id, launcher_uid)
++        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "manifest not admitted"))?;
++    let lease = table
++        .lock()
++        .unwrap()
++        .reserve(cid)
++        .map_err(|err| io::Error::other(format!("CID reservation failed: {err:?}")))?;
++    let mut endpoints = make_endpoints(manifest, cid, instance_id);
++    drive_lease(socket, table, &lease, &mut endpoints, deadline).await
++}
++
++#[tokio::test]
++async fn admitted_client_registers_and_releases_over_one_connection() {
++    use super::control_leases::Leases;
++    use std::{collections::BTreeMap, sync::Mutex};
++
++    struct Worker;
++    impl Endpoints for Worker {
++        async fn start(&mut self) -> io::Result<String> {
++            Ok(r#"{"op":"ready"}"#.into())
++        }
++        async fn drain(&mut self) -> io::Result<()> {
++            Ok(())
++        }
++    }
++
++    let (mut client, mut server) = UnixStream::pair().unwrap();
++    let uid = server.peer_cred().unwrap().uid();
++    let manifest = serde_json::from_str(
++        &serde_json::json!({
++            "version": 1, "launcher_uid": uid, "vm_id": "vm", "trust_domain": "test",
++            "roots": ["/nix/store/00000000000000000000000000000000-system"],
++            "sharing_policy": "default", "dax_mode": "never", "kernel_artifact": "kernel-v1"
++        })
++        .to_string(),
++    )
++    .unwrap();
++    let manifests = BTreeMap::from([("admitted".into(), manifest)]);
++    let table = Mutex::new(Leases::new(1));
++    let server = serve_registration(
++        &mut server,
++        uid,
++        &manifests,
++        &table,
++        |_, cid, instance| {
++            assert_eq!(cid, 3);
++            assert_eq!(instance, "instance");
++            Worker
++        },
++        Duration::from_secs(1),
++    );
++    let client = async {
++        write_frame(&mut client, r#"{"op":"hello","version":1}"#)
++            .await
++            .unwrap();
++        assert_eq!(
++            read_frame(&mut client).await.unwrap(),
++            r#"{"op":"hello","version":1}"#
++        );
++        write_frame(
++            &mut client,
++            r#"{"op":"register","manifest_id":"admitted","cid":3,"instance_id":"instance"}"#,
++        )
++        .await
++        .unwrap();
++        assert_eq!(read_frame(&mut client).await.unwrap(), r#"{"op":"ready"}"#);
++        assert!(table.lock().unwrap().reserve(3).is_err());
++        write_frame(&mut client, r#"{"op":"release"}"#)
++            .await
++            .unwrap();
++        assert_eq!(
++            read_frame(&mut client).await.unwrap(),
++            r#"{"op":"released"}"#
++        );
++        assert!(table.lock().unwrap().reserve(3).is_ok());
++    };
++    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
++        tokio::join!(server, client)
++    })
++    .await
++    .unwrap();
++    result.unwrap();
++}
+-- 
+2.54.0
+
