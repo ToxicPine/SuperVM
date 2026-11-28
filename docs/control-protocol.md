@@ -306,3 +306,9 @@ error it cleans up its own staging file; after a crash, a stale staging
 name is refused rather than reopened. Use a private output directory and
 coordinate worker permissions explicitly. This does not fsync the parent
 directory or guarantee publication survives a power loss.
+
+Per-session inode visibility now uses a dense bitset over the validated
+index's inode domain. For a 256 MiB index and 56-byte records the bitset
+payload is at most about 586 KiB per session, before names and temporary
+traversal state. This is a format-derived bound for that structure, not
+a measured worker memory reduction.

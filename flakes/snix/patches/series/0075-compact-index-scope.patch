@@ -1,0 +1,100 @@
+From 62fe29cc6f5152249eaa60e9cf545fdca60bb3aa Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:40:21 +0000
+Subject: [PATCH] Use one bit per inode for scoped index visibility
+
+---
+ snix/castore/src/fs/index/format.rs | 46 +++++++++++++++++++++++++----
+ 1 file changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/snix/castore/src/fs/index/format.rs b/snix/castore/src/fs/index/format.rs
+index 2135b9883..ef70cb9d2 100644
+--- a/snix/castore/src/fs/index/format.rs
++++ b/snix/castore/src/fs/index/format.rs
+@@ -393,7 +393,32 @@ impl AttrsSection {
+ 
+ struct Scope {
+     names: BTreeSet<Vec<u8>>,
+-    inodes: BTreeSet<u64>,
++    inodes: InodeBits,
++}
++
++/// The validated index has a dense inode domain, so each session needs
++/// one bit per indexed inode rather than a separately allocated tree.
++struct InodeBits(Vec<u64>);
++
++impl InodeBits {
++    fn new(count: usize) -> Self {
++        Self(vec![0; count.div_ceil(64)])
++    }
++
++    fn contains(&self, offset: usize) -> bool {
++        self.0
++            .get(offset / 64)
++            .is_some_and(|word| word & (1 << (offset % 64)) != 0)
++    }
++
++    // Callers pass offsets obtained from validated index records.
++    fn insert(&mut self, offset: usize) -> bool {
++        let word = &mut self.0[offset / 64];
++        let mask = 1 << (offset % 64);
++        let new = *word & mask == 0;
++        *word |= mask;
++        new
++    }
+ }
+ 
+ /// A validated, read-only view over the bytes of an index.
+@@ -655,7 +680,7 @@ impl<B: AsRef<[u8]>> Index<B> {
+             && self
+                 .scope
+                 .as_ref()
+-                .is_none_or(|scope| scope.inodes.contains(&ino))
++                .is_none_or(|scope| scope.inodes.contains((ino - self.inode_base) as usize))
+     }
+ 
+     fn pool_slice(&self, off: usize, len: usize) -> Option<&[u8]> {
+@@ -710,7 +735,7 @@ impl<B: AsRef<[u8]>> Index<B> {
+         max_entries: usize,
+     ) -> io::Result<Self> {
+         let mut names = BTreeSet::new();
+-        let mut inodes = BTreeSet::new();
++        let mut inodes = InodeBits::new(self.inode_count as usize);
+         let mut pending = Vec::new();
+         let mut remaining = max_entries;
+         let limit = || io::Error::other("scoped index exceeds its traversal limit");
+@@ -751,14 +776,14 @@ impl<B: AsRef<[u8]>> Index<B> {
+                 return Err(io::Error::other("authorized root differs from index"));
+             }
+             names.insert(name);
+-            if inodes.insert(inode) {
++            if inodes.insert((inode - self.inode_base) as usize) {
+                 pending.push(inode);
+             }
+         }
+         while let Some(inode) = pending.pop() {
+             for (_, child) in self.children(inode) {
+                 remaining = remaining.checked_sub(1).ok_or_else(limit)?;
+-                if inodes.insert(child) {
++                if inodes.insert((child - self.inode_base) as usize) {
+                     pending.push(child);
+                 }
+             }
+@@ -1132,3 +1157,14 @@ fn variable_budget_charges_only_unique_strings_and_attribute_entries() {
+     assert!(pool.intern(b"new", &mut remaining).is_none());
+     assert_eq!(pool.bytes, b"xv");
+ }
++
++#[test]
++fn dense_scope_bits_do_not_authorize_neighbors_or_word_boundaries() {
++    let mut bits = InodeBits::new(65);
++    assert!(bits.insert(63));
++    assert!(bits.insert(64));
++    assert!(!bits.insert(64));
++    assert!(!bits.contains(62));
++    assert!(bits.contains(63) && bits.contains(64));
++    assert!(!bits.contains(65) && !bits.contains(128));
++}
+-- 
+2.54.0
+
