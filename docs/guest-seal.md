@@ -153,3 +153,13 @@ This requires the entire expected private footprint to be writable, with
 no KSM advice or accounting. Then run the sealed checker against a second
 snapshot from the same VM after completion. A timing-based sample without
 a known barrier does not prove the pre-seal invariant.
+
+For the manual x86 seal-only recipe, add crosvm's `--suspended-vcpus`
+flag and keep its log visible. Before anyone resumes it, run
+`bash tests/native-seal-transition.sh PID SOCKET SEALED_KIB UNSELECTED_KIB NEW_EVIDENCE_DIR`
+from another host terminal. Use the expected sizes from the fixture,
+not the observed snapshot. The script asserts the pre-seal baseline,
+resumes through crosvm's control socket, and captures the read-only
+state after you confirm the seal-completion log. Both snapshots are saved.
+This checks host mappings only, not write rejection in KVM or KSM merging.
+Native execution has not been verified here.
