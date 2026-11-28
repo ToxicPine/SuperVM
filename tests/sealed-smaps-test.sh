@@ -47,3 +47,15 @@ for case_id in eligible merged missing_accounting; do
     fi
   }
 done
+
+sample rw-p 0 mr | awk -v phase=preseal -v expected_writable_kib=4 -f "$checker"
+for args in 'rw-p 0 mg' 'rw-p 4 mr' 'r--p 0 mr'; do
+  if sample ${args} | awk -v phase=preseal -v expected_writable_kib=4 -f "$checker"; then
+    echo "incorrectly accepted preseal case: $args" >&2
+    exit 1
+  fi
+done
+if sample rw-p 0 mr | awk -v phase=preseal -f "$checker"; then
+  echo "preseal accepted an unspecified writable footprint" >&2
+  exit 1
+fi

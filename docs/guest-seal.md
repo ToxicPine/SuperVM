@@ -145,3 +145,11 @@ For `--private-ram-seal`, pass `-v expect_ksm=0` to the smaps checker.
 It then requires read-only selected VMAs with neither mergeable flags
 nor KSM accounting. Both checker modes require Size, KSM and VmFlags
 fields for every private VMA so incomplete snapshots cannot pass.
+
+To check the pre-seal half of the transition, capture the VMM's smaps at a
+known pre-report barrier and run
+`awk -v phase=preseal -v expected_writable_kib=N -f tests/sealed-smaps.awk SNAPSHOT`.
+This requires the entire expected private footprint to be writable, with
+no KSM advice or accounting. Then run the sealed checker against a second
+snapshot from the same VM after completion. A timing-based sample without
+a known barrier does not prove the pre-seal invariant.
