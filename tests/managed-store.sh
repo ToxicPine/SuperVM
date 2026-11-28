@@ -7,6 +7,7 @@ work=$(mktemp -d /tmp/svms.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 XDG_RUNTIME_DIR=$work
 SUPERVM_STORE_MODE=managed
+sleep() { :; }
 ensure_castore() { exit 41; }
 stop_service() { exit 42; }
 if (select_store_endpoint); then

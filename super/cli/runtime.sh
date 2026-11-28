@@ -381,6 +381,7 @@ initialize() {
 }
 
 select_store_endpoint() {
+  local attempt
   case ${SUPERVM_STORE_MODE:-local} in
     local)
       ensure_castore
@@ -389,6 +390,10 @@ select_store_endpoint() {
     managed)
       [[ -n ${XDG_RUNTIME_DIR:-} ]] || fail "managed store requires XDG_RUNTIME_DIR"
       storage_endpoint="$XDG_RUNTIME_DIR/supervm-store/store.sock"
+      for ((attempt = 0; attempt < 100; attempt++)); do
+        [[ ! -S $storage_endpoint ]] || break
+        sleep 0.05
+      done
       [[ -S $storage_endpoint ]] ||
         fail "managed Snix store is unavailable; start supervm-store.service with systemctl --user"
       ;;

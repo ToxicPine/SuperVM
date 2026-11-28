@@ -87,6 +87,9 @@
         { lib, pkgs, ... }:
         {
           imports = [ ./super/host.nix ];
+          services.supervm.launcherPackage = lib.mkDefault (
+            supervmLauncherFor pkgs.stdenv.hostPlatform.system
+          );
           services.supervm.snixPackage = lib.mkDefault snix.packages.${pkgs.stdenv.hostPlatform.system}.snix;
         };
       nixosModules.overlayStore = ./super/overlay-store.nix;

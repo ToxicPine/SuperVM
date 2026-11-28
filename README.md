@@ -127,3 +127,11 @@ back to starting a local daemon; don't mix both modes against the same
 database. It changes shared store process ownership only: per-VM metadata
 and filesystem workers still launch with the VM, and local gRPC is still
 used. Native systemd and KVM runtime validation is pending.
+
+To run an already prepared guest in its own user-service cgroup, add
+`services.supervm.guests.web.stateDirectory = "/absolute/path/to/my-vm";`
+to the host configuration. Then run
+`systemctl --user start supervm-guest-web.service`. The unit starts the
+store dependency and stops if that dependency goes away. It never prepares
+or rebuilds the guest. Use `journalctl --user -u supervm-guest-web.service`
+for console output; the unit does not provide an interactive console.
