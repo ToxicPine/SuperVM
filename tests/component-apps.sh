@@ -9,9 +9,15 @@ nix eval --impure --expr '
     f = builtins.getFlake ("path:" + toString ./.);
     apps = f.apps.x86_64-linux;
     pkgs = f.packages.x86_64-linux;
+    boot = pkgs.guest-boot-artifacts.bootDescriptor;
+    state = builtins.head boot.volumes;
   in
     assert pkgs.guest-boot-artifacts.drvPath == (f.lib.supervm.mkBootArtifacts { system = "x86_64-linux"; }).drvPath;
 
+    assert !boot.storeOnDisk;
+    assert builtins.length boot.volumes == 1;
+    assert state.initialSizeMiB == 4096 && state.fsType == "ext4";
+    assert !state.readOnly && !(state ? image);
     assert apps.vmm.type == "app";
     assert apps.snix.type == "app";
     assert apps.vmm.program == "${pkgs.crosvm-super}/bin/crosvm";

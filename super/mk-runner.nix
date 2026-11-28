@@ -90,19 +90,32 @@ let
         "console=ttyS0 reboot=k panic=1 ${toString cfg.microvm.kernelParams}\n"
       );
 
-      manifest = pkgs.writeText "supervm-boot.json" (
-        builtins.toJSON {
-          version = 1;
-          architecture = system;
-          daxMode = cfg.supervm.dax.mode;
-          virtiofsTag = cfg.supervm.lowerTag;
-          kernelParams = cfg.microvm.kernelParams;
-          sealing = if arm64BootOnly then "none" else "x86-precomputed-ranges";
-        }
-      );
+      bootDescriptor = {
+        version = 1;
+        architecture = system;
+        daxMode = cfg.supervm.dax.mode;
+        virtiofsTag = cfg.supervm.lowerTag;
+        kernelParams = cfg.microvm.kernelParams;
+        sealing = if arm64BootOnly then "none" else "x86-precomputed-ranges";
+        storeOnDisk = cfg.microvm.storeOnDisk;
+        # Preserve guest device order without exporting host image paths.
+        volumes = map (
+          volume: {
+            inherit (volume)
+              mountPoint
+              fsType
+              serial
+              readOnly
+              direct
+              ;
+            initialSizeMiB = volume.size;
+          }
+        ) cfg.microvm.volumes;
+      };
+      manifest = pkgs.writeText "supervm-boot.json" (builtins.toJSON bootDescriptor);
     in
     assert pkgs.stdenv.hostPlatform.system == system;
-    pkgs.runCommand "supervm-boot-artifacts" { } (
+    pkgs.runCommand "supervm-boot-artifacts" { passthru = { inherit bootDescriptor; }; } (
       ''
         mkdir -p "$out"
         ln -s ${lib.escapeShellArg image} "$out/kernel"

@@ -172,6 +172,12 @@ kernel. ARM64 requires `system = "aarch64-linux"; daxMode = "never";`.
 
 Pass the command line as one argument to crosvm: `-p "$(cat "$bundle/cmdline")"`.
 
+`boot.json` lists the guest volumes in attachment order, with filesystem,
+initial size, mount point, and block device options. It deliberately does
+not include host image filenames. The default guest expects one writable
+ext4 state volume; use an existing matching volume or format a new image,
+never an existing image with data.
+
 The bundle does not start a VM or provision storage. Use its `system` as
 the Snix closure root. A direct VMM invocation still needs a private state
 volume, virtio-fs and metadata endpoints, and a per-launch metadata credential
