@@ -23,6 +23,8 @@ printf 'crosvm: %s\nSnix: %s\n' "$vmm" "$store"
 python3 tests/control-probe.py "$store/libexec/snix-nix-daemon" "$vmm/bin/crosvm"
 SNIX_STORE="$store/libexec/snix-store" bash tests/upload-nar-verification.sh
 SNIX_STORE="$store/libexec/snix-store" bash tests/upload-signature-policy.sh
+SNIX_STORE="$store/libexec/snix-store" bash tests/offline-index.sh
+
 PATH="$store/bin:$PATH" bash tests/dax-cache-prune.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

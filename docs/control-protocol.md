@@ -293,3 +293,9 @@ Patch 0071 also charges unique pooled strings and extended-attribute
 entries before appending them to temporary serialization sections.
 Repeated values share their existing budget charge. This bounds retained
 serialized bytes, not allocator overhead or the earlier graph walk.
+
+Patch 0072 makes offline index preparation available in FUSE-enabled
+builds without a virtio-fs backend. On aarch64-darwin, the standalone CLI
+ingested a local directory and produced byte-identical indexes on two
+builds (`SNIX_STORE=/path/to/snix-store bash tests/offline-index.sh`).
+This tests storage composition and index publication, not guest serving.

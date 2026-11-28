@@ -1,0 +1,43 @@
+From 25520a3b74f20ac32fed17b04649ae2ec76ff09c Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:35:48 +0000
+Subject: [PATCH] Allow offline index creation without the vhost-user backend
+
+---
+ snix/cli/store/src/main.rs | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index 14ed5d4af..bcabdee65 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -223,7 +223,7 @@ enum Command {
+     /// --metadata-index` serves inode metadata from, so several daemons over the
+     /// same store share one copy of it rather than each replicating it on the
+     /// heap. It is written atomically.
+-    #[cfg(feature = "virtiofs")]
++    #[cfg(any(feature = "fuse", feature = "virtiofs"))]
+     Index {
+         /// Where to write the index.
+         #[clap(value_name = "PATH")]
+@@ -907,7 +907,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             })
+             .await??;
+         }
+-        #[cfg(feature = "virtiofs")]
++        #[cfg(any(feature = "fuse", feature = "virtiofs"))]
+         Command::Index {
+             output,
+             service_addrs,
+@@ -1040,7 +1040,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+ 
+ /// Writes `bytes` to `path` atomically: a reader sees either the old file or the
+ /// complete new one, never a half-written index.
+-#[cfg(feature = "virtiofs")]
++#[cfg(any(feature = "fuse", feature = "virtiofs"))]
+ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+     use std::io::Write;
+ 
+-- 
+2.54.0
+
