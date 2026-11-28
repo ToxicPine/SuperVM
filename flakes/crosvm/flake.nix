@@ -64,6 +64,8 @@
             ./patches/0014-wire-x86-seal-report.patch
             ./patches/0015-require-seal-report.patch
             ./patches/0016-add-seal-only-policy.patch
+            ./patches/0017-snix-control-probe.patch
+
 
 
 

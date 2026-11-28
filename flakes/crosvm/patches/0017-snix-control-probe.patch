@@ -1,0 +1,125 @@
+From a2b2110b2e590e510e84826179752a276ec4b017 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:47:03 +0000
+Subject: [PATCH] Add crosvm Snix control v1 probe command
+
+---
+ src/crosvm/sys/linux/cmdline.rs | 10 +++++
+ src/sys/linux/main.rs           |  4 ++
+ src/sys/linux/snix_control.rs   | 66 +++++++++++++++++++++++++++++++++
+ 3 files changed, 80 insertions(+)
+ create mode 100644 src/sys/linux/snix_control.rs
+
+diff --git a/src/crosvm/sys/linux/cmdline.rs b/src/crosvm/sys/linux/cmdline.rs
+index 677d6cab1..f27a9d521 100644
+--- a/src/crosvm/sys/linux/cmdline.rs
++++ b/src/crosvm/sys/linux/cmdline.rs
+@@ -133,6 +133,16 @@ pub struct DevicesCommand {
+ #[argh(subcommand)]
+ /// Unix Commands
+ pub enum Commands {
++    SnixControlProbe(SnixControlProbeCommand),
+     #[cfg(any(target_os = "android", target_os = "linux"))]
+     Devices(DevicesCommand),
+ }
++
++#[derive(FromArgs)]
++#[argh(subcommand, name = "snix-control-probe")]
++/// Check Snix control v1 negotiation without starting a VM.
++pub struct SnixControlProbeCommand {
++    /// path of the host Snix control socket
++    #[argh(positional)]
++    pub socket: PathBuf,
++}
+diff --git a/src/sys/linux/main.rs b/src/sys/linux/main.rs
+index c7f2c0951..b5659d1ac 100644
+--- a/src/sys/linux/main.rs
++++ b/src/sys/linux/main.rs
+@@ -77,8 +77,12 @@ pub(crate) fn cleanup() {
+     }
+ }
+ 
++#[path = "snix_control.rs"]
++mod snix_control;
++
+ pub(crate) fn run_command(command: Commands, _log_args: LogArgs) -> anyhow::Result<()> {
+     match command {
++        Commands::SnixControlProbe(cmd) => snix_control::probe(&cmd.socket).context("Snix control probe failed"),
+         Commands::Devices(cmd) => start_devices(cmd).context("start_devices subcommand failed"),
+     }
+ }
+diff --git a/src/sys/linux/snix_control.rs b/src/sys/linux/snix_control.rs
+new file mode 100644
+index 000000000..404437bb4
+--- /dev/null
++++ b/src/sys/linux/snix_control.rs
+@@ -0,0 +1,66 @@
++// Copyright 2026 The ChromiumOS Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++use std::io::{self, Read, Write};
++use std::os::unix::net::UnixStream;
++use std::path::Path;
++use std::time::Duration;
++use std::time::Instant;
++
++use serde::Deserialize;
++
++#[derive(Deserialize)]
++#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
++enum Reply {
++    Hello { version: u32 },
++}
++
++pub(crate) fn probe(path: &Path) -> io::Result<()> {
++    let mut socket = UnixStream::connect(path)?;
++    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
++    let body = br#"{"op":"hello","version":1}"#;
++    let mut request = (body.len() as u32).to_be_bytes().to_vec();
++    request.extend_from_slice(body);
++    socket.write_all(&request)?;
++
++    let deadline = Instant::now() + Duration::from_secs(2);
++    let mut prefix = [0; 4];
++    read_until(&mut socket, &mut prefix, deadline)?;
++    let len = u32::from_be_bytes(prefix) as usize;
++    if !(1..=65_536).contains(&len) {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "invalid control reply length",
++        ));
++    }
++    let mut reply = vec![0; len];
++    read_until(&mut socket, &mut reply, deadline)?;
++    match serde_json::from_slice(&reply) {
++        Ok(Reply::Hello { version: 1 }) => Ok(()),
++        _ => Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "Snix did not negotiate control v1",
++        )),
++    }
++}
++
++fn read_until(socket: &mut UnixStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
++    while !buf.is_empty() {
++        let remaining = deadline.saturating_duration_since(Instant::now());
++        if remaining.is_zero() {
++            return Err(io::Error::new(
++                io::ErrorKind::TimedOut,
++                "Snix control reply deadline",
++            ));
++        }
++        socket.set_read_timeout(Some(remaining))?;
++        match socket.read(buf) {
++            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
++            Ok(n) => buf = &mut buf[n..],
++            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
++            Err(err) => return Err(err),
++        }
++    }
++    Ok(())
++}
+-- 
+2.54.0
+
