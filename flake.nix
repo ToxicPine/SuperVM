@@ -83,7 +83,12 @@
       # served by Snix, and the transport carrying its metadata. This is policy
       # that deliberately does not belong in microvm.nix, whose equivalent
       # options stay generic.
-      nixosModules.host = ./super/host.nix;
+      nixosModules.host =
+        { lib, pkgs, ... }:
+        {
+          imports = [ ./super/host.nix ];
+          services.supervm.snixPackage = lib.mkDefault snix.packages.${pkgs.stdenv.hostPlatform.system}.snix;
+        };
       nixosModules.overlayStore = ./super/overlay-store.nix;
 
       overlays.default = vmPackagesOverlay;

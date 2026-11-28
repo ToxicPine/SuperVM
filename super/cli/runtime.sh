@@ -220,6 +220,7 @@ create_lease() {
 }
 
 stop_shared_services_if_idle() {
+  [[ ${SUPERVM_STORE_MODE:-local} != managed ]] || return 0
   local remaining
 
   prune_leases
@@ -233,22 +234,23 @@ bind_runtime_state() {
   local active_state=
   local remaining
   local temporary
+  local expected_state="${SUPERVM_STORE_MODE:-local}:${state_dir}"
 
   if [[ -r ${runtime_state_file} ]]; then
     active_state=$(<"${runtime_state_file}")
   fi
-  if [[ -n ${active_state} && ${active_state} != "${state_dir}" ]]; then
+  if [[ -n ${active_state} && ${active_state} != "${expected_state}" ]]; then
     remaining=$(find "${leases_dir}" -mindepth 1 -maxdepth 1 -print -quit)
     [[ -z ${remaining} ]] ||
-      fail "the shared runtime is active with a different XDG_STATE_HOME"
-    stop_shared_services_if_idle || fail "could not stop the old store daemon"
+      fail "the shared runtime is active with a different store mode or XDG_STATE_HOME"
+    stop_service store "$store_socket" || fail "could not stop the old local store daemon"
   fi
-  if [[ ${active_state} != "${state_dir}" ]]; then
+  if [[ ${active_state} != "${expected_state}" ]]; then
     rm -f "$metadata_current" "$metadata_index_dirty"
     find "${imported_closures_dir}" -mindepth 1 -maxdepth 1 \
       -type f -name '*.closure' -delete
     temporary="${runtime_state_file}.tmp.$$"
-    printf '%s\n' "${state_dir}" >"${temporary}"
+    printf '%s\n' "${expected_state}" >"${temporary}"
     mv -f "${temporary}" "${runtime_state_file}"
   fi
 }
@@ -329,6 +331,10 @@ initialize() {
     fail "the SuperVM runtime must be on tmpfs, but ${runtime_dir} is ${runtime_fs_type}"
 
   state_dir=${XDG_STATE_HOME:-${HOME}/.local/state}/supervm-v2
+  if [[ ${SUPERVM_STORE_MODE:-local} == managed ]]; then
+    [[ -z ${XDG_STATE_HOME:-} || $XDG_STATE_HOME == "$HOME/.local/state" ]] ||
+      fail "managed store uses the account's default state directory; unset XDG_STATE_HOME"
+  fi
   castore="${state_dir}/castore"
   leases_dir="${runtime_dir}/leases"
   store_socket="${runtime_dir}/store.sock"
@@ -374,16 +380,32 @@ initialize() {
   exec 8>"${services_lock}"
 }
 
+select_store_endpoint() {
+  case ${SUPERVM_STORE_MODE:-local} in
+    local)
+      ensure_castore
+      storage_endpoint=$store_socket
+      ;;
+    managed)
+      [[ -n ${XDG_RUNTIME_DIR:-} ]] || fail "managed store requires XDG_RUNTIME_DIR"
+      storage_endpoint="$XDG_RUNTIME_DIR/supervm-store/store.sock"
+      [[ -S $storage_endpoint ]] ||
+        fail "managed Snix store is unavailable; start supervm-store.service with systemctl --user"
+      ;;
+    *) fail "SUPERVM_STORE_MODE must be local or managed" ;;
+  esac
+}
+
 start_shared_services() {
   flock 8
   prune_leases
   bind_runtime_state
   create_lease
-  ensure_castore
-  export BLOB_STORE_ADDR="grpc+unix:${store_socket}"
-  export CHUNK_STORE_ADDR="grpc+unix:${store_socket}"
-  export DIRECTORY_SERVICE_ADDR="grpc+unix:${store_socket}"
-  export PATH_INFO_SERVICE_ADDR="grpc+unix:${store_socket}"
+  select_store_endpoint
+  export BLOB_STORE_ADDR="grpc+unix:${storage_endpoint}"
+  export CHUNK_STORE_ADDR="grpc+unix:${storage_endpoint}"
+  export DIRECTORY_SERVICE_ADDR="grpc+unix:${storage_endpoint}"
+  export PATH_INFO_SERVICE_ADDR="grpc+unix:${storage_endpoint}"
   flock -u 8
 }
 

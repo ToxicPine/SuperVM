@@ -107,3 +107,23 @@ preparing:
 nix run .#supervm -- prepare --dax=always ./vm-a
 nix run .#supervm -- launch ./vm-a
 ```
+
+### Run the shared Snix store as a NixOS user service
+
+Import `nixosModules.host` and set `services.supervm.managedStore = true`.
+After stopping any existing local SuperVM launches, start the service as
+the same user who runs SuperVM:
+
+```console
+systemctl --user start supervm-store.service
+export SUPERVM_STORE_MODE=managed
+supervm prepare ./my-vm
+supervm launch ./my-vm
+```
+
+The service owns the default `~/.local/state/supervm-v2` store and exposes
+its administrative socket only to that user. Managed mode does not fall
+back to starting a local daemon; don't mix both modes against the same
+database. It changes shared store process ownership only: per-VM metadata
+and filesystem workers still launch with the VM, and local gRPC is still
+used. Native systemd and KVM runtime validation is pending.
