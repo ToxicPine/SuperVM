@@ -20,9 +20,26 @@ in
       description = "Prepared guests available as manually started user services.";
       type = lib.types.attrsOf (
         lib.types.submodule {
-          options.stateDirectory = lib.mkOption {
-            type = lib.types.strMatching "/.+";
-            description = "Absolute path to an already prepared SuperVM state directory.";
+          options = {
+            stateDirectory = lib.mkOption {
+              type = lib.types.strMatching "/.+";
+              description = "Absolute path to an already prepared SuperVM state directory.";
+            };
+            memoryMaxMiB = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "Maximum memory charged to the guest unit, in MiB (not guest RAM size).";
+            };
+            cpuQuotaPercent = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "CPU quota as a percentage of one CPU, summed across the guest unit.";
+            };
+            tasksMax = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = null;
+              description = "Maximum processes and threads in the guest unit.";
+            };
           };
         }
       );
@@ -70,6 +87,19 @@ in
             KillMode = "mixed";
             TimeoutStopSec = "45s";
             UMask = "0077";
+            MemoryAccounting = true;
+            CPUAccounting = true;
+            IOAccounting = true;
+            TasksAccounting = true;
+          }
+          // lib.optionalAttrs (guest.memoryMaxMiB != null) {
+            MemoryMax = "${toString guest.memoryMaxMiB}M";
+          }
+          // lib.optionalAttrs (guest.cpuQuotaPercent != null) {
+            CPUQuota = "${toString guest.cpuQuotaPercent}%";
+          }
+          // lib.optionalAttrs (guest.tasksMax != null) {
+            TasksMax = guest.tasksMax;
           };
         }
       ) cfg.guests;

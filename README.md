@@ -135,3 +135,24 @@ to the host configuration. Then run
 store dependency and stops if that dependency goes away. It never prepares
 or rebuilds the guest. Use `journalctl --user -u supervm-guest-web.service`
 for console output; the unit does not provide an interactive console.
+
+Guest user units enable memory, CPU, I/O, and task accounting. Limits are
+optional and unset by default. For example:
+
+```nix
+services.supervm.guests.web = {
+  stateDirectory = "/absolute/path/to/my-vm";
+  memoryMaxMiB = 1536;
+  cpuQuotaPercent = 175;
+  tasksMax = 128;
+};
+```
+
+These limits apply to the whole guest unit, including crosvm and its per-VM
+Snix workers, not to guest RAM alone. The managed shared store is a different
+unit. Inspect both with `systemctl --user show UNIT -p ControlGroup -p MemoryCurrent -p CPUUsageNSec -p TasksCurrent`.
+Cgroup memory numbers report charges, not a fair division of shared pages:
+a shared cache page can be charged to one unit while other guests use it.
+Do not sum per-process RSS or treat a guest's cgroup charge as its private
+memory; measure the whole deployment separately. Test limits on the target
+host before enabling them, especially when starting several guests together.
