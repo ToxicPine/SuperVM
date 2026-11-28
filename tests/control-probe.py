@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Black-box check against the packaged Snix Nix daemon executable."""
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def send(stream, **message):
+    body = json.dumps(message).encode()
+    stream.sendall(struct.pack(">I", len(body)) + body)
+
+
+def receive(stream):
+    size, = struct.unpack(">I", stream.read(4))
+    return json.loads(stream.read(size))
+
+
+def exercise(binary, allowed_uid, authorized):
+    with tempfile.TemporaryDirectory(prefix="svm-ctl-", dir="/tmp") as work:
+        path = str(Path(work) / "control.sock")
+        proc = subprocess.Popen(
+            [binary, "--control-probe-socket", path, "--control-probe-uid", str(allowed_uid)]
+        )
+        try:
+            deadline = time.monotonic() + 5
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(4)
+                while True:
+                    try:
+                        connection.connect(path)
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if proc.poll() is not None or time.monotonic() >= deadline:
+                            raise RuntimeError("control listener did not start") from None
+                        time.sleep(0.02)
+
+                with connection.makefile("rb") as stream:
+                    if not authorized:
+                        assert stream.read(1) == b"", "unauthorized connection remained open"
+                        return
+                    send(connection, op="hello", version=1)
+                    assert receive(stream) == {"op": "hello", "version": 1}
+                    send(connection, op="register", manifest_id="test", cid=3, instance_id="test")
+                    assert receive(stream) == {"op": "error", "code": "endpoint_failed"}
+                    assert stream.read(1) == b"", "failed registration left connection open"
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+
+
+if __name__ == "__main__":
+    exercise(sys.argv[1], os.getuid(), authorized=True)
+    exercise(sys.argv[1], os.getuid() ^ 1, authorized=False)
+    print("PASS: live control hello, fail-closed registration, and wrong-UID disconnect")

@@ -248,3 +248,16 @@ reports that it is using runtime-local reservations outside the pool range.
 This coordinates participating launchers; external device collisions still
 fail at KVM/vsock setup, and registration leases and retry are not implemented.
 `bash tests/cid-pool.sh` checks lock contention, exhaustion, and reuse.
+
+### Live handshake probe
+
+The patched Snix Nix-daemon binary accepts
+`--control-probe-socket PATH --control-probe-uid UID` in place of running
+the Nix protocol daemon. Use a new path in an operator-controlled directory.
+The probe authenticates the Unix peer, negotiates v1, and replies
+`endpoint_failed` to every registration without allocating a CID lease
+or starting endpoints. It is not a VM-serving mode.
+
+Run `python3 tests/control-probe.py /path/to/bin/snix-nix-daemon` against
+the built binary to check negotiation, registration denial, and wrong-UID
+disconnect over real Unix sockets. This passed on ARM64 macOS.
