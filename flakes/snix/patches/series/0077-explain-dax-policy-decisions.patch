@@ -1,0 +1,131 @@
+From c4c1c83c47ec4b36f44beac8d179ad5c649ce059 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:43:52 +0000
+Subject: [PATCH] Explain the effective Snix DAX mapping decision
+
+---
+ snix/castore/src/fs/dax.rs | 52 ++++++++++++++++++++++++++++++++------
+ snix/castore/src/fs/mod.rs | 17 ++++++++-----
+ 2 files changed, 54 insertions(+), 15 deletions(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index 97b9b6cd0..4d359b4b3 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -41,23 +41,59 @@ pub struct DigestPolicy {
+     pub deny: std::collections::HashSet<B3Digest>,
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum DigestDecision {
++    ExplicitDeny,
++    ExplicitAllow,
++    Declared,
++    WholeStore,
++    Unmarked,
++}
++
++impl DigestDecision {
++    pub fn permits(self) -> bool {
++        matches!(
++            self,
++            Self::ExplicitAllow | Self::Declared | Self::WholeStore
++        )
++    }
++}
++
+ impl DigestPolicy {
+-    pub fn permits(&self, digest: &B3Digest, otherwise_allowed: bool) -> bool {
+-        !self.deny.contains(digest) && (otherwise_allowed || self.allow.contains(digest))
++    pub fn decide(&self, digest: &B3Digest, marked: bool, whole_store: bool) -> DigestDecision {
++        if self.deny.contains(digest) {
++            DigestDecision::ExplicitDeny
++        } else if self.allow.contains(digest) {
++            DigestDecision::ExplicitAllow
++        } else if marked {
++            DigestDecision::Declared
++        } else if whole_store {
++            DigestDecision::WholeStore
++        } else {
++            DigestDecision::Unmarked
++        }
+     }
+ }
+ 
+ #[test]
+-fn digest_policy_denial_overrides_every_allow() {
++fn digest_policy_reports_precedence_and_enforcement() {
++    use DigestDecision::*;
++
+     let digest = *crate::fixtures::HELLOWORLD_BLOB_DIGEST;
+     let mut policy = DigestPolicy::default();
+-    assert!(!policy.permits(&digest, false));
+-    assert!(policy.permits(&digest, true));
++    assert_eq!(policy.decide(&digest, false, false), Unmarked);
++    assert_eq!(policy.decide(&digest, true, true), Declared);
++    assert_eq!(policy.decide(&digest, false, true), WholeStore);
+     policy.allow.insert(digest);
+-    assert!(policy.permits(&digest, false));
++    assert_eq!(policy.decide(&digest, true, true), ExplicitAllow);
+     policy.deny.insert(digest);
+-    assert!(!policy.permits(&digest, false));
+-    assert!(!policy.permits(&digest, true));
++    assert_eq!(policy.decide(&digest, true, true), ExplicitDeny);
++    for reason in [ExplicitAllow, Declared, WholeStore] {
++        assert!(reason.permits());
++    }
++    for reason in [ExplicitDeny, Unmarked] {
++        assert!(!reason.permits());
++    }
+ }
+ 
+ /// A directory of blob contents materialized as files, keyed by blob digest.
+diff --git a/snix/castore/src/fs/mod.rs b/snix/castore/src/fs/mod.rs
+index fcdbf347c..742b0b2e4 100644
+--- a/snix/castore/src/fs/mod.rs
++++ b/snix/castore/src/fs/mod.rs
+@@ -660,7 +660,9 @@ where
+         self.perfile_dax.load(Ordering::Relaxed)
+             && self.dax_cache.is_some()
+             && match self.index().and_then(|i| i.record(ino)) {
+-                Some(Record::File { digest, dax, .. }) => self.dax_policy.permits(&digest, dax),
++                Some(Record::File { digest, dax, .. }) => {
++                    self.dax_policy.decide(&digest, dax, false).permits()
++                }
+                 _ => false,
+             }
+     }
+@@ -799,7 +801,8 @@ where
+             && match inode_data {
+                 InodeData::Regular(digest, ..) => self
+                     .dax_policy
+-                    .permits(digest, inode_data.attrs().attrs().dax),
++                    .decide(digest, inode_data.attrs().attrs().dax, false)
++                    .permits(),
+                 _ => false,
+             }
+     }
+@@ -1625,15 +1628,15 @@ where
+             },
+         };
+ 
+-        if !self
++        let decision = self
+             .dax_policy
+-            .permits(&blob_digest, self.dax_allow_unmarked || dax_marked)
+-        {
++            .decide(&blob_digest, dax_marked, self.dax_allow_unmarked);
++        Span::current().record("blob.digest", blob_digest.to_string());
++        debug!(?decision, "resolved DAX eligibility for authorized inode");
++        if !decision.permits() {
+             return Err(io::Error::from_raw_os_error(libc::EACCES));
+         }
+ 
+-        Span::current().record("blob.digest", blob_digest.to_string());
+-
+         // SAFETY: sysconf takes a scalar selector and does not access guest memory.
+         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+         if page_size <= 0 {
+-- 
+2.54.0
+

@@ -323,3 +323,9 @@ lifetime. Denial wins over explicit allowance, in-NAR hints, and
 not make an unauthorized path or inode visible. In whole-store mode a
 denied mapping can fail rather than be transparently read in buffered
 mode. No claim about cache side-channel isolation follows from this policy.
+
+At debug log level, an authorized inode's DAX setup request records the
+effective rule: explicit denial, explicit allowance, in-NAR declaration,
+whole-store mode, or unmarked. This explains DAX policy only. Passing it
+does not establish alignment, backing-file availability, or successful
+vhost-user mapping.
