@@ -32,3 +32,27 @@ done
 nix eval --impure --json --expr '
   let f = builtins.getFlake ("path:" + toString ./.);
   in assert !(f.packages ? aarch64-linux); true' | grep -Fxq true
+
+artifacts() {
+  SYSTEM=$1 nix eval --impure --raw --expr '
+    let f = builtins.getFlake ("path:" + toString ./.);
+    in (f.lib.supervm.mkBootArtifacts {
+      system = builtins.getEnv "SYSTEM";
+      daxMode = "never";
+    }).buildCommand'
+}
+artifacts x86_64-linux >"$work/boot-x86"
+artifacts aarch64-linux >"$work/boot-arm"
+for file in "$work/boot-x86" "$work/boot-arm"; do
+  grep -Fq '"$out/system"' "$file"
+  grep -Fq '"$out/base-initrd"' "$file"
+  grep -Fq '"$out/boot.json"' "$file"
+  if grep -Eq 'microvm-run|unused-supervm|state.img' "$file"; then
+    echo "runner or host deployment path leaked into boot artifacts" >&2
+    exit 1
+  fi
+done
+kernel=$(awk '/\/kernel-image / { print $3 }' "$work/boot-x86")
+ranges=$(awk '/\/ranges.json / { print $3 }' "$work/boot-x86")
+[[ -n $kernel && -n $ranges && ${kernel%/*} == "${ranges%/*}" ]]
+! grep -Fq '"$out/ranges.json"' "$work/boot-arm"

@@ -156,3 +156,17 @@ a shared cache page can be charged to one unit while other guests use it.
 Do not sum per-process RSS or treat a guest's cgroup charge as its private
 memory; measure the whole deployment separately. Test limits on the target
 host before enabling them, especially when starting several guests together.
+
+### Build boot artifacts without a launcher
+
+`lib.supervm.mkBootArtifacts { profile = { flakeRef = "..."; attribute = "..."; }; }`
+builds a guest bundle with `system`, `kernel`, `base-initrd`, and a versioned
+`boot.json` descriptor. Drop `profile` for the default guest. On x86_64 the
+bundle includes `ranges.json` from the same derivation as the direct-boot
+kernel. ARM64 requires `system = "aarch64-linux"; daxMode = "never";`.
+
+The bundle does not start a VM or provision storage. Use its `system` as
+the Snix closure root. A direct VMM invocation still needs a private state
+volume, virtio-fs and metadata endpoints, and a per-launch metadata credential
+appended to the base initrd. The bundle makes NixOS build outputs independent
+of those runtime inputs; the wrapper-free boot flow is not validated yet.

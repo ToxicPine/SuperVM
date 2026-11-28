@@ -111,6 +111,17 @@
         # Explicit development entry point only; not a release package or app.
         supervm.arm64DevelopmentLauncher = supervmLauncherFor "aarch64-linux";
 
+        supervm.mkBootArtifacts =
+          args:
+          self.lib.supervm.mkRunner (
+            args
+            // {
+              bootArtifactsOnly = true;
+              upperStoreDir = "/unused-supervm-state";
+              lowerStoreFsSocket = "/unused-supervm-fs.sock";
+            }
+          );
+
         supervm.mkRunner = import ./super/mk-runner.nix {
           inherit (nixpkgs) lib;
           inherit

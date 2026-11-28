@@ -26,6 +26,8 @@
 
   # A null profile selects the built-in minimal guest for this system.
   profile ? null,
+
+  bootArtifactsOnly ? false,
 }:
 
 let
@@ -74,6 +76,41 @@ let
       guestKernel = guestKernelFor system;
     };
   };
+  # Endpoints and writable state are supplied at launch; they are not
+  # embedded in the boot bundle.
+  bootArtifacts =
+    let
+      pkgs = sys.pkgs;
+      cfg = sys.config;
+      kernel = cfg.microvm.kernel;
+      linuxTarget = pkgs.linux.target or pkgs.stdenv.hostPlatform.linux-kernel.target;
+      ranges = pkgs.callPackage ./kernel-image-ranges { guestKernel = kernel; };
+      image = if arm64BootOnly then "${kernel.out}/${linuxTarget}" else "${ranges}/kernel-image";
+      manifest = pkgs.writeText "supervm-boot.json" (
+        builtins.toJSON {
+          version = 1;
+          architecture = system;
+          daxMode = cfg.supervm.dax.mode;
+          virtiofsTag = cfg.supervm.lowerTag;
+          kernelParams = cfg.microvm.kernelParams;
+          sealing = if arm64BootOnly then "none" else "x86-precomputed-ranges";
+        }
+      );
+    in
+    assert pkgs.stdenv.hostPlatform.system == system;
+    pkgs.runCommand "supervm-boot-artifacts" { } (
+      ''
+        mkdir -p "$out"
+        ln -s ${lib.escapeShellArg image} "$out/kernel"
+        ln -s ${lib.escapeShellArg baseInitrd} "$out/base-initrd"
+        ln -s ${lib.escapeShellArg cfg.system.build.toplevel} "$out/system"
+        ln -s ${manifest} "$out/boot.json"
+      ''
+      + lib.optionalString (!arm64BootOnly) ''
+        ln -s ${ranges}/ranges.json "$out/ranges.json"
+      ''
+    );
+
 in
 
 lib.throwIfNot upperStoreDirIsAbsolute
@@ -86,19 +123,26 @@ lib.throwIfNot upperStoreDirIsAbsolute
         "always"
       ])
       "supervm: daxMode must be one of never, inode, or always; got '${daxMode}'"
-      (lib.throwIf (arm64BootOnly && daxMode != "never")
-        "supervm: ARM64 development boot requires explicit daxMode = \"never\"; sealing and DAX are not enabled"
-        (sys.config.microvm.declaredRunner.overrideAttrs (old: {
-          buildCommand = old.buildCommand + ''
-            printf '%s\n' ${lib.escapeShellArg sys.config.supervm.dax.mode} > "$out/share/microvm/dax-mode"
-            cp -L "$out/bin/microvm-run" "$out/bin/microvm-run.private"
-            chmod u+w "$out/bin/microvm-run.private"
-            mv -f "$out/bin/microvm-run.private" "$out/bin/microvm-run"
-            rm -f "$out/share/microvm/vsock-cid"
-            substituteInPlace "$out/bin/microvm-run" --replace-fail '--vsock 2147483647' '--vsock "''${SUPERVM_INSTANCE_CID:?launch through supervm}"'
-            touch "$out/share/microvm/private-boot-v1"
-            printf '%s\n' ${lib.escapeShellArg system} > "$out/share/microvm/guest-system"
-            ln -s ${lib.escapeShellArg baseInitrd} "$out/share/microvm/base-initrd"
-          '';
-        })))
+      (
+        lib.throwIf (arm64BootOnly && daxMode != "never")
+          "supervm: ARM64 development boot requires explicit daxMode = \"never\"; sealing and DAX are not enabled"
+          (
+            if bootArtifactsOnly then
+              bootArtifacts
+            else
+              sys.config.microvm.declaredRunner.overrideAttrs (old: {
+                buildCommand = old.buildCommand + ''
+                  printf '%s\n' ${lib.escapeShellArg sys.config.supervm.dax.mode} > "$out/share/microvm/dax-mode"
+                  cp -L "$out/bin/microvm-run" "$out/bin/microvm-run.private"
+                  chmod u+w "$out/bin/microvm-run.private"
+                  mv -f "$out/bin/microvm-run.private" "$out/bin/microvm-run"
+                  rm -f "$out/share/microvm/vsock-cid"
+                  substituteInPlace "$out/bin/microvm-run" --replace-fail '--vsock 2147483647' '--vsock "''${SUPERVM_INSTANCE_CID:?launch through supervm}"'
+                  touch "$out/share/microvm/private-boot-v1"
+                  printf '%s\n' ${lib.escapeShellArg system} > "$out/share/microvm/guest-system"
+                  ln -s ${lib.escapeShellArg baseInitrd} "$out/share/microvm/base-initrd"
+                '';
+              })
+          )
+      )
   )
