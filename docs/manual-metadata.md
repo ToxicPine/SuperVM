@@ -105,3 +105,8 @@ a parity test for either sharing mechanism. If crosvm returns, stop both
 listeners and wait for both before cleaning up or releasing the CID.
 The flags were checked against the pinned runner and seal patches; the
 full command sequence still needs a native Linux boot.
+
+Before running the recipe on Linux, run `bash tests/native-boot-bundle.sh`
+to build the no-DAX bundle and check its realized kernel, range manifest,
+initrd, state-volume requirements, and kernel command line. This gate takes
+no KVM access and does not exercise actual device attachment or sealing.
