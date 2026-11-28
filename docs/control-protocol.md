@@ -345,3 +345,12 @@ evaluate the same configuration offline. Pass `--marked` to model an
 in-NAR hint; add the same digest or whole-store flags as the worker.
 The answer is conditional on those inputs: it does not look up the
 file, verify a declaration, authorize an inode, or attempt a mapping.
+
+Use `--dax-cache-domain NAME` with `--dax-backing-dir ROOT` to keep
+content-addressed materializations and cache locks separate by host-chosen
+domain. Workers in the same domain use `ROOT/domain-NAME` and can reuse
+backing inodes. Give that resolved directory to `dax-cache-prune`. Names
+are 1–64 lowercase ASCII letters, digits, dashes, or underscores.
+The root must be private to trusted host operators; the domain setting
+does not sandbox a worker, partition the authoritative store, or affect
+KSM. Omitting it uses the backing directory directly.

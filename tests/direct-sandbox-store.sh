@@ -29,12 +29,12 @@ snix store index "$state/index"
 test -s "$state/index"
 
 snix store virtiofs --closure-root "$root" \
-  --metadata-index "$state/index" --dax-backing-dir "$state/dax" --ready-file "$state/fs.ready" --tag snix "$state/fs.sock" >"$state/log" 2>&1 &
+  --metadata-index "$state/index" --dax-backing-dir "$state/dax" --dax-cache-domain smoke --ready-file "$state/fs.ready" --tag snix "$state/fs.sock" >"$state/log" 2>&1 &
 pid=$!
 for ((attempt=0; attempt<100; attempt++)); do
   if [[ -S "$state/fs.sock" && -f "$state/fs.ready" ]] &&
      IFS= read -r marker <"$state/fs.ready" && [[ $marker == ready ]] && kill -0 "$pid" 2>/dev/null; then
-    if snix store dax-cache-prune "$state/dax" >"$state/prune.log" 2>&1; then
+    if snix store dax-cache-prune "$state/dax/domain-smoke" >"$state/prune.log" 2>&1; then
       echo 'FAIL: maintenance acquired a live worker cache' >&2
       exit 1
     fi
@@ -42,7 +42,7 @@ for ((attempt=0; attempt<100; attempt++)); do
     kill "$pid"
     wait "$pid" || :
     pid=
-    test "$(snix store dax-cache-prune "$state/dax")" = 'dry_run entries=0 logical_bytes=0 staging_entries=0 staging_logical_bytes=0'
+    test "$(snix store dax-cache-prune "$state/dax/domain-smoke")" = 'dry_run entries=0 logical_bytes=0 staging_entries=0 staging_logical_bytes=0'
 
     echo 'PASS: local Snix ingestion, index creation, scoped worker readiness and DAX lease lifecycle'
     exit 0
