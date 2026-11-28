@@ -121,3 +121,9 @@ Patch 0015 removes the old seal-all command. The report-ready status is
 now 0x53564d10, and the guest kernel checks it before sending any
 words. Mixed old/new kernel and VMM combinations fail during the
 handshake instead of sealing a different set of pages.
+
+The reporting kernel rejects sealing with guest read-only protections
+disabled and fails after five seconds of guest monotonic time if the
+VMM continues to report pending. This is a guest liveness check, not a
+host watchdog: a VMM that never resumes a stopped vCPU must be handled
+by host lifecycle supervision.

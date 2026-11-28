@@ -10,8 +10,8 @@ excludes. Enable the handshake with the supervm_seal boot parameter.
 ---
  arch/x86/Kconfig              | 14 +++++++++--
  arch/x86/kernel/alternative.c |  5 +++-
- init/main.c                   | 78 +
- 3 files changed, 94 insertions(+), 3 deletions(-)
+ init/main.c                   | 85 +
+ 3 files changed, 101 insertions(+), 3 deletions(-)
 
 diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
 index f3f7cb0..6eae0fb 100644
@@ -78,11 +78,12 @@ diff --git a/init/main.c b/init/main.c
 index 96f93bb..3c60c5a 100644
 --- a/init/main.c
 +++ b/init/main.c
-@@ -1553,6 +1553,83 @@ static int __init set_debug_rodata(char *str)
+@@ -1553,6 +1553,90 @@ static int __init set_debug_rodata(char *str)
  early_param("rodata", set_debug_rodata);
  #endif
  
 +#ifdef CONFIG_SUPERVM_BOOT_SEAL
++#include <linux/ktime.h>
 +#include <asm/sections.h>
 +#include <asm/page.h>
 +
@@ -130,9 +131,12 @@ index 96f93bb..3c60c5a 100644
 +	unsigned long left = min(end, (unsigned long)__static_call_text_start & PAGE_MASK);
 +	unsigned long right = max(start, PAGE_ALIGN((unsigned long)__static_call_text_end));
 +	u32 count = (start < left) + (right < end);
++	ktime_t deadline;
 +
 +	if (!supervm_seal_requested)
 +		return;
++	if (!rodata_enabled)
++		panic("SuperVM sealing requires kernel read-only protections");
 +	if (inl(SUPERVM_SEAL_PORT) != SUPERVM_SEAL_READY)
 +		panic("SuperVM boot memory sealing protocol unavailable");
 +	if (!count)
@@ -143,6 +147,7 @@ index 96f93bb..3c60c5a 100644
 +		supervm_report_range(start, left);
 +	if (right < end)
 +		supervm_report_range(right, end);
++	deadline = ktime_add_ms(ktime_get(), 5000);
 +	outl(SUPERVM_SEAL_REQUEST, SUPERVM_SEAL_PORT);
 +	for (;;) {
 +		u32 status = inl(SUPERVM_SEAL_PORT);
@@ -151,6 +156,8 @@ index 96f93bb..3c60c5a 100644
 +			break;
 +		if (status != SUPERVM_SEAL_PENDING)
 +			panic("SuperVM boot memory sealing failed");
++		if (ktime_compare(ktime_get(), deadline) >= 0)
++			panic("SuperVM boot memory sealing timed out");
 +		cpu_relax();
 +	}
 +	pr_info("SuperVM core text sealed by VMM\n");
@@ -162,7 +169,7 @@ index 96f93bb..3c60c5a 100644
  static void mark_readonly(void)
  {
  	if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) && rodata_enabled) {
-@@ -1607,6 +1684,7 @@ static int __ref kernel_init(void *unused)
+@@ -1607,6 +1691,7 @@ static int __ref kernel_init(void *unused)
  	 * to finalize PTI.
  	 */
  	pti_finalize();
