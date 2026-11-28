@@ -21,7 +21,7 @@ def receive(stream):
     return json.loads(stream.read(size))
 
 
-def exercise(binary, allowed_uid, authorized):
+def exercise(binary, allowed_uid, authorized, crosvm=None):
     with tempfile.TemporaryDirectory(prefix="svm-ctl-", dir="/tmp") as work:
         path = str(Path(work) / "control.sock")
         proc = subprocess.Popen(
@@ -49,6 +49,10 @@ def exercise(binary, allowed_uid, authorized):
                     send(connection, op="register", manifest_id="test", cid=3, instance_id="test")
                     assert receive(stream) == {"op": "error", "code": "endpoint_failed"}
                     assert stream.read(1) == b"", "failed registration left connection open"
+                    if crosvm:
+                        subprocess.run(
+                            [crosvm, "snix-control-probe", path], timeout=5, check=True
+                        )
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -61,6 +65,6 @@ def exercise(binary, allowed_uid, authorized):
 
 
 if __name__ == "__main__":
-    exercise(sys.argv[1], os.getuid(), authorized=True)
+    exercise(sys.argv[1], os.getuid(), authorized=True, crosvm=next(iter(sys.argv[2:]), None))
     exercise(sys.argv[1], os.getuid() ^ 1, authorized=False)
     print("PASS: live control hello, fail-closed registration, and wrong-UID disconnect")

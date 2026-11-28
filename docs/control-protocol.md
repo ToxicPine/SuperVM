@@ -261,3 +261,9 @@ or starting endpoints. It is not a VM-serving mode.
 Run `python3 tests/control-probe.py /path/to/bin/snix-nix-daemon` against
 the built binary to check negotiation, registration denial, and wrong-UID
 disconnect over real Unix sockets. This passed on ARM64 macOS.
+
+Pass a second argument, the built crosvm executable, to also exercise its
+`snix-control-probe` subcommand against the same listener. On ARM64 macOS
+the crosvm client module compiled in a standalone harness and negotiated v1
+with the real Snix process. The full Linux crosvm CLI still needs a build
+and run on the target platform.
