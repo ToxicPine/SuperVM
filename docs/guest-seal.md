@@ -127,3 +127,10 @@ disabled and fails after five seconds of guest monotonic time if the
 VMM continues to report pending. This is a guest liveness check, not a
 host watchdog: a VMM that never resumes a stopped vCPU must be handled
 by host lifecycle supervision.
+
+For a native strict-subset fixture, use
+`awk -v expected_writable_kib=N -v expected_sealed_kib=M -f tests/sealed-smaps.awk /proc/PID/smaps`
+after KSM converges, substituting the actual unselected and selected
+host mapping sizes. The check rejects KSM advice or accounting on
+writable private VMAs. It does not replace the KVM write-rejection
+test. The synthetic checker suite is `bash tests/sealed-smaps-test.sh`.
