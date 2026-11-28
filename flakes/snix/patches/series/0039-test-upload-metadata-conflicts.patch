@@ -1,0 +1,93 @@
+From 4e818cc6bec7d80a3f584c7e835b4357a30951d0 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:19:39 +0000
+Subject: [PATCH] Test content metadata conflicts on repeat import
+
+---
+ snix/cli/store/src/upload_closure.rs | 61 +++++++++++++++++++++++++---
+ 1 file changed, 55 insertions(+), 6 deletions(-)
+
+diff --git a/snix/cli/store/src/upload_closure.rs b/snix/cli/store/src/upload_closure.rs
+index 25a935d0c..d20ebf983 100644
+--- a/snix/cli/store/src/upload_closure.rs
++++ b/snix/cli/store/src/upload_closure.rs
+@@ -52,14 +52,14 @@ pub async fn already_imported(
+     path: &StorePath,
+     metadata: &PathMetadata,
+ ) -> std::io::Result<bool> {
+-    let Some(info) = service.get(*path.digest()).await.map_err(std::io::Error::other)? else {
++    let Some(info) = service
++        .get(*path.digest())
++        .await
++        .map_err(std::io::Error::other)?
++    else {
+         return Ok(false);
+     };
+-    if info.store_path.name() != path.name()
+-        || info.nar_size != metadata.nar_size
+-        || info.nar_sha256 != metadata.nar_sha256
+-        || !info.references.iter().collect::<HashSet<_>>().eq(&metadata.references.iter().collect())
+-    {
++    if !same_content_metadata(&info, path, metadata) {
+         return Err(std::io::Error::new(
+             std::io::ErrorKind::InvalidData,
+             format!("stored path metadata conflicts with upload: {path}"),
+@@ -68,6 +68,55 @@ pub async fn already_imported(
+     Ok(true)
+ }
+ 
++fn same_content_metadata(info: &PathInfo, path: &StorePath, metadata: &PathMetadata) -> bool {
++    info.store_path.digest() == path.digest()
++        && info.store_path.name() == path.name()
++        && info.nar_size == metadata.nar_size
++        && info.nar_sha256 == metadata.nar_sha256
++        && info.references.iter().collect::<HashSet<_>>() == metadata.references.iter().collect()
++}
++
++#[test]
++fn already_imported_metadata_must_match() {
++    let parse = |name: &str| {
++        StorePath::from_absolute_path(
++            format!("/nix/store/00000000000000000000000000000000-{name}").as_bytes(),
++        )
++        .unwrap()
++    };
++    let path = parse("original");
++    let alias = parse("alias");
++    let mut metadata = PathMetadata {
++        nar_size: 136,
++        nar_sha256: [1; 32],
++        references: vec![],
++        deriver: None,
++        signatures: vec![],
++    };
++    let info = PathInfo {
++        store_path: path.clone(),
++        node: snix_castore::Node::Symlink {
++            target: "/test".try_into().unwrap(),
++        },
++        nar_size: metadata.nar_size,
++        nar_sha256: metadata.nar_sha256,
++        references: vec![],
++        deriver: None,
++        signatures: vec![],
++        ca: None,
++    };
++    assert!(same_content_metadata(&info, &path, &metadata));
++    assert!(!same_content_metadata(&info, &alias, &metadata));
++    metadata.nar_size += 1;
++    assert!(!same_content_metadata(&info, &path, &metadata));
++    metadata.nar_size -= 1;
++    metadata.nar_sha256[0] ^= 1;
++    assert!(!same_content_metadata(&info, &path, &metadata));
++    metadata.nar_sha256[0] ^= 1;
++    metadata.references.push(parse("reference"));
++    assert!(!same_content_metadata(&info, &path, &metadata));
++}
++
+ /// Takes a closure of store path metadata (keyed by StorePath),
+ /// and uploads it to the passed services.
+ ///
+-- 
+2.54.0
+
