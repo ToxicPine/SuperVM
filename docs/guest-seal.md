@@ -85,3 +85,10 @@ helper validates every index before changing any mapping and can protect a
 strict subset. The existing x86 trigger still selects all preconfigured
 private slots, not a guest-reported subset. Native regression test:
 `cargo test -p vm_memory host_seal_preflights_all_indices_and_protects_only_selected_slots`.
+
+Patch 0012 adds test-only transport staging for consecutive four-byte
+little-endian writes. Its fixed 1,032-byte buffer lives in the VMM, not in
+guest RAM. An invalid write or any submission consumes the staging
+instance; there is no retry that could turn a rejected request into a
+successful seal. This does not allocate device addresses or expose a live
+guest endpoint. Five standalone parser, slot, and staging tests passed.
