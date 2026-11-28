@@ -305,3 +305,8 @@ in the native Linux two-component gate.
 The standalone CLI build passed 13 tests plus one additional test target, and
 the smoke test passed against that binary on aarch64-darwin.
 
+
+The native component gate also checks that an independently invoked maintenance
+command is refused while a real scoped virtio-fs worker holds the cache lease,
+and succeeds again after the worker exits. This covers process lifetime, not a
+live guest mapping. Shell syntax was checked; the process test requires Linux.
