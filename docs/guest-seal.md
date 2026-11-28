@@ -56,3 +56,18 @@ a known bounded arena, then checks read-only slot and host protections and
 nonzero KSM accounting. Also verify that a rejected report changes no KSM
 eligibility. Prove device exclusion for the selected arena independently;
 the current x86 unsandboxed layout is not evidence of ARM64 parity.
+
+### Report v1 encoding
+
+The parser added by crosvm patch 0009 accepts an eight-byte header
+(`u32 version = 1`, `u32 count`), followed by exactly `count` pairs
+of `u64 GPA, u64 length`, all little-endian. Reports contain 1–64
+ascending, disjoint ranges. Addresses and lengths must be multiples of
+the caller-supplied protection unit; every range must fit the single
+host-supplied candidate arena. This parser does not establish that the
+arena is private or that the requested units correspond to protectable
+KVM slots. The VMM must establish both before calling it in a live path.
+
+The parser is test-only until the transport and arena are wired. Three
+standalone Rust tests passed on Apple Silicon; no guest report was sent
+to a running VM.

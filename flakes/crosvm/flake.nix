@@ -56,6 +56,7 @@
             ./patches/0006-crosvm-name-private-guest-RAM-regions-for-host-accou.patch
             ./patches/0007-crosvm-seal-direct-boot-memory-before-enabling-KSM.patch
             ./patches/0008-crosvm-require-a-negotiated-window-for-DAX-virtio-fs.patch
+            ./patches/0009-validate-guest-seal-reports.patch
           ];
         });
 
