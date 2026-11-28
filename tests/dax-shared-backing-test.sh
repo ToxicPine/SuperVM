@@ -33,3 +33,17 @@ for bad in a private wrong-offset wrong-inode; do
     exit 1
   fi
 done
+
+check_absent() {
+  "${PYTHON:-python3}" "$root/dax-shared-backing.py" --absent \
+    "$work/backing" "$1" "$2" "$work/wrong-offset" "$work/$3"
+}
+check_absent 4096 4096 wrong-inode
+if check_absent 4096 4096 private; then
+  echo 'absence check ignored an overlapping private mapping' >&2
+  exit 1
+fi
+if check_absent 4095 2 wrong-inode; then
+  echo 'absence check ignored a partial overlap' >&2
+  exit 1
+fi

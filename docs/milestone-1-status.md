@@ -329,3 +329,9 @@ leave both commands running until the snapshots are saved. Press Enter to
 release each guest mapping. The helper requests a shared read-only mapping
 and faults each page, but a READY line alone does not imply DAX: buffered
 virtio-fs can also fulfill the request. Require host backing evidence too.
+
+Run the same host checker with `--absent` for a negative control: any overlap
+with the identified backing inode fails, even a partial, private, or
+writable mapping. Keep the known backing file in place for the comparison.
+Use this for `dax=never` or after a confirmed DAX reclaim event; guest
+`munmap` by itself need not immediately reclaim the virtio-fs window.
