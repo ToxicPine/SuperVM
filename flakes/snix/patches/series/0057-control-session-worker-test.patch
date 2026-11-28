@@ -1,0 +1,54 @@
+From a09f7cf372fabdaadbdcf70b82dd59b9219d2f95 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:49:00 +0000
+Subject: [PATCH] Exercise session release with owned worker processes
+
+---
+ snix/cli/nix-daemon/src/control_hello.rs | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/snix/cli/nix-daemon/src/control_hello.rs b/snix/cli/nix-daemon/src/control_hello.rs
+index d57a2a566..ca4793549 100644
+--- a/snix/cli/nix-daemon/src/control_hello.rs
++++ b/snix/cli/nix-daemon/src/control_hello.rs
+@@ -378,17 +378,24 @@ async fn admitted_client_registers_and_releases_over_one_connection() {
+     use super::control_leases::Leases;
+     use std::{collections::BTreeMap, sync::Mutex};
+ 
+-    struct Worker;
++    use super::control_worker::WorkerPair;
++    use tokio::process::Command;
++
++    #[derive(Default)]
++    struct Worker(WorkerPair);
+     impl Endpoints for Worker {
+         async fn start(&mut self) -> io::Result<Ready> {
++            self.0.spawn(
++                Command::new("/bin/sleep").arg("60"),
++                Command::new("/bin/sleep").arg("60"),
++            )?;
+             Ok(Ready::fixture())
+         }
+         async fn wait_failed(&mut self) -> io::Result<()> {
+-            std::future::pending().await
++            self.0.wait_failed().await
+         }
+-
+         async fn drain(&mut self) -> io::Result<()> {
+-            Ok(())
++            self.0.drain().await
+         }
+     }
+ 
+@@ -413,7 +420,7 @@ async fn admitted_client_registers_and_releases_over_one_connection() {
+         |_, cid, instance| {
+             assert_eq!(cid, 3);
+             assert_eq!(instance, "instance");
+-            Worker
++            Worker::default()
+         },
+         Duration::from_secs(1),
+     );
+-- 
+2.54.0
+
