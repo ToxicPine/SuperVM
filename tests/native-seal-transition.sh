@@ -30,3 +30,5 @@ IFS= read -r _
 cat <&8 >"$evidence/after.smaps"
 awk -v expect_ksm=0 -v expected_sealed_kib="$sealed" \
   -v expected_writable_kib="$unselected" -f "$checker" "$evidence/after.smaps"
+"${PYTHON:-python3}" "$(dirname -- "$0")/sealed-vma-layout.py" \
+  "$evidence/before.smaps" "$evidence/after.smaps"
