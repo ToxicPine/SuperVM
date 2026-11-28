@@ -270,3 +270,38 @@ exercises NAR and signature checks, and starts a scoped virtio-fs backend
 with local storage. This does not attach a virtio-fs frontend, boot a VM,
 or test KSM. The script's syntax and non-Linux rejection were checked;
 neither Linux run has been performed here.
+
+### Offline DAX backing-cache maintenance
+
+Snix patch 0064 adds a dry-run inventory and explicit offline prune:
+
+```sh
+nix run .#snix -- store dax-cache-prune /path/to/dax-cache
+# After stopping all VMMs and workers that use this directory and preventing restart:
+nix run .#snix -- store dax-cache-prune /path/to/dax-cache --all-vms-stopped
+```
+
+The prototype launcher uses `${XDG_STATE_HOME:-$HOME/.local/state}/supervm-v2/dax-backing`.
+
+Use only a dedicated, operator-owned DAX backing directory. Participating
+workers hold a shared cache lease for their lifetime; maintenance takes an
+exclusive lease or refuses to proceed. The lease does not cover older workers
+or detect a VMM that retained a descriptor or mapping after its worker exited.
+`--all-vms-stopped` is an operator assertion, not a VMM liveness check. Keep
+launches stopped until maintenance returns. The command removes only regular,
+canonical digest-named files at the top level. It does not remove locks, staging
+files, metadata indexes, or authoritative Snix objects. It is safe to rerun
+against the remaining entries after an interrupted prune.
+
+Reported bytes are the logical lengths of published files, not measured disk
+blocks freed or memory held by mappings. This is an offline reset, not online
+GC, a disk-growth budget, or protection against stale or mixed-version workers.
+
+The aarch64-darwin FUSE-enabled castore suite passed 379 tests (one ignored),
+including shared lease lifetime across clones, exclusive maintenance, dry-run,
+and filtering of unrelated files. The CLI smoke test is independently runnable
+as `SNIX_STORE=/path/to/snix-store bash tests/dax-cache-prune.sh` and is included
+in the native Linux two-component gate.
+The standalone CLI build passed 13 tests plus one additional test target, and
+the smoke test passed against that binary on aarch64-darwin.
+

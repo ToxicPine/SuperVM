@@ -1,0 +1,265 @@
+From fdcad5aeb32052401f948a3835621ae9ca40d1f3 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:07:41 +0000
+Subject: [PATCH] Add offline DAX cache pruning guarded by worker lifetime
+ locks
+
+---
+ snix/castore/src/fs/dax.rs | 134 +++++++++++++++++++++++++++++++++++--
+ snix/castore/src/fs/mod.rs |   2 +-
+ snix/cli/store/src/main.rs |  28 ++++++++
+ 3 files changed, 157 insertions(+), 7 deletions(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index b6a41c40e..36e195125 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -38,7 +38,19 @@ use crate::{B3Digest, blob_engine::BlobEngine};
+ /// Cloning is cheap; clones share the underlying cache. Multiple processes may
+ /// share one directory concurrently.
+ #[derive(Clone)]
+-pub struct DaxCache(Arc<PathBuf>);
++pub struct DaxCache(Arc<CacheHandle>);
++
++struct CacheHandle {
++    dir: PathBuf,
++    _worker_lease: fs::File,
++}
++
++/// Published files counted by offline maintenance, not allocated disk blocks.
++#[derive(Debug, Default, PartialEq, Eq)]
++pub struct CachePruneStats {
++    pub entries: u64,
++    pub logical_bytes: u64,
++}
+ 
+ impl DaxCache {
+     /// Opens (creating if necessary) a cache in `dir`.
+@@ -46,12 +58,47 @@ impl DaxCache {
+         let dir = dir.into();
+         fs::create_dir_all(dir.join(".locks"))?;
+ 
+-        Ok(Self(Arc::new(dir)))
++        let worker_lease = lifecycle_lock(&dir, false)?;
++        Ok(Self(Arc::new(CacheHandle {
++            dir,
++            _worker_lease: worker_lease,
++        })))
++    }
++
++    /// Scan or remove published cache files while excluding participating workers.
++    /// The caller must stop all VMMs using the cache before deleting files:
++    /// the VMM may retain mappings after its worker exits. Deletion is not
++    /// transactional; if an I/O error occurs, retry against the remaining files.
++    pub fn prune_offline(dir: &Path, delete: bool) -> io::Result<CachePruneStats> {
++        let _maintenance = lifecycle_lock(dir, true)?;
++        let mut stats = CachePruneStats::default();
++        for entry in fs::read_dir(dir)? {
++            let entry = entry?;
++            let name = entry.file_name();
++            let name = name.as_encoded_bytes();
++            if name.len() != 64 || !name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
++                continue;
++            }
++            let metadata = fs::symlink_metadata(entry.path())?;
++            if !metadata.is_file() {
++                continue;
++            }
++            let logical_bytes = stats
++                .logical_bytes
++                .checked_add(metadata.len())
++                .ok_or_else(|| io::Error::other("DAX cache size overflow"))?;
++            if delete {
++                fs::remove_file(entry.path())?;
++            }
++            stats.entries += 1;
++            stats.logical_bytes = logical_bytes;
++        }
++        Ok(stats)
+     }
+ 
+     /// The directory backing this cache.
+     pub fn dir(&self) -> &Path {
+-        self.0.as_path()
++        self.0.dir.as_path()
+     }
+ 
+     /// The path at which `digest` is (or would be) materialized.
+@@ -59,7 +106,7 @@ impl DaxCache {
+     /// Digests are hex-encoded here rather than rendered with [B3Digest]'s
+     /// [std::fmt::Display], which uses standard base64 and can contain `/`.
+     fn entry_path(&self, digest: &B3Digest) -> PathBuf {
+-        self.0.join(HEXLOWER.encode(digest.as_ref()))
++        self.dir().join(HEXLOWER.encode(digest.as_ref()))
+     }
+ 
+     fn open_entry(path: &Path) -> io::Result<fs::File> {
+@@ -96,7 +143,7 @@ impl DaxCache {
+                 // A fixed set of lock files caps concurrent materialization
+                 // across processes and makes requests for one digest share work.
+                 let stripe = digest.as_ref()[0] & 0x0f;
+-                let stripe_path = self.0.join(".locks").join(format!("{stripe:x}"));
++                let stripe_path = self.dir().join(".locks").join(format!("{stripe:x}"));
+                 let lock = fs::OpenOptions::new()
+                     .write(true)
+                     .create(true)
+@@ -255,6 +302,35 @@ impl DaxCache {
+     }
+ }
+ 
++fn lifecycle_lock(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
++    let file = fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .create(true)
++        .truncate(false)
++        .mode(0o600)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(dir.join(".locks/lifecycle"))?;
++    if !file.metadata()?.is_file() {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "invalid DAX cache lifecycle lock",
++        ));
++    }
++    match if exclusive {
++        file.try_lock()
++    } else {
++        file.try_lock_shared()
++    } {
++        Ok(()) => Ok(file),
++        Err(fs::TryLockError::Error(err)) => Err(err),
++        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
++            io::ErrorKind::WouldBlock,
++            "DAX cache is in use by a worker or maintenance process",
++        )),
++    }
++}
++
+ fn lock_stripe(lock: &fs::File, wait: Duration) -> io::Result<()> {
+     let deadline = Instant::now() + wait;
+     loop {
+@@ -289,7 +365,9 @@ fn busy_stripe_has_bounded_wait_and_can_be_reused() {
+ 
+ impl std::fmt::Debug for DaxCache {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        f.debug_struct("DaxCache").field("dir", &self.0).finish()
++        f.debug_struct("DaxCache")
++            .field("dir", &self.dir())
++            .finish()
+     }
+ }
+ 
+@@ -319,6 +397,50 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn offline_prune_excludes_workers_and_preserves_unrelated_files() {
++        let dir = TempDir::new().unwrap();
++        let cache = DaxCache::new(dir.path()).unwrap();
++        let peer = DaxCache::new(dir.path()).unwrap();
++        let clone = cache.clone();
++        drop((cache, peer));
++        assert_eq!(
++            DaxCache::prune_offline(dir.path(), true)
++                .unwrap_err()
++                .kind(),
++            std::io::ErrorKind::WouldBlock
++        );
++        drop(clone);
++        let maintenance = super::lifecycle_lock(dir.path(), true).unwrap();
++        assert_eq!(
++            DaxCache::new(dir.path()).unwrap_err().kind(),
++            std::io::ErrorKind::WouldBlock
++        );
++        drop(maintenance);
++
++        let entry = dir.path().join("ab".repeat(32));
++        let unrelated = dir.path().join("keep");
++        let symlink = dir.path().join("cd".repeat(32));
++        let directory = dir.path().join("ef".repeat(32));
++        std::fs::write(&entry, b"data").unwrap();
++        std::fs::write(&unrelated, b"keep").unwrap();
++        std::os::unix::fs::symlink(&unrelated, &symlink).unwrap();
++        std::fs::create_dir(&directory).unwrap();
++        let expected = super::CachePruneStats {
++            entries: 1,
++            logical_bytes: 4,
++        };
++        assert_eq!(
++            DaxCache::prune_offline(dir.path(), false).unwrap(),
++            expected
++        );
++        assert!(entry.exists());
++        assert_eq!(DaxCache::prune_offline(dir.path(), true).unwrap(), expected);
++        assert!(!entry.exists());
++        assert!(unrelated.is_file() && symlink.is_symlink() && directory.is_dir());
++        assert!(DaxCache::new(dir.path()).is_ok());
++    }
++
+     async fn blob_engine_with_helloworld() -> Arc<dyn BlobEngine> {
+         let blob_engine = Arc::new(gen_test_blob_engine()) as Arc<dyn BlobEngine>;
+         let mut w = blob_engine.open_write().await;
+diff --git a/snix/castore/src/fs/mod.rs b/snix/castore/src/fs/mod.rs
+index 3a48565a3..05716d71c 100644
+--- a/snix/castore/src/fs/mod.rs
++++ b/snix/castore/src/fs/mod.rs
+@@ -13,7 +13,7 @@ mod index_tests;
+ #[cfg(feature = "fuse")]
+ pub mod fuse;
+ 
+-#[cfg(any(feature = "virtiofs", test))]
++#[cfg(any(feature = "fuse", feature = "virtiofs", test))]
+ pub mod dax;
+ 
+ #[cfg(all(test, feature = "virtiofs", target_os = "linux"))]
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index d9dea6c21..a715508ec 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -207,6 +207,16 @@ enum Command {
+         #[arg(long, default_value_t = 1 << 30, value_name = "BYTES")]
+         dax_window_size: u64,
+     },
++    /// Inspect or empty an offline DAX backing cache, without touching the store.
++    #[cfg(any(feature = "fuse", feature = "virtiofs"))]
++    DaxCachePrune {
++        #[arg(value_name = "DIR")]
++        directory: PathBuf,
++
++        /// Delete published files. Assert that all VMMs using this cache and their workers are stopped.
++        #[arg(long)]
++        all_vms_stopped: bool,
++    },
+     /// Builds a shared metadata index over the store's root paths.
+     ///
+     /// The index is a flat, mmapable file that `snix store virtiofs
+@@ -765,6 +775,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             // handler above.
+             tokio::task::spawn_blocking(move || fuse_daemon.wait()).await?
+         }
++        #[cfg(any(feature = "fuse", feature = "virtiofs"))]
++        Command::DaxCachePrune {
++            directory,
++            all_vms_stopped,
++        } => {
++            let stats = tokio::task::spawn_blocking(move || {
++                snix_castore::fs::dax::DaxCache::prune_offline(&directory, all_vms_stopped)
++            })
++            .await??;
++            use std::io::Write as _;
++
++            let action = if all_vms_stopped { "pruned" } else { "dry_run" };
++            writeln!(
++                &mut stdout_writer,
++                "{action} entries={} logical_bytes={}",
++                stats.entries, stats.logical_bytes
++            )?;
++        }
+         #[cfg(feature = "virtiofs")]
+         Command::VirtioFs {
+             socket,
+-- 
+2.54.0
+
