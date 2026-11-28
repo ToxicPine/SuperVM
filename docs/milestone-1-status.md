@@ -227,4 +227,5 @@ nix build --no-link --impure --expr '
 
 Patch 0037 also rejects repeated parsed store digests before constructing
 the ingestion DAG, since PathInfo storage is keyed by digest, not by full
-path. The 0036 result does not cover this regression or Linux virtio-fs.
+path. The 0037 aarch64-darwin snapshot passed all 11 CLI store tests,
+including the same-digest alias regression. Linux virtio-fs remains open.
