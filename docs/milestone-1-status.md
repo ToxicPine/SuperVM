@@ -255,3 +255,11 @@ using Nix, without modifying the host's store signatures. It verifies that a
 signed manifest works on initial and repeat import, and that unsigned input,
 a same-name wrong key, and signed-but-altered metadata are rejected. This
 covers the CLI and local storage composition, not the Linux VMM path.
+
+The native guest smoke test accepts an optional expected mount option
+(e.g. `sudo bash tests/native-guest-smoke.sh inode`). It fails if the
+option is absent or differs. Run without an argument to capture mount
+options on kernels that omit the default. A mount option is not evidence
+of SHMEM negotiation or successful DAX mappings; those require separate
+host-side checks. The test also repeats the authorized Nix query after
+the alias denial to detect a listener that stopped serving requests.
