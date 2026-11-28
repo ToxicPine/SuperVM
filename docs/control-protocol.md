@@ -278,3 +278,8 @@ Patch 0068 applies the prototype's 256 MiB per-index limit to direct Snix
 commands as well. Serving rejects an oversized index before mapping or
 parsing it; the CLI refuses to publish oversized output. The publication
 check does not bound the builder's temporary memory or root traversal.
+
+Patch 0069 rejects oversized fixed sections before serializing them and
+checks the exact padded size before allocating the final output buffer.
+Traversal state, interned strings, and temporary sections still consume
+memory; this is not a total peak-memory budget for index construction.
