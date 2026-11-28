@@ -320,3 +320,12 @@ verify the snapshots came from distinct running VMs and the extent came from
 the guest exercise. This does not prove residency, reclaim, or guest mount
 policy. Synthetic checks passed via `bash tests/dax-shared-backing-test.sh`;
 the native exercise remains unverified.
+
+For the guest side of the shared-backing exercise, run
+`python3 tests/dax-hold-extent.py /lower-store/store/PATH/FILE OFFSET LENGTH`
+in each guest, using the same eligible file and a common page-aligned
+extent. Wait for both READY lines before collecting host snapshots and
+leave both commands running until the snapshots are saved. Press Enter to
+release each guest mapping. The helper requests a shared read-only mapping
+and faults each page, but a READY line alone does not imply DAX: buffered
+virtio-fs can also fulfill the request. Require host backing evidence too.
