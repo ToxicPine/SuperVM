@@ -1,0 +1,61 @@
+From 36dfea40651ca1933384471b5423e182d1285063 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:39:01 +0000
+Subject: [PATCH] Exercise real mapped index lifetimes across generation
+ replacement
+
+---
+ snix/castore/src/fs/index/mod.rs | 37 ++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/snix/castore/src/fs/index/mod.rs b/snix/castore/src/fs/index/mod.rs
+index 6b393c974..e6cf73270 100644
+--- a/snix/castore/src/fs/index/mod.rs
++++ b/snix/castore/src/fs/index/mod.rs
+@@ -93,6 +93,43 @@ impl SharedIndex {
+ 
+ #[cfg(test)]
+ mod open_tests {
++    #[test]
++    fn published_replacement_does_not_change_an_existing_mapped_namespace() {
++        use super::{INODE_BASE, RecordSpec, SharedIndex, write};
++
++        let dir = tempfile::tempdir().unwrap();
++        let published = dir.path().join("index");
++        let staging = dir.path().join("next");
++        let records = [
++            RecordSpec::Symlink {
++                target: b"one".to_vec(),
++            },
++            RecordSpec::Symlink {
++                target: b"two".to_vec(),
++            },
++        ];
++        std::fs::write(
++            &published,
++            write(&records, &[(b"root".to_vec(), INODE_BASE)]),
++        )
++        .unwrap();
++        let old = SharedIndex::open(&published).unwrap();
++
++        std::fs::write(
++            &staging,
++            write(&records, &[(b"root".to_vec(), INODE_BASE + 1)]),
++        )
++        .unwrap();
++        std::fs::rename(&staging, &published).unwrap();
++        let new = SharedIndex::open(&published).unwrap();
++
++        assert_eq!(old.lookup_root(b"root"), Some(INODE_BASE));
++        assert_eq!(new.lookup_root(b"root"), Some(INODE_BASE + 1));
++        std::fs::remove_file(&published).unwrap();
++        assert_eq!(old.lookup_root(b"root"), Some(INODE_BASE));
++        assert_eq!(new.lookup_root(b"root"), Some(INODE_BASE + 1));
++    }
++
+     #[test]
+     fn rejects_oversized_sparse_index_before_parsing() {
+         let file = tempfile::NamedTempFile::new().unwrap();
+-- 
+2.54.0
+
