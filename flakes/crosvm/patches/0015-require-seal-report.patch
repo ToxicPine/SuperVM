@@ -1,0 +1,146 @@
+From 35461ab6f8ee87abff71947570170c0a8f3909fe Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:12:12 +0000
+Subject: [PATCH] Require report v1 for x86 boot memory sealing
+
+---
+ src/crosvm/sys/linux/boot_memory.rs | 82 +++++++++++++----------------
+ vm_control/src/lib.rs               | 13 +----
+ 2 files changed, 40 insertions(+), 55 deletions(-)
+
+diff --git a/src/crosvm/sys/linux/boot_memory.rs b/src/crosvm/sys/linux/boot_memory.rs
+index 00b55bb33..065441e26 100644
+--- a/src/crosvm/sys/linux/boot_memory.rs
++++ b/src/crosvm/sys/linux/boot_memory.rs
+@@ -20,9 +20,8 @@ use vm_memory::BackingObject;
+ use super::boot_seal_report::{select_slots, StagedReport};
+ 
+ const PORT: u64 = 0x5050;
+-const REQUEST: u32 = 0x5345414c;
+ const REPORT_REQUEST: u32 = 0x53564d11;
+-const READY: u32 = 0x53564d01;
++const READY: u32 = 0x53564d10;
+ const SEALED: u32 = 0x53564d02;
+ const PENDING: u32 = 0x53564d03;
+ 
+@@ -74,49 +73,44 @@ impl BusDevice for BootMemory {
+             violation("invalid seal register");
+         }
+ 
+-        let slots = if data == REPORT_REQUEST.to_le_bytes() {
+-            let memory = self.vm.get_memory();
+-            let regions: Vec<_> = memory
+-                .regions()
+-                .filter(|r| matches!(r.backing, BackingObject::PrivateAnonymous))
+-                .collect();
+-            let inventory: Vec<_> = regions
+-                .iter()
+-                .map(|r| {
+-                    let start = r.guest_addr.offset();
+-                    let end = start
+-                        .checked_add(r.size as u64)
+-                        .unwrap_or_else(|| violation("invalid private RAM geometry"));
+-                    start..end
+-                })
+-                .collect();
+-            let start = inventory
+-                .first()
+-                .unwrap_or_else(|| violation("no private RAM"))
+-                .start;
+-            let end = inventory
+-                .last()
+-                .unwrap_or_else(|| violation("no private RAM"))
+-                .end;
+-            let report = self
+-                .report
+-                .as_mut()
+-                .unwrap_or_else(|| violation("missing seal report"));
+-            let ranges = report
+-                .submit(start..end, base::pagesize() as u64)
+-                .unwrap_or_else(|e| violation(e));
+-            Some(
+-                select_slots(&ranges, &inventory)
+-                    .unwrap_or_else(|e| violation(e))
+-                    .into_iter()
+-                    .map(|i| regions[i].index)
+-                    .collect(),
+-            )
+-        } else if data == REQUEST.to_le_bytes() && self.report.is_none() {
+-            None
+-        } else {
++        if data != REPORT_REQUEST.to_le_bytes() {
+             violation("invalid seal request");
+-        };
++        }
++        let memory = self.vm.get_memory();
++        let regions: Vec<_> = memory
++            .regions()
++            .filter(|r| matches!(r.backing, BackingObject::PrivateAnonymous))
++            .collect();
++        let inventory: Vec<_> = regions
++            .iter()
++            .map(|r| {
++                let start = r.guest_addr.offset();
++                let end = start
++                    .checked_add(r.size as u64)
++                    .unwrap_or_else(|| violation("invalid private RAM geometry"));
++                start..end
++            })
++            .collect();
++        let start = inventory
++            .first()
++            .unwrap_or_else(|| violation("no private RAM"))
++            .start;
++        let end = inventory
++            .last()
++            .unwrap_or_else(|| violation("no private RAM"))
++            .end;
++        let report = self
++            .report
++            .as_mut()
++            .unwrap_or_else(|| violation("missing seal report"));
++        let ranges = report
++            .submit(start..end, base::pagesize() as u64)
++            .unwrap_or_else(|e| violation(e));
++        let slots = select_slots(&ranges, &inventory)
++            .unwrap_or_else(|e| violation(e))
++            .into_iter()
++            .map(|i| regions[i].index)
++            .collect();
+ 
+         self.requested = true;
+         info!("boot-memory state=sealing");
+diff --git a/vm_control/src/lib.rs b/vm_control/src/lib.rs
+index 866a9a67e..edea6b250 100644
+--- a/vm_control/src/lib.rs
++++ b/vm_control/src/lib.rs
+@@ -1762,7 +1762,7 @@ pub enum VmRequest {
+     /// Suspend the VM's VCPUs until resume.
+     SuspendVcpus,
+     /// Complete the one-way direct boot memory transition with all vCPUs stopped.
+-    SealBootMemory { slots: Option<Vec<usize>> },
++    SealBootMemory { slots: Vec<usize> },
+     /// Swap the memory content into files on a disk
+     Swap(SwapCommand),
+     /// Resume the VM's VCPUs that were previously suspended.
+@@ -2160,16 +2160,7 @@ impl VmRequest {
+                     error!("cannot stop vCPUs for boot memory sealing: {e:#}");
+                     std::process::exit(1);
+                 });
+-                let indices = slots.clone().unwrap_or_else(|| {
+-                    vm.get_memory()
+-                        .regions()
+-                        .filter(|region| {
+-                            matches!(region.backing, vm_memory::BackingObject::PrivateAnonymous)
+-                        })
+-                        .map(|region| region.index)
+-                        .collect()
+-                });
+-                if let Err(e) = vm.seal_boot_memory(&indices, true) {
++                if let Err(e) = vm.seal_boot_memory(slots, true) {
+                     error!("boot memory sealing failed: {e:#}");
+                     std::process::exit(1);
+                 }
+-- 
+2.54.0
+

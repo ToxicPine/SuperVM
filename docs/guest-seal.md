@@ -116,3 +116,8 @@ defines private candidate slots for the current launcher. The guest
 does not retry the legacy signal. Patch syntax and x86_64 kernel
 derivation evaluation passed; Linux compilation and native boot
 remain unverified.
+
+Patch 0015 removes the old seal-all command. The report-ready status is
+now 0x53564d10, and the guest kernel checks it before sending any
+words. Mixed old/new kernel and VMM combinations fail during the
+handshake instead of sealing a different set of pages.
