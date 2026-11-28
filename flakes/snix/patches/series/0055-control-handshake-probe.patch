@@ -1,0 +1,158 @@
+From 6fe8e421d866abff37fa3da65afd48dab9d1e77c Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:44:39 +0000
+Subject: [PATCH] Expose opt-in Snix control handshake probe
+
+---
+ snix/cli/nix-daemon/src/control_hello.rs    |  9 ++++--
+ snix/cli/nix-daemon/src/control_listener.rs | 34 +++++++++++++++++++++
+ snix/cli/nix-daemon/src/main.rs             | 19 ++++++++++--
+ 3 files changed, 56 insertions(+), 6 deletions(-)
+ create mode 100644 snix/cli/nix-daemon/src/control_listener.rs
+
+diff --git a/snix/cli/nix-daemon/src/control_hello.rs b/snix/cli/nix-daemon/src/control_hello.rs
+index 2292823f2..a1f6673be 100644
+--- a/snix/cli/nix-daemon/src/control_hello.rs
++++ b/snix/cli/nix-daemon/src/control_hello.rs
+@@ -10,7 +10,7 @@ enum Hello {
+ 
+ /// Authenticate before reading the first frame. The caller closes the
+ /// connection on error; success permits registration, not guest access.
+-async fn authenticate_hello(
++pub(crate) async fn authenticate_hello(
+     socket: &mut UnixStream,
+     allowed_uid: u32,
+     deadline: Duration,
+@@ -102,7 +102,7 @@ async fn incomplete_hello_expires() {
+ 
+ #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+ #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+-enum Request {
++pub(crate) enum Request {
+     Register {
+         manifest_id: String,
+         cid: u32,
+@@ -111,7 +111,7 @@ enum Request {
+     Release {},
+ }
+ 
+-async fn read_request(
++pub(crate) async fn read_request(
+     socket: &mut UnixStream,
+     idle_deadline: Option<Duration>,
+     frame_deadline: Duration,
+@@ -178,6 +178,7 @@ async fn active_partial_frame_times_out_without_idle_deadline() {
+ /// Drive an already admitted reservation. Until startup succeeds no request
+ /// can use it. The endpoint owner must survive cancellation of its startup
+ /// future and must implement drain for partially started endpoints.
++#[cfg(test)]
+ trait Endpoints {
+     async fn start(&mut self) -> io::Result<String>;
+     // Resolve on any unexpected endpoint shutdown. Dropping this wait
+@@ -186,6 +187,7 @@ trait Endpoints {
+     async fn drain(&mut self) -> io::Result<()>;
+ }
+ 
++#[cfg(test)]
+ async fn drive_lease(
+     socket: &mut UnixStream,
+     table: &std::sync::Mutex<super::control_leases::Leases>,
+@@ -296,6 +298,7 @@ async fn disconnect_during_start_revokes_and_drains() {
+     }
+ }
+ 
++#[cfg(test)]
+ async fn serve_registration<E: Endpoints>(
+     socket: &mut UnixStream,
+     launcher_uid: u32,
+diff --git a/snix/cli/nix-daemon/src/control_listener.rs b/snix/cli/nix-daemon/src/control_listener.rs
+new file mode 100644
+index 000000000..09ea55670
+--- /dev/null
++++ b/snix/cli/nix-daemon/src/control_listener.rs
+@@ -0,0 +1,34 @@
++//! An opt-in listener for testing VMM handshake interoperability. No guest
++//! authority is granted until production endpoint ownership is available.
++use super::{control_frame::write_frame, control_hello::*};
++use std::{io, path::Path, sync::Arc, time::Duration};
++use tokio::{net::UnixListener, sync::Semaphore, time::timeout};
++
++pub(crate) async fn run(path: &Path, uid: u32) -> io::Result<()> {
++    let listener = UnixListener::bind(path)?;
++    let slots = Arc::new(Semaphore::new(16));
++    let limit = Duration::from_secs(2);
++    loop {
++        let permit = slots
++            .clone()
++            .acquire_owned()
++            .await
++            .map_err(io::Error::other)?;
++        let (mut socket, _) = listener.accept().await?;
++        tokio::spawn(async move {
++            let _permit = permit;
++            if authenticate_hello(&mut socket, uid, limit).await.is_err() {
++                return;
++            }
++            if let Ok(Request::Register { .. }) =
++                read_request(&mut socket, Some(limit), limit).await
++            {
++                let _ = timeout(
++                    limit,
++                    write_frame(&mut socket, r#"{"op":"error","code":"endpoint_failed"}"#),
++                )
++                .await;
++            }
++        });
++    }
++}
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index 18d3ee6f2..9f363da26 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -1,15 +1,13 @@
+-#[cfg(test)]
+ mod control_frame;
+-#[cfg(test)]
+ mod control_hello;
+ #[cfg(test)]
+ mod control_leases;
++mod control_listener;
+ #[cfg(test)]
+ mod control_manifest;
+ #[cfg(test)]
+ mod control_worker;
+ 
+-
+ use clap::Parser;
+ use mimalloc::MiMalloc;
+ use nix_compat::{
+@@ -76,11 +74,26 @@ struct Cli {
+     /// Publish the bound vsock port to a new file in a private directory.
+     #[arg(long, requires = "peer_cid")]
+     ready_file: Option<PathBuf>,
++
++    /// Experimental host-only handshake listener; rejects all registrations.
++    /// Use a new socket path in an operator-controlled directory.
++    #[arg(long, requires = "control_probe_uid")]
++    control_probe_socket: Option<PathBuf>,
++
++    /// Host UID permitted to use the experimental handshake listener.
++    #[arg(long, requires = "control_probe_socket")]
++    control_probe_uid: Option<u32>,
+ }
+ 
+ #[tokio::main]
+ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+     let args = Cli::parse();
++    if let (Some(path), Some(uid)) = (&args.control_probe_socket, args.control_probe_uid) {
++        tokio::select! {
++            _ = snix_cli::shutdown_signal() => return Ok(()),
++            result = control_listener::run(path, uid) => return Ok(result?),
++        }
++    }
+ 
+     let mut tracing_handle = snix_tracing::TracingBuilder::default()
+         .handle_tracing_args(&args.tracing_args)
+-- 
+2.54.0
+
