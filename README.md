@@ -177,3 +177,11 @@ directly, without the prototype launcher. Snix can run independently of
 a VM; crosvm takes explicit boot inputs and device endpoints. These entry
 points do not yet automate registration, state volume setup, or metadata
 credentials.
+
+To smoke-test Snix preparation without crosvm, put the patched `snix` and
+`nix` on PATH and run
+`bash tests/direct-sandbox-store.sh "$(readlink -f ./boot-artifacts/system)"`
+on Linux. The test starts a private temporary Snix store, ingests the realized
+closure via Nix's native path-info JSON, builds a metadata index, and cleans
+up. The administrative socket is not a guest endpoint. This helper tests
+only ingestion and index creation, not VM integration.
