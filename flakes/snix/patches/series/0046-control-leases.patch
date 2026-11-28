@@ -1,0 +1,162 @@
+From 6238410d426aa0e1fa72b7f4b0bf05c41b7057c6 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:35:31 +0000
+Subject: [PATCH] Model bounded CID reservation and draining
+
+---
+ snix/cli/nix-daemon/src/control_leases.rs | 129 ++++++++++++++++++++++
+ snix/cli/nix-daemon/src/main.rs           |   3 +
+ 2 files changed, 132 insertions(+)
+ create mode 100644 snix/cli/nix-daemon/src/control_leases.rs
+
+diff --git a/snix/cli/nix-daemon/src/control_leases.rs b/snix/cli/nix-daemon/src/control_leases.rs
+new file mode 100644
+index 000000000..c68ad4de4
+--- /dev/null
++++ b/snix/cli/nix-daemon/src/control_leases.rs
+@@ -0,0 +1,129 @@
++//! CID reservation table for the host control plane. Only Active entries
++//! authorize connections; Starting and Draining still block CID reuse.
++use std::collections::BTreeMap;
++use std::sync::Arc;
++
++#[derive(Debug, PartialEq, Eq)]
++enum State {
++    Starting,
++    Active,
++    Draining,
++}
++
++#[derive(Clone, Debug)]
++pub(crate) struct Lease {
++    cid: u32,
++    instance: Arc<()>,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum ReserveError {
++    ReservedCid,
++    InUse,
++    AtCapacity,
++}
++
++pub(crate) struct Leases {
++    limit: usize,
++    entries: BTreeMap<u32, (Arc<()>, State)>,
++}
++
++impl Leases {
++    pub(crate) fn new(limit: usize) -> Self {
++        Self {
++            limit,
++            entries: BTreeMap::new(),
++        }
++    }
++
++    pub(crate) fn reserve(&mut self, cid: u32) -> Result<Lease, ReserveError> {
++        if cid <= 2 || cid == u32::MAX {
++            return Err(ReserveError::ReservedCid);
++        }
++        if self.entries.contains_key(&cid) {
++            return Err(ReserveError::InUse);
++        }
++        if self.entries.len() >= self.limit {
++            return Err(ReserveError::AtCapacity);
++        }
++        let instance = Arc::new(());
++        self.entries
++            .insert(cid, (instance.clone(), State::Starting));
++        Ok(Lease { cid, instance })
++    }
++
++    fn transition(&mut self, lease: &Lease, from: &[State], to: State) -> bool {
++        let Some((instance, state)) = self.entries.get_mut(&lease.cid) else {
++            return false;
++        };
++        if !Arc::ptr_eq(instance, &lease.instance) || !from.contains(state) {
++            return false;
++        }
++        *state = to;
++        true
++    }
++
++    pub(crate) fn activate(&mut self, lease: &Lease) -> bool {
++        self.transition(lease, &[State::Starting], State::Active)
++    }
++
++    pub(crate) fn is_active(&self, lease: &Lease) -> bool {
++        self.entries
++            .get(&lease.cid)
++            .is_some_and(|(instance, state)| {
++                Arc::ptr_eq(instance, &lease.instance) && *state == State::Active
++            })
++    }
++
++    pub(crate) fn revoke(&mut self, lease: &Lease) -> bool {
++        self.transition(lease, &[State::Starting, State::Active], State::Draining)
++    }
++
++    // Call only after workers and in-flight storage operations have stopped.
++    pub(crate) fn finish_draining(&mut self, lease: &Lease) -> bool {
++        if !self
++            .entries
++            .get(&lease.cid)
++            .is_some_and(|(instance, state)| {
++                Arc::ptr_eq(instance, &lease.instance) && *state == State::Draining
++            })
++        {
++            return false;
++        }
++        self.entries.remove(&lease.cid);
++        true
++    }
++}
++
++#[test]
++fn cid_reuse_requires_draining_and_never_revives_old_handle() {
++    let mut leases = Leases::new(1);
++    let old = leases.reserve(3).unwrap();
++    assert!(!leases.is_active(&old));
++    assert!(leases.activate(&old));
++    assert!(leases.is_active(&old));
++    assert!(!leases.finish_draining(&old));
++    assert!(leases.revoke(&old));
++    assert!(!leases.is_active(&old));
++    assert_eq!(leases.reserve(3).unwrap_err(), ReserveError::InUse);
++    assert_eq!(leases.reserve(4).unwrap_err(), ReserveError::AtCapacity);
++    assert!(leases.finish_draining(&old));
++    let new = leases.reserve(3).unwrap();
++    assert!(leases.activate(&new));
++    assert!(!leases.revoke(&old));
++    assert!(!leases.finish_draining(&old));
++    assert!(!leases.is_active(&old));
++    assert!(leases.is_active(&new));
++}
++
++#[test]
++fn startup_cancellation_cannot_activate_and_reserved_cids_fail() {
++    let mut leases = Leases::new(1);
++    for cid in [0, 1, 2, u32::MAX] {
++        assert_eq!(leases.reserve(cid).unwrap_err(), ReserveError::ReservedCid);
++    }
++    let lease = leases.reserve(3).unwrap();
++    assert!(leases.revoke(&lease));
++    assert!(!leases.activate(&lease));
++    assert!(leases.finish_draining(&lease));
++}
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index 732861c73..36ef5b9d8 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -1,5 +1,8 @@
+ #[cfg(test)]
+ mod control_frame;
++#[cfg(test)]
++mod control_leases;
++
+ 
+ use clap::Parser;
+ use mimalloc::MiMalloc;
+-- 
+2.54.0
+
