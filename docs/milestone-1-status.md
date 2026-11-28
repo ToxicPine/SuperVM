@@ -310,3 +310,13 @@ The native component gate also checks that an independently invoked maintenance
 command is refused while a real scoped virtio-fs worker holds the cache lease,
 and succeeds again after the worker exits. This covers process lifetime, not a
 live guest mapping. Shell syntax was checked; the process test requires Linux.
+
+To collect DAX backing evidence, keep the same authorized file extent mapped
+in two guests, and capture each crosvm process's `/proc/PID/maps` into separate
+snapshots. Run `python3 tests/dax-shared-backing.py CACHE_FILE OFFSET LENGTH VM1.maps VM2.maps`
+while the backing file still exists. This checks that both snapshots map the
+same device, inode, and file extent as shared read-only. The operator must
+verify the snapshots came from distinct running VMs and the extent came from
+the guest exercise. This does not prove residency, reclaim, or guest mount
+policy. Synthetic checks passed via `bash tests/dax-shared-backing-test.sh`;
+the native exercise remains unverified.
