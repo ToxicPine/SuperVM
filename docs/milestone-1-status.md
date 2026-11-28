@@ -213,3 +213,18 @@ Snix patch 0036 bounds the operator reference-graph import command to
 input is rejected rather than truncated. These are per-invocation
 limits on the manifest and work concurrency, not limits on total
 ingested content, JSONL mode, or storage growth.
+
+The patch 0036 snapshot built and passed 10 Snix CLI store tests on
+aarch64-darwin, including the exact-size/oversize regression. Reproduce
+the CLI test build (substitute the desired host system) with:
+
+```sh
+nix build --no-link --impure --expr '
+  ((builtins.getFlake ("path:" + toString ./flakes/snix)).lib.depotFor "aarch64-darwin")
+    .snix.crates.workspaceMembers.snix-cli-store.build.override { runTests = true; }
+'
+```
+
+Patch 0037 also rejects repeated parsed store digests before constructing
+the ingestion DAG, since PathInfo storage is keyed by digest, not by full
+path. The 0036 result does not cover this regression or Linux virtio-fs.
