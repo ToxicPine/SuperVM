@@ -312,3 +312,14 @@ index's inode domain. For a 256 MiB index and 56-byte records the bitset
 payload is at most about 586 KiB per session, before names and temporary
 traversal state. This is a format-derived bound for that structure, not
 a measured worker memory reduction.
+
+A direct `snix store virtiofs` worker can select repeatable
+`--dax-allow-digest` and `--dax-deny-digest` overrides for stock blobs.
+Arguments use Snix's `blake3-BASE64` digest representation, not the
+hexadecimal cache filename. When exposed, read the value from
+`user.snix.castore.blob.digest`. Overrides are per worker and fixed for its
+lifetime. Denial wins over explicit allowance, in-NAR hints, and
+`--dax-allow-unmarked`. Allowance changes only DAX eligibility; it does
+not make an unauthorized path or inode visible. In whole-store mode a
+denied mapping can fail rather than be transparently read in buffered
+mode. No claim about cache side-channel isolation follows from this policy.
