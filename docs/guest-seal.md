@@ -71,3 +71,10 @@ KVM slots. The VMM must establish both before calling it in a live path.
 The parser is test-only until the transport and arena are wired. Three
 standalone Rust tests passed on Apple Silicon; no guest report was sent
 to a running VM.
+
+Patch 0010 adds slot resolution. A report can span adjacent private slots,
+but cannot cut one, bridge a gap, or select a slot absent from the VMM's
+private inventory. This is deliberately not dynamic KVM slot splitting:
+the inventory must contain slots whose host mappings and write paths can
+be protected independently. The four standalone tests now include partial
+slots, gaps, overlapping inventory, and a valid strict subset.

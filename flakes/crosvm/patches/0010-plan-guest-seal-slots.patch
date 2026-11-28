@@ -1,0 +1,79 @@
+From 848227d13004096dbb194c3c604a17d248c2144b Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:04:58 +0000
+Subject: [PATCH] Resolve guest seal reports to complete private slots
+
+---
+ src/crosvm/sys/linux/boot_seal_report.rs | 49 ++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/src/crosvm/sys/linux/boot_seal_report.rs b/src/crosvm/sys/linux/boot_seal_report.rs
+index ec338f9be..a05a33cb1 100644
+--- a/src/crosvm/sys/linux/boot_seal_report.rs
++++ b/src/crosvm/sys/linux/boot_seal_report.rs
+@@ -49,6 +49,41 @@ pub fn parse(report: &[u8], arena: Range<u64>, unit: u64) -> Result<Vec<Range<u6
+     Ok(ranges)
+ }
+ 
++/// Resolve validated report ranges to complete, pre-provisioned protection
++/// slots. The inventory must come from the VMM, never from guest input.
++pub fn select_slots(
++    ranges: &[Range<u64>],
++    private_slots: &[Range<u64>],
++) -> Result<Vec<usize>, &'static str> {
++    if private_slots.iter().any(|slot| slot.start >= slot.end)
++        || private_slots
++            .windows(2)
++            .any(|pair| pair[0].end > pair[1].start)
++    {
++        return Err("invalid private slot inventory");
++    }
++    let mut next = 0;
++    let mut selected = Vec::new();
++    for range in ranges {
++        while next < private_slots.len() && private_slots[next].end <= range.start {
++            next += 1;
++        }
++        let mut covered = range.start;
++        while covered < range.end {
++            let slot = private_slots
++                .get(next)
++                .ok_or("seal range lacks a private slot")?;
++            if slot.start != covered || slot.end > range.end {
++                return Err("seal range includes a gap or cuts a private slot");
++            }
++            covered = slot.end;
++            selected.push(next);
++            next += 1;
++        }
++    }
++    Ok(selected)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -90,6 +125,20 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn selects_only_complete_private_slots() {
++        let slots = [0x4000..0x5000, 0x5000..0x7000, 0x8000..0x9000];
++        assert_eq!(
++            select_slots(&[0x4000..0x7000, 0x8000..0x9000], &slots).unwrap(),
++            [0, 1, 2]
++        );
++        assert_eq!(select_slots(&[0x8000..0x9000], &slots).unwrap(), [2]);
++        assert!(select_slots(&[0x4000..0x6000], &slots).is_err());
++        assert!(select_slots(&[0x6000..0x7000], &slots).is_err());
++        assert!(select_slots(&[0x5000..0x9000], &slots).is_err());
++        assert!(select_slots(&[0x4000..0x7000], &[0x4000..0x6000, 0x5000..0x7000]).is_err());
++    }
++
+     #[test]
+     fn rejects_bad_framing() {
+         let mut bytes = report(&[(0x4000, 0x1000)]);
+-- 
+2.54.0
+
