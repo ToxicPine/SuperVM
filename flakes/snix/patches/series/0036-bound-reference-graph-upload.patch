@@ -1,4 +1,4 @@
-From 3610aed2af270db4d89ceb016dbc14d464122687 Mon Sep 17 00:00:00 2001
+From b24f7d5c0067b7e39f7a49c12d0d35d228963a8b Mon Sep 17 00:00:00 2001
 From: unit_e1 <unit_e1@arbion-mac-mini.lan>
 Date: Sat, 28 Nov 2026 22:16:07 +0000
 Subject: [PATCH] Bound reference-graph input and upload concurrency
@@ -8,7 +8,7 @@ Subject: [PATCH] Bound reference-graph input and upload concurrency
  1 file changed, 43 insertions(+), 9 deletions(-)
 
 diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
-index af70afefa..28c0fa384 100644
+index af70afefa..64d907e08 100644
 --- a/snix/cli/store/src/main.rs
 +++ b/snix/cli/store/src/main.rs
 @@ -221,6 +221,37 @@ enum Command {
@@ -16,7 +16,7 @@ index af70afefa..28c0fa384 100644
  }
  
 +async fn read_reference_graph(
-+    source: impl tokio::io::AsyncRead,
++    source: impl tokio::io::AsyncRead + Unpin,
 +    max_bytes: u64,
 +) -> std::io::Result<Vec<u8>> {
 +    let mut bytes = Vec::new();

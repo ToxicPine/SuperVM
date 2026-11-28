@@ -207,3 +207,9 @@ Only the launcher and VMM retain the CID descriptor; the filesystem worker
 retains its index generation and upper-state locks. The shell descriptor
 regression test (`bash tests/worker-locks.sh`) passed. This reduces cross-
 component authority but is not worker sandboxing or a host-wide allocator.
+
+Snix patch 0036 bounds the operator reference-graph import command to
+64 MiB of JSON and 1–64 uploads in flight (default 10). Oversized
+input is rejected rather than truncated. These are per-invocation
+limits on the manifest and work concurrency, not limits on total
+ingested content, JSONL mode, or storage growth.
