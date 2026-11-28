@@ -49,6 +49,42 @@ filesystem endpoint. Version 1 permits no live root or policy changes.
 Connection loss cancels pending registration and revokes an active
 session. Snix closes the control connection on worker failure.
 
+### Wire format and session states
+
+Each frame starts with an unsigned 32-bit big-endian byte length, excluding
+the prefix. Reject zero and lengths above 65,536 before reading or allocating
+the body. The body is one UTF-8 JSON object with an `op` discriminator. For
+example, the initial request body is `{"op":"hello","version":1}`. Reject
+duplicate or unknown fields, trailing JSON values, and integers outside the
+declared type. The hello reply uses the same body as the request. Other
+successful replies are `ready` and `released`, with fields as above.
+Errors use `{"op":"error","code":"denied"}`; diagnostic text is optional and
+must not contain credentials. A malformed frame or unexpected operation
+closes the connection rather than attempting stream resynchronization.
+
+| State | Accepted event | Result |
+| --- | --- | --- |
+| Awaiting hello | Supported hello from an authenticated peer | Awaiting registration |
+| Awaiting registration | Authorized register | Starting; reserve CID before starting either endpoint |
+| Starting | Both endpoints ready | Active; publish authority and send ready |
+| Starting or active | EOF, failed reply write, endpoint failure, or invalid request | Draining; revoke authority and cancel requests |
+| Active | Release | Draining; revoke authority and cancel requests |
+| Draining | Workers and in-flight storage operations stopped | Drop leases and CID reservation; send released only for explicit release; close |
+
+The client sends requests serially and must not pipeline while waiting for
+a reply. The server watches for disconnect during endpoint startup. If
+teardown cannot establish that storage users stopped, it must retain
+their leases and the CID reservation rather than report successful release.
+A single internal registration handle owns these transitions. A later
+registration for the same CID never inherits the previous handle.
+
+Bound the time from the first frame byte to the complete request, not just
+individual reads; apply a deadline to the initial hello and a separate
+deadline to endpoint startup. Do not apply a read-idle timeout to an
+active lease: an otherwise idle VM must not lose authority. Release
+completion can be timed out by the client without permitting the server
+to skip draining.
+
 ## Guest metadata authentication
 
 Snix generates a fresh 32-byte random token for each registration. The
