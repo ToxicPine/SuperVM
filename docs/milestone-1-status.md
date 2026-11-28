@@ -229,3 +229,29 @@ Patch 0037 also rejects repeated parsed store digests before constructing
 the ingestion DAG, since PathInfo storage is keyed by digest, not by full
 path. The 0037 aarch64-darwin snapshot passed all 11 CLI store tests,
 including the same-digest alias regression. Linux virtio-fs remains open.
+
+### Snix ingestion verification (November 28, 2026)
+
+Patches 0038–0044 reject inconsistent cached path metadata, preflight
+reference graphs for missing entries and cycles, and verify a freshly
+ingested path's rendered NAR size and SHA-256 before publishing its
+PathInfo. Operators can also require a valid Nix signature by supplying
+one or more `--require-signature-key` flags. A PathInfo hit does not bypass
+signature verification. A repeat import checks declared metadata against
+existing PathInfo; it is not a rehash or repair of existing backing content.
+Failed uploads can leave unreferenced content for future reclamation.
+
+The aarch64-darwin Snix CLI test build with patch 0044 passed 13 tests and
+1 additional test target. The following integration tests also passed with
+the built CLI and Determinate Nix 3.23.2 (Nix 2.35.3):
+
+```sh
+SNIX_STORE=/path/to/built/bin/snix-store bash tests/upload-nar-verification.sh
+SNIX_STORE=/path/to/built/bin/snix-store bash tests/upload-signature-policy.sh
+```
+
+The second test generates disposable keys and signs a local file-cache copy
+using Nix, without modifying the host's store signatures. It verifies that a
+signed manifest works on initial and repeat import, and that unsigned input,
+a same-name wrong key, and signed-but-altered metadata are rejected. This
+covers the CLI and local storage composition, not the Linux VMM path.

@@ -186,3 +186,12 @@ JSON, builds an index, and starts a closure-scoped virtio-fs socket using
 Snix's direct local services. It does not start a gRPC daemon or a VM.
 Local database operations are sequential in this test; it does not
 exercise concurrent ingestion, DAX, or a frontend connection.
+
+For a manual import from a signed cache, pass a Nix public key with
+`snix store upload --require-signature-key "$public_key" reference-graph manifest.json`.
+The manifest must include a trusted signature for every entry. Repeat the flag
+for key rotation; each entry must verify against at least one supplied key.
+This command reads the realized paths from the local Nix store; it does not
+fetch NARs from the cache. Without the flag, it verifies newly ingested NAR
+bytes against the supplied metadata but does not authenticate the manifest.
+The prototype launcher does not currently set a signature policy.
