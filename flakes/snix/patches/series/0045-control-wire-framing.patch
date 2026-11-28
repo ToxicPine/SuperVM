@@ -1,0 +1,105 @@
+From 1484283d6d6a8e9eeaee986d37b519ff360bd26d Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:32:55 +0000
+Subject: [PATCH] Add bounded host control wire framing with tests
+
+---
+ snix/cli/nix-daemon/src/control_frame.rs | 74 ++++++++++++++++++++++++
+ snix/cli/nix-daemon/src/main.rs          |  3 +
+ 2 files changed, 77 insertions(+)
+ create mode 100644 snix/cli/nix-daemon/src/control_frame.rs
+
+diff --git a/snix/cli/nix-daemon/src/control_frame.rs b/snix/cli/nix-daemon/src/control_frame.rs
+new file mode 100644
+index 000000000..69288447e
+--- /dev/null
++++ b/snix/cli/nix-daemon/src/control_frame.rs
+@@ -0,0 +1,74 @@
++//! Transport framing for the host control connection. The caller owns the
++//! absolute read deadline and must close the connection after a framing error.
++use std::io;
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++
++const MAX_FRAME_LEN: usize = 65_536;
++
++fn check_len(len: usize) -> io::Result<()> {
++    if (1..=MAX_FRAME_LEN).contains(&len) {
++        Ok(())
++    } else {
++        Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "invalid control frame length",
++        ))
++    }
++}
++
++pub(crate) async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
++    let len = input.read_u32().await? as usize;
++    check_len(len)?;
++    let mut body = vec![0; len];
++    input.read_exact(&mut body).await?;
++    String::from_utf8(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
++}
++
++pub(crate) async fn write_frame(
++    output: &mut (impl AsyncWrite + Unpin),
++    body: &str,
++) -> io::Result<()> {
++    check_len(body.len())?;
++    output.write_u32(body.len() as u32).await?;
++    output.write_all(body.as_bytes()).await?;
++    output.flush().await
++}
++
++#[tokio::test]
++async fn frames_round_trip_and_preserve_boundaries() {
++    let mut wire = Vec::new();
++    let max = "x".repeat(MAX_FRAME_LEN);
++    write_frame(&mut wire, &max).await.unwrap();
++    write_frame(&mut wire, "é").await.unwrap();
++    let mut input = wire.as_slice();
++    assert_eq!(read_frame(&mut input).await.unwrap(), max);
++    assert_eq!(read_frame(&mut input).await.unwrap(), "é");
++    assert!(input.is_empty());
++}
++
++#[tokio::test]
++async fn malformed_frames_fail() {
++    for len in [0u32, MAX_FRAME_LEN as u32 + 1, u32::MAX] {
++        assert_eq!(
++            read_frame(&mut len.to_be_bytes().as_slice())
++                .await
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::InvalidData
++        );
++    }
++    assert_eq!(
++        read_frame(&mut &[0, 0, 0, 1, 255][..])
++            .await
++            .unwrap_err()
++            .kind(),
++        io::ErrorKind::InvalidData
++    );
++    assert_eq!(
++        read_frame(&mut &[0, 0, 0, 2, 1][..])
++            .await
++            .unwrap_err()
++            .kind(),
++        io::ErrorKind::UnexpectedEof
++    );
++}
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index 039b23510..732861c73 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -1,3 +1,6 @@
++#[cfg(test)]
++mod control_frame;
++
+ use clap::Parser;
+ use mimalloc::MiMalloc;
+ use nix_compat::{
+-- 
+2.54.0
+
