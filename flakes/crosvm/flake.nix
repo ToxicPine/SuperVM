@@ -58,6 +58,8 @@
             ./patches/0008-crosvm-require-a-negotiated-window-for-DAX-virtio-fs.patch
             ./patches/0009-validate-guest-seal-reports.patch
             ./patches/0010-plan-guest-seal-slots.patch
+            ./patches/0011-use-one-slot-selection-for-sealing.patch
+
           ];
         });
 

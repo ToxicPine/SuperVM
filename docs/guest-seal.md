@@ -78,3 +78,10 @@ private inventory. This is deliberately not dynamic KVM slot splitting:
 the inventory must contain slots whose host mappings and write paths can
 be protected independently. The four standalone tests now include partial
 slots, gaps, overlapping inventory, and a valid strict subset.
+
+Patch 0011 makes the live KVM path use one slot selection for KVM
+read-only registration, host protection, and KSM advice. The host mapping
+helper validates every index before changing any mapping and can protect a
+strict subset. The existing x86 trigger still selects all preconfigured
+private slots, not a guest-reported subset. Native regression test:
+`cargo test -p vm_memory host_seal_preflights_all_indices_and_protects_only_selected_slots`.
