@@ -19,9 +19,6 @@
   # Host-side socket the wrapper serves this VM's lower-store contents on.
   lowerStoreFsSocket,
 
-  # Context id for the vsock carrying lower-store metadata. Unique per VM.
-  vsockCid,
-
   # Whether DAX is disabled, selected per inode, or forced for every file.
   daxMode ? "inode",
 
@@ -48,16 +45,31 @@ let
     else
       "a ${builtins.typeOf upperStoreDir}";
 
+  arm64BootOnly = system == "aarch64-linux";
+  baseInitrd = "${sys.config.system.build.initialRamdisk}/${sys.config.system.boot.loader.initrdFile}";
+
   sys = guestConfiguration.extendModules {
     modules = [
       vmPackagesModule
+      ({ config, pkgs, ... }: {
+        assertions = [
+          {
+            assertion = pkgs.stdenv.hostPlatform.system == system;
+            message = "SuperVM guest profile architecture must match the requested runner system";
+          }
+          {
+            assertion = !arm64BootOnly || config.supervm.dax.mode == "never";
+            message = "ARM64 development boot does not support DAX";
+          }
+        ];
+        microvm.initrdPath = "/proc/self/fd/5";
+      })
     ]
     ++ templateModules {
       inherit
         daxMode
         upperStoreDir
         lowerStoreFsSocket
-        vsockCid
         ;
       guestKernel = guestKernelFor system;
     };
@@ -74,5 +86,19 @@ lib.throwIfNot upperStoreDirIsAbsolute
         "always"
       ])
       "supervm: daxMode must be one of never, inode, or always; got '${daxMode}'"
-      sys.config.microvm.declaredRunner
+      (lib.throwIf (arm64BootOnly && daxMode != "never")
+        "supervm: ARM64 development boot requires explicit daxMode = \"never\"; sealing and DAX are not enabled"
+        (sys.config.microvm.declaredRunner.overrideAttrs (old: {
+          buildCommand = old.buildCommand + ''
+            printf '%s\n' ${lib.escapeShellArg sys.config.supervm.dax.mode} > "$out/share/microvm/dax-mode"
+            cp -L "$out/bin/microvm-run" "$out/bin/microvm-run.private"
+            chmod u+w "$out/bin/microvm-run.private"
+            mv -f "$out/bin/microvm-run.private" "$out/bin/microvm-run"
+            rm -f "$out/share/microvm/vsock-cid"
+            substituteInPlace "$out/bin/microvm-run" --replace-fail '--vsock 2147483647' '--vsock "''${SUPERVM_INSTANCE_CID:?launch through supervm}"'
+            touch "$out/share/microvm/private-boot-v1"
+            printf '%s\n' ${lib.escapeShellArg system} > "$out/share/microvm/guest-system"
+            ln -s ${lib.escapeShellArg baseInitrd} "$out/share/microvm/base-initrd"
+          '';
+        })))
   )

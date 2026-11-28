@@ -1,0 +1,84 @@
+From cf17e54bcd44dc46468cea8f17ccad7064d75e74 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:53:38 +0000
+Subject: [PATCH] fix(castore): coordinate DAX materialization across workers
+
+---
+ snix/castore/src/fs/dax.rs | 37 +++++++++++++++++++++++++++++++------
+ 1 file changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index bec710489..fc473f6c8 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -52,7 +52,7 @@ impl DaxCache {
+     /// Opens (creating if necessary) a cache in `dir`.
+     pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
+         let dir = dir.into();
+-        fs::create_dir_all(&dir)?;
++        fs::create_dir_all(dir.join(".locks"))?;
+ 
+         Ok(Self(Arc::new(Inner {
+             dir,
+@@ -96,8 +96,23 @@ impl DaxCache {
+         let file = match fs::File::open(&path) {
+             Ok(file) => file,
+             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+-                self.materialize(digest, size_hint, &path, blob_engine, tokio_handle)?;
+-                fs::File::open(&path)?
++                // A fixed set of lock files caps concurrent materialization
++                // across processes and makes requests for one digest share work.
++                let stripe = digest.as_ref()[0] & 0x0f;
++                let lock = fs::OpenOptions::new()
++                    .write(true)
++                    .create(true)
++                    .truncate(false)
++                    .open(self.0.dir.join(".locks").join(format!("{stripe:x}")))?;
++                lock.lock()?;
++                match fs::File::open(&path) {
++                    Ok(file) => file,
++                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
++                        self.materialize(digest, size_hint, &path, blob_engine, tokio_handle)?;
++                        fs::File::open(&path)?
++                    }
++                    Err(e) => return Err(e),
++                }
+             }
+             Err(e) => return Err(e),
+         };
+@@ -395,7 +410,13 @@ mod tests {
+         const NUM_MATERIALIZERS: usize = 8;
+ 
+         let dir = TempDir::new().unwrap();
+-        let blob_engine = blob_engine_with_helloworld().await;
++        let mut engine = crate::blob_engine::MockBlobEngine::new();
++        engine.expect_open_read().once().returning(|_, _| {
++            Ok(Some(Box::new(std::io::Cursor::new(
++                HELLOWORLD_BLOB_CONTENTS.to_vec(),
++            ))))
++        });
++        let blob_engine = Arc::new(engine);
+         let barrier = Arc::new(std::sync::Barrier::new(NUM_MATERIALIZERS));
+ 
+         let tasks = (0..NUM_MATERIALIZERS)
+@@ -453,7 +474,11 @@ mod tests {
+         .unwrap_err();
+ 
+         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
++        let entries: Vec<_> = std::fs::read_dir(dir.path())
++            .unwrap()
++            .map(|e| e.unwrap().file_name())
++            .collect();
++        assert_eq!(entries, [".locks"]);
+     }
+ 
+     #[tokio::test]
+@@ -484,6 +509,6 @@ mod tests {
+             .unwrap()
+             .map(|e| e.unwrap().file_name())
+             .collect();
+-        assert!(entries.is_empty(), "leftover files: {entries:?}");
++        assert_eq!(entries, [".locks"], "leftover files: {entries:?}");
+     }
+ }

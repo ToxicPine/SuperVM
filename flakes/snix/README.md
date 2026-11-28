@@ -8,7 +8,7 @@ through ordinary reads.
 The default build uses crosvm's standard vhost-user shared-memory protocol,
 per-inode DAX, and a shared, mmapable metadata index. The source is pinned to
 Snix revision
-`efbc95558ac72105dce13ee7bef679b766d0c69a`.
+`1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92`.
 
 ## Behavior
 
@@ -17,8 +17,9 @@ Snix revision
 - Identical blobs use the same cached file, so VMs map the same page-cache
   pages rather than maintaining per-VM copies.
 - Store paths can declare DAX eligibility and extended attributes in
-  `nix-support/fsmeta`. With a guest mounted using `dax=inode`, only files
-  marked `snix.dax` use DAX.
+  `nix-support/fsmeta`. The host rejects mappings of unmarked files unless
+  the operator selects `dax=always`, which passes `--dax-allow-unmarked`
+  to the store worker.
 - Missing, invalid, unreadable, or oversized metadata is ignored. Unmarked
   files remain non-DAX.
 - `snix store index PATH` builds an immutable index over the served store.
@@ -27,6 +28,8 @@ Snix revision
   cache.
 - Without a configured cache, mapping requests return `ENOSYS` and guests fall
   back to normal reads.
+- The cache verifies each new backing file's BLAKE3 digest and declared size
+  before publishing it.
 
 Because `nix-support/fsmeta` is part of the store path, its policy travels with
 the NAR and is covered by the NAR hash and existing signatures.
@@ -41,8 +44,18 @@ metadata index. There are no non-index or alternate-transport package variants.
 nix build ./flakes/snix#snix
 ```
 
-The flake supports `x86_64-linux` and `aarch64-linux`. It also exposes the Snix
+The flake exposes build candidates for `x86_64-linux` and `aarch64-linux`. It also exposes the Snix
 libraries and `lib.depotFor` for consumers that need the full patched depot.
+
+## Checks
+
+Run `nix flake check path:./flakes/snix` on the target host, or build a
+specific check with `nix build --no-link path:./flakes/snix#checks.<system>.castore-fs`.
+The castore filesystem check includes the pinned CA bundle for HTTPS channel
+tests. On Linux it enables `virtiofs` and uses the same FUSE and vhost ABI
+patches as the CLI; on Apple Silicon it exercises the portable filesystem
+and DAX cache logic only. This check does not boot a VM or test mapping a DAX
+window over vhost-user.
 
 ## Overlay use
 
@@ -69,7 +82,7 @@ The overlay replaces `pkgs.snix` with the default package.
 ```sh
 snix store virtiofs \
   --dax-backing-dir /var/cache/snix/dax \
-  --metadata-index /run/user/1000/supervm/metadata.v1.index \
+  --metadata-index /run/user/1000/supervm-v2/metadata.v1.index \
   --tag snix \
   /run/snix-store.sock
 ```
@@ -78,7 +91,7 @@ snix store virtiofs \
 each daemon. SuperVM sets it automatically and keeps the generated index on its
 runtime tmpfs.
 
-`--tag` applies to the `shmem-map` transport and advertises the virtio-fs tag
+`--tag` advertises the virtio-fs tag
 that crosvm should mount.
 
 ## Declaring per-inode DAX

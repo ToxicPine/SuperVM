@@ -1,0 +1,229 @@
+From 7109a2e17d71b3ed738c45840c0f98e44824473c Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 21:02:01 +0000
+Subject: [PATCH] feat(cli): authenticate scoped native vsock metadata
+ connections
+
+---
+ snix/Cargo.lock                 |  1 +
+ snix/Cargo.nix                  | 16 ++++++++
+ snix/cli/nix-daemon/Cargo.toml  |  4 ++
+ snix/cli/nix-daemon/src/main.rs | 72 ++++++++++++++++++++++++++++++---
+ 4 files changed, 88 insertions(+), 5 deletions(-)
+
+diff --git a/snix/Cargo.lock b/snix/Cargo.lock
+index 245d5276d..ab0b95898 100644
+--- a/snix/Cargo.lock
++++ b/snix/Cargo.lock
+@@ -5492,6 +5492,7 @@ dependencies = [
+  "snix-cli",
+  "snix-store",
+  "snix-tracing",
++ "subtle",
+  "tokio",
+  "tokio-listener",
+  "tracing",
+diff --git a/snix/Cargo.nix b/snix/Cargo.nix
+index 1e7ee080f..a9b8ea378 100644
+--- a/snix/Cargo.nix
++++ b/snix/Cargo.nix
+@@ -24452,6 +24452,10 @@ rec {
+               "otlp"
+             ];
+           }
++          {
++            name = "subtle";
++            packageId = "subtle";
++          }
+           {
+             name = "tokio";
+             packageId = "tokio";
+@@ -24472,6 +24476,12 @@ rec {
+               "sd_listen"
+             ];
+           }
++          {
++            name = "tokio-listener";
++            packageId = "tokio-listener";
++            target = { target, features }: ("linux" == target."os" or null);
++            features = [ "vsock" ];
++          }
+           {
+             name = "tracing";
+             packageId = "tracing";
+@@ -25941,6 +25951,11 @@ rec {
+             "i128"
+           ];
+         };
++        resolvedDefaultFeatures = [
++          "default"
++          "i128"
++          "std"
++        ];
+       };
+       "syn 1.0.109" = rec {
+         crateName = "syn";
+@@ -27175,6 +27190,7 @@ rec {
+           "unix"
+           "unix_path_tools"
+           "user_facing_default"
++          "vsock"
+         ];
+       };
+       "tokio-macros" = rec {
+diff --git a/snix/cli/nix-daemon/Cargo.toml b/snix/cli/nix-daemon/Cargo.toml
+index 776a5d4c1..a77584267 100644
+--- a/snix/cli/nix-daemon/Cargo.toml
++++ b/snix/cli/nix-daemon/Cargo.toml
+@@ -28,6 +28,10 @@ tokio = { workspace = true, features = [
+ ] }
+ tokio-listener = { workspace = true, features = ["clap", "sd_listen"] }
+ tracing.workspace = true
++subtle = "2.6.1"
++
++[target.'cfg(target_os = "linux")'.dependencies]
++tokio-listener = { workspace = true, features = ["vsock"] }
+ 
+ [features]
+ default = ["otlp"]
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index 9a388ece6..dce700b5e 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -11,8 +11,11 @@ use snix_store::{
+     pathinfoservice::ClosureSnapshot,
+     utils::{ServiceUrlsGrpc, construct_services},
+ };
+-use std::{error::Error, sync::Arc, time::Duration};
++use std::{error::Error, io, path::PathBuf, sync::Arc, time::Duration};
++use subtle::ConstantTimeEq;
++use tokio::io::AsyncReadExt;
+ use tokio::{sync::Semaphore, time::timeout};
++use tokio_listener::{ListenerAddress, SomeSocketAddr};
+ use tracing::error;
+ 
+ #[global_allocator]
+@@ -49,6 +52,14 @@ struct Cli {
+     /// Serve an untrusted, read-only view of these host-authorized closure roots.
+     #[arg(long = "closure-root", value_name = "STORE_PATH")]
+     closure_roots: Vec<String>,
++
++    /// Accept this guest CID on a native vsock listener.
++    #[arg(long, requires = "metadata_token_file")]
++    peer_cid: Option<u32>,
++
++    /// Read the 32-byte session token from a private file.
++    #[arg(long, requires = "closure_roots")]
++    metadata_token_file: Option<PathBuf>,
+ }
+ 
+ #[tokio::main]
+@@ -85,6 +96,22 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+         nar_calculation_service,
+     ) = construct_services(cli.service_addrs).await?;
+ 
++    let token = if let Some(path) = cli.metadata_token_file {
++        let mut token = Vec::with_capacity(33);
++        tokio::fs::File::open(path)
++            .await?
++            .take(33)
++            .read_to_end(&mut token)
++            .await?;
++        Some(<[u8; 32]>::try_from(token).map_err(|_| {
++            io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "metadata token must be 32 bytes",
++            )
++        })?)
++    } else {
++        None
++    };
+     if !cli.closure_roots.is_empty() {
+         let roots = cli
+             .closure_roots
+@@ -93,7 +120,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             .collect::<Result<Vec<_>, _>>()?;
+         let snapshot = ClosureSnapshot::resolve(path_info_service.as_ref(), roots, 100_000).await?;
+         let io = ReadOnlyDaemon::new(Arc::new(snapshot), blob_engine, directory_service);
+-        return serve(io, cli.listen_args, false).await;
++        return serve(io, cli.listen_args, false, cli.peer_cid, token).await;
+     }
+ 
+     let build_service = buildservice::from_addr(
+@@ -111,13 +138,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+         build_service,
+         Vec::new(),
+     );
+-    serve(io, cli.listen_args, true).await
++    serve(io, cli.listen_args, true, None, None).await
+ }
+ 
+ async fn serve<IO: NixDaemonIO + Send + 'static>(
+     io: IO,
+     args: tokio_listener::ListenerAddressLFlag,
+     trusted: bool,
++    peer_cid: Option<u32>,
++    token: Option<[u8; 32]>,
+ ) -> Result<(), Box<dyn Error + Send + Sync>> {
+     let io = Arc::new(io);
+     let listen_address = args.listen_address.unwrap_or_else(|| {
+@@ -126,12 +155,24 @@ async fn serve<IO: NixDaemonIO + Send + 'static>(
+             .expect("invalid fallback listen address")
+     });
+ 
++    let is_vsock = matches!(listen_address, ListenerAddress::Vsock { .. });
++    if is_vsock != peer_cid.is_some() || (is_vsock && token.is_none()) {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "a native vsock listener requires a peer CID and a session token",
++        )
++        .into());
++    }
++
+     let mut listener = make_listener(&listen_address, &args.listener_options).await?;
+     let slots = Arc::new(Semaphore::new(64));
+ 
+     loop {
+         let permit = slots.clone().acquire_owned().await?;
+-        let (connection, _) = listener.accept().await?;
++        let (mut connection, peer) = listener.accept().await?;
++        if peer_cid.is_some_and(|expected| vsock_cid(&peer) != Some(expected)) {
++            continue;
++        }
+         let io = io.clone();
+         tokio::spawn(async move {
+             let _permit = permit;
+@@ -140,7 +181,19 @@ async fn serve<IO: NixDaemonIO + Send + 'static>(
+             } else {
+                 Trust::NotTrusted
+             };
+-            let handshake = NixDaemon::initialize_with_trust(io, connection, trust);
++            let handshake = async {
++                if let Some(expected) = token {
++                    let mut received = [0u8; 32];
++                    connection.read_exact(&mut received).await?;
++                    if !bool::from(expected.ct_eq(&received)) {
++                        return Err(io::Error::new(
++                            io::ErrorKind::PermissionDenied,
++                            "wrong session token",
++                        ));
++                    }
++                }
++                NixDaemon::initialize_with_trust(io, connection, trust).await
++            };
+             match timeout(Duration::from_secs(5), handshake).await {
+                 Ok(Ok(mut daemon)) => {
+                     if let Err(error) = daemon.handle_client().await {
+@@ -161,3 +214,12 @@ async fn serve<IO: NixDaemonIO + Send + 'static>(
+         });
+     }
+ }
++
++fn vsock_cid(peer: &SomeSocketAddr) -> Option<u32> {
++    #[cfg(target_os = "linux")]
++    if let SomeSocketAddr::Vsock(addr) = peer {
++        return Some(addr.cid());
++    }
++    let _ = peer;
++    None
++}

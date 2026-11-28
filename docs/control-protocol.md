@@ -1,0 +1,214 @@
+# crosvm and Snix control protocol
+
+Proposed version 1. The current shell launcher and per-VM scoped metadata
+listener do not implement the registration and lease contract below.
+
+## Ownership and authorization
+
+crosvm owns one VM, its guest-visible hardware, and the lifetime of its
+vCPUs and vsock device. Snix owns the closure store, DAX materialization,
+index generations, and both guest store endpoints. NixOS units provision
+the control socket, a host-wide CID lock directory, and trusted launch
+configuration.
+
+A host operator prepares a versioned manifest containing the VM identity,
+trust domain, exact closure roots, sharing policy revision and DAX mode,
+and the kernel and range-manifest artifact identities. Snix admits the
+manifest under the policy configured for the authenticated host caller.
+Snix resolves the closure before admitting the VM and retains its exact
+authorized path set. A session uses the same set for Nix metadata and
+virtio-fs, including inode-based access and DAX mappings. A shared index
+can contain entries outside that set. Its generation, policy and roots
+are pinned for the session.
+
+## Control connection
+
+Use one local Unix stream connection per VM instance, opened by crosvm.
+The socket lives in a protected host directory. Snix checks the peer's
+kernel credentials against its configured launcher identities and applies
+their VM and trust-domain permissions. Run mutually untrusted launch
+principals under separate host identities. Guest endpoints carry no host
+control authority.
+
+Use length-prefixed UTF-8 JSON objects with a 64 KiB frame limit and a
+bounded request deadline. Registration is single-use on a connection.
+Replies carry an operation name and use stable error codes such as
+`unsupported_version`, `denied`, `cid_in_use`, `unknown_artifact`,
+`resource_limit`, and `endpoint_failed`.
+
+| Request | Behavior |
+| --- | --- |
+| `hello { version }` | Select version 1 or fail before allocating resources. |
+| `register { manifest_id, cid, instance_id }` | Authorize the manifest, reserve the CID in Snix, pin roots and the index, and start an isolated virtio-fs worker. Return `ready { fs_socket, index_generation, metadata_port, metadata_token }` after both endpoints can serve the session. |
+| `release {}` | Withdraw the authority, close guest connections, stop the worker, and drop generation and root leases. Return `released` after teardown. |
+
+crosvm generates a fresh random instance ID on every start. It binds the
+configured CID on its own vsock device before registration, and starts
+vCPUs only after readiness and successful connection to the returned
+filesystem endpoint. Version 1 permits no live root or policy changes.
+Connection loss cancels pending registration and revokes an active
+session. Snix closes the control connection on worker failure.
+
+## Guest metadata authentication
+
+Snix generates a fresh 32-byte random token for each registration. The
+VMM supplies the port and token to that instance before boot through
+private boot data. Keep the token out of command-line arguments, logs,
+prepared artifacts, the shared store, and all KSM-eligible pages. A
+root-only guest relay opens vsock and writes the fixed-size token before
+forwarding the ordinary Nix daemon byte stream from its local Unix socket.
+
+Snix reads the preface under a short deadline and limits the number of
+pending handshakes per CID and globally. It checks the token in constant
+time against the active session for the peer CID. The authorization
+context and its cancellation signal are captured together before dispatch.
+After revocation, a reconnect requires the new session's token. The
+token gives authority only to the session's existing read-only store view.
+
+## CID and crash lifecycle
+
+crosvm allocates a CID by taking an exclusive lock on a stable file in
+the host-wide allocator directory. All supported launchers use the same
+directory and keep the lock files in place. Skip reserved CIDs. If device
+binding reports an external collision, release the candidate and try
+another. The VMM holds the lock until it has stopped vCPUs, closed its
+vsock device and finished Snix teardown. The kernel device reservation
+covers launchers outside the cooperative allocator.
+
+Snix binds each active CID to exactly one live registration. On accept,
+it captures that registration's instance and authorization context.
+Each connection retains that context until closure. It cannot adopt a
+later registration for the same CID. The daemon rejects duplicate
+registrations while the prior instance is active or draining.
+
+- On VMM exit, control EOF revokes its CID authority and cancels guest
+  requests. Snix closes its guest sockets and retains storage leases until
+  the worker and reads have drained. The kernel closes the VMM device.
+- On daemon exit, every VMM seeing EOF stops the VM. Worker ownership
+  must ensure that a dead daemon cannot leave a worker serving a guest.
+  A restarted daemon starts with an empty registration table. A live
+  old VMM retains its kernel CID reservation until stopped.
+- On worker exit, Snix revokes the session and closes its control
+  connection. Other sessions retain their own workers and generation
+  leases.
+
+For orderly shutdown, stop vCPUs, close the vsock device and send
+`release` while still holding the CID lock. Integration tests should cover
+an accepted connection and a queued connection attempt across CID reuse.
+Both must lose access when the old registration is revoked.
+
+Roots and indexes used by a live session remain pinned through teardown.
+Prepared artifacts and administrative roots have independent lifetimes.
+Storage recovery must retain uncertain references until outstanding
+workers and descriptors are reconciled.
+
+## Shared index access
+
+A worker may use a shared generation only after matching indexed roots
+against the snapshot's full path and content identity. Build a bounded
+reachability set from the matched roots and check each guest-supplied
+inode against it before accessing indexed metadata or mapping file data.
+Filter root enumeration by authorized basename as well as reachability.
+Several roots can share an inode, so authorizing an inode does not
+authorize every name that leads to it. File handles must be bound to the
+inode and session that opened them.
+
+Until the index supports these checks, a scoped worker can use the closure
+snapshot directly as its root node provider. A requested shared-index
+configuration must fail if authorization cannot be established.
+
+The development CLI accepts repeated `--closure-root /nix/store/…` on
+both `snix store virtiofs` and `snix nix-daemon`. The metadata daemon
+accepts `--metadata-token-file` on a scoped Unix socket for local tests.
+On a native vsock listener, the CLI also requires `--peer-cid` and
+checks the accepted peer before reading the token.
+
+The development launcher passes the prepared system closure to both
+guest-facing workers. It starts a CID- and token-scoped metadata listener,
+waits for the kernel-assigned vsock port, and supplies the credential via
+the private initrd before launching crosvm. The guest relay sends the
+token on every connection. There is no shared-bridge fallback. Prepare
+guests again before launching, and shut down any previous deployment that
+still exposes the old shared bridge before testing isolation.
+
+This development path still uses shell ownership and a runtime-local CID reservation.
+It does not implement the registration/lease contract or establish
+crash-safe CID allocation and revocation described above.
+
+## Local protocol verification
+
+On November 28, 2026, the patched Nix daemon CLI built on Apple Silicon
+Darwin. The Unix-socket smoke test with a real Nix client verified that:
+
+- Startup rejected 31- and 33-byte token files.
+- A client without a preface timed out, and a client with a wrong token
+  was rejected before the Nix handshake.
+- A client with the right token queried allowed metadata and retrieved a
+  byte-identical NAR. The token did not grant access to another imported
+  path, to a same-digest path alias, or to uploads.
+
+```sh
+bash tests/scoped-store.sh /path/to/snix-store /path/to/snix-nix-daemon
+```
+
+The test needs Nix and Python 3.8 or later (`PYTHON` can select the
+interpreter). The Python relay is only a local test fixture. This verifies
+the token preface and closure scope, not the Linux vsock connection, CID
+binding, registration and revocation, or worker isolation.
+
+### Private boot-data fixture
+
+`super/boot/private-initrd.py BASE OUTPUT TOKEN_FILE PORT` writes an
+exclusive mode-0600 image for a single launch. It preserves the base
+initrd and appends an aligned newc archive containing the root-only
+`/supervm-private/metadata` file (four-byte big-endian port followed by
+32 token bytes). The launch supervisor must keep the output in a private
+runtime directory, outside the Nix store, and remove it on teardown.
+The guest initrd must transfer the credential to root-only volatile
+storage before switching root. The launcher and guest module use this format. `bash tests/private-initrd.sh` verifies the layout and output
+permissions on Darwin, not Linux extraction or guest service startup.
+
+The development launcher now assigns the CID at launch and holds a
+nonblocking lock on a stable file in its private runtime directory. This
+coordinates launches using that directory. It is not a host-wide
+allocator: external or other-user collisions rely on the kernel's device
+reservation, and a failed device bind fails that launch. The production
+contract above still requires host-wide allocation and managed retry.
+
+The shell launcher applies a Linux parent-death signal to the directly
+launched crosvm runner and both per-VM Snix workers. It no longer scans
+all host processes for orphaned VMs. The upper-store lock serializes
+socket cleanup and is inherited by per-VM workers, not the shared
+castore. This does not supervise crosvm descendants as a group or replace
+the production control connection. The Linux process test is
+`python3 tests/owned-worker.py`; crash/restart and descriptor inheritance
+still require Linux validation.
+
+After opening the generated initrd, the launcher unlinks it before
+starting crosvm. Only the runner inherits the read descriptor (FD 5);
+the shell closes its copy after spawning the runner. The pinned Linux
+crosvm initrd loader uses `open_file_or_duplicate` for
+`/proc/self/fd/5`. The guest boot test must confirm the descriptor
+survives the actual runner/device setup. Re-prepare guests for
+the `private-boot-v1` runner contract.
+
+The development launcher now publishes an index on demand after ingestion.
+It uses two slots: the published slot and a slot available for rebuilding
+only when no filesystem worker holds its shared lock. Publication occurs
+after writing both index and coverage. Running workers retain their
+selected file and lock; when both slots are occupied, an uncovered
+closure cannot launch until a slot is released. This bounds generation
+count. Each build also limits individual output files to 256 MiB; this
+does not bound the index compiler’s in-memory graph or total castore size. `bash tests/index-generations.sh` exercises
+rotation and backpressure with a synthetic index on a host with GNU find
+and flock; native worker lock inheritance remains a separate test.
+
+The NixOS host module now optionally provides the managed CID pool:
+import `nixosModules.host` and set `services.supervm.sharedCidPool = true`.
+Launchers reserve one of 256 stable root-owned files under
+`/run/supervm-cids`. When the pool exists, misconfiguration or exhaustion
+fails launch rather than falling back. Without it, the prototype explicitly
+reports that it is using runtime-local reservations outside the pool range.
+This coordinates participating launchers; external device collisions still
+fail at KVM/vsock setup, and registration leases and retry are not implemented.
+`bash tests/cid-pool.sh` checks lock contention, exhaustion, and reuse.

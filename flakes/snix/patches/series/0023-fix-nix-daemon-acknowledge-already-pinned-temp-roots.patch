@@ -1,0 +1,29 @@
+From 0f7ac345aaba7032722b4c8bb6cd875803d1b110 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:45:55 +0000
+Subject: [PATCH] fix(nix-daemon): acknowledge already-pinned temporary roots
+
+---
+ snix/nix-daemon/src/read_only.rs | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/snix/nix-daemon/src/read_only.rs b/snix/nix-daemon/src/read_only.rs
+index e0e9e345f..bc36b8aa9 100644
+--- a/snix/nix-daemon/src/read_only.rs
++++ b/snix/nix-daemon/src/read_only.rs
+@@ -87,8 +87,13 @@ impl NixDaemonIO for ReadOnlyDaemon {
+         Err(denied())
+     }
+ 
+-    async fn add_temp_root(&self, _path: &StorePath) -> Result<()> {
+-        Err(denied())
++    async fn add_temp_root(&self, path: &StorePath) -> Result<()> {
++        // The session already pins the authorized closure for every client.
++        if self.paths.contains(path) {
++            Ok(())
++        } else {
++            Err(denied())
++        }
+     }
+ 
+     async fn add_indirect_root(&self, _path: &str) -> Result<()> {

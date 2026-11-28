@@ -1,17 +1,18 @@
 # Package the small sourced modules that implement the SuperVM command.
 
 {
+  stdenv,
   writeText,
   writeShellApplication,
   nix,
   coreutils,
   util-linux,
-  socat,
+  python3,
   gawk,
   gnugrep,
   findutils,
-  jq,
   snix,
+  crosvm,
   self,
 }:
 
@@ -28,12 +29,12 @@ writeShellApplication {
     nix
     coreutils
     util-linux
-    socat
+    python3
     gawk
     gnugrep
     findutils
-    jq
     snix
+    crosvm
   ];
   inheritPath = false;
   extraShellCheckFlags = [
@@ -41,6 +42,11 @@ writeShellApplication {
     "--external-sources"
   ];
   text = ''
+    readonly SUPERVM_SYSTEM=${stdenv.hostPlatform.system}
+    readonly SUPERVM_PRIVATE_INITRD=${./boot/private-initrd.py}
+    readonly SUPERVM_OWNED_WORKER=${./boot/owned-worker.py}
+    readonly SUPERVM_STOP_PROCESS=${./boot/stop-process.py}
+    readonly SUPERVM_CHECK_KVM=${./boot/check-kvm.py}
     readonly SUPERVM_FLAKE=${self}
 
     source ${arguments}
@@ -49,6 +55,10 @@ writeShellApplication {
     source ${launch}
 
     parse_arguments "''${@}"
+    if [[ ''${subcommand} == stats || ''${subcommand} == shutdown ]]; then
+      run_control
+      exit
+    fi
     initialize
 
     case "''${subcommand}" in

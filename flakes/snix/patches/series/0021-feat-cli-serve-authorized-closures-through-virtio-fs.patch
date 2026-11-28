@@ -1,0 +1,86 @@
+From bcaf9a67d335b0bad62d30ba5d18176413580a89 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:42:10 +0000
+Subject: [PATCH] feat(cli): serve authorized closures through virtio-fs
+
+---
+ snix/cli/store/src/main.rs | 42 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index 4e2862371..c3bcd283e 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -160,6 +160,11 @@ enum Command {
+         #[clap(long, env = "SNIX_METADATA_INDEX", value_name = "PATH")]
+         metadata_index: Option<PathBuf>,
+ 
++        /// Expose only the reference closure of these host-authorized store paths.
++        /// Repeat for multiple roots. Omit for an administrative, full-store worker.
++        #[arg(long = "closure-root", value_name = "STORE_PATH")]
++        closure_roots: Vec<String>,
++
+         /// Whether to list elements at the root of the mount point.
+         /// This is useful if your PathInfoService doesn't provide an
+         /// (exhaustive) listing.
+@@ -715,6 +720,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             socket,
+             service_addrs,
+             metadata_index,
++            closure_roots,
+             list_root,
+             uid_gid,
+             show_xattr,
+@@ -746,10 +752,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                 .map(|_| validate_dax_window_size(dax_window_size))
+                 .transpose()?;
+ 
++            let snapshot = if closure_roots.is_empty() {
++                None
++            } else {
++                let roots = closure_roots
++                    .iter()
++                    .map(|root| store_path::StorePath::from_absolute_path(root.as_bytes()))
++                    .collect::<Result<Vec<_>, _>>()?;
++                Some(std::sync::Arc::new(
++                    pathinfoservice::ClosureSnapshot::resolve(
++                        path_info_service.as_ref(),
++                        roots,
++                        100_000,
++                    )
++                    .await?,
++                ))
++            };
++            let root_service: std::sync::Arc<dyn PathInfoService> = match &snapshot {
++                Some(snapshot) => snapshot.clone(),
++                None => path_info_service,
++            };
++
+             let mut fs: SnixStoreFs<dyn BlobEngine, _, _> = SnixStoreFs::new(
+                 blob_engine,
+                 directory_service,
+-                pathinfoservice::RootNodesWrapper::from(path_info_service),
++                pathinfoservice::RootNodesWrapper::from(root_service),
+                 FSSettings {
+                     list_root,
+                     uid_gid_override: uid_gid,
+@@ -764,7 +791,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             }
+             if let Some(path) = metadata_index {
+                 info!(metadata_index=?path, "serving inode metadata from a shared index");
+-                fs = fs.with_index(snix_castore::fs::index::SharedIndex::open(path)?);
++                let index = snix_castore::fs::index::SharedIndex::open(path)?;
++                let index = if let Some(snapshot) = snapshot {
++                    let roots: Vec<_> = snapshot
++                        .list()
++                        .map_ok(|info| (info.store_path.to_string().into_bytes(), info.node))
++                        .try_collect()
++                        .await?;
++                    index.restrict(roots, 5_000_000)?
++                } else {
++                    index
++                };
++                fs = fs.with_index(index);
+             }
+ 
+             tokio::task::spawn_blocking(move || {

@@ -1,0 +1,74 @@
+From f65941b671de7cdcc406d0078a79b3c3c18f5469 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:50:44 +0000
+Subject: [PATCH] fix(castore): verify DAX content during bounded
+ materialization
+
+---
+ snix/castore/src/fs/dax.rs | 38 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index 258ba4605..abb01c8ab 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -29,6 +29,7 @@ use std::{
+ };
+ 
+ use data_encoding::HEXLOWER;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tracing::{debug, instrument, warn};
+ 
+ use crate::{B3Digest, blob_engine::BlobEngine};
+@@ -103,7 +104,10 @@ impl DaxCache {
+ 
+         let metadata = file.metadata()?;
+         if !metadata.is_file() || size_hint.is_some_and(|expected| metadata.len() != expected) {
+-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DAX cache entry"));
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "invalid DAX cache entry",
++            ));
+         }
+ 
+         Ok(Arc::new(file))
+@@ -138,9 +142,37 @@ impl DaxCache {
+                 })?;
+ 
+             let mut out = tokio::fs::File::from_std(out);
+-            let size = tokio::io::copy(&mut reader, &mut out).await?;
++            let mut size = 0u64;
++            let mut hasher = blake3::Hasher::new();
++            let mut buffer = vec![0; 64 * 1024];
++            loop {
++                let count = reader.read(&mut buffer).await?;
++                if count == 0 {
++                    break;
++                }
++                size = size.checked_add(count as u64).ok_or_else(|| {
++                    io::Error::new(io::ErrorKind::InvalidData, "DAX blob size overflow")
++                })?;
++                if size_hint.is_some_and(|expected| size > expected) {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        "DAX blob exceeds declared size",
++                    ));
++                }
++                hasher.update(&buffer[..count]);
++                out.write_all(&buffer[..count]).await?;
++            }
+             if size_hint.is_some_and(|expected| size != expected) {
+-                return Err(io::Error::new(io::ErrorKind::InvalidData, "DAX blob size mismatch"));
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    "DAX blob size mismatch",
++                ));
++            }
++            if B3Digest::from(hasher.finalize()) != *digest {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    "DAX blob digest mismatch",
++                ));
+             }
+ 
+             // The descriptor is handed to a VMM which maps it directly, so the

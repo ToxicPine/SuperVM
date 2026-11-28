@@ -1,0 +1,93 @@
+From 3ac243c4fb19d9b56d30e78c5b75d8f302dcd09c Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 21:29:37 +0000
+Subject: [PATCH 34/34] fix(castore): reject symlinks in DAX cache entries
+
+---
+ snix/castore/src/fs/dax.rs | 28 +++++++++++++++++++++++++---
+ 1 file changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index e119d50b2..a6fd2b2bc 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -21,6 +21,7 @@
+ 
+ use std::{
+     fs, io,
++    os::unix::fs::OpenOptionsExt,
+     path::{Path, PathBuf},
+     sync::Arc,
+ };
+@@ -60,6 +61,13 @@ impl DaxCache {
+         self.0.join(HEXLOWER.encode(digest.as_ref()))
+     }
+ 
++    fn open_entry(path: &Path) -> io::Result<fs::File> {
++        fs::OpenOptions::new()
++            .read(true)
++            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++            .open(path)
++    }
++
+     /// Returns an open file holding the contents of `digest`, materializing it
+     /// from `blob_engine` if it is not present yet.
+     ///
+@@ -80,7 +88,7 @@ impl DaxCache {
+ 
+         // Another process (or a previous run) may already have published this
+         // entry, so try opening before doing any work.
+-        let file = match fs::File::open(&path) {
++        let file = match Self::open_entry(&path) {
+             Ok(file) => file,
+             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                 // A fixed set of lock files caps concurrent materialization
+@@ -93,7 +101,7 @@ impl DaxCache {
+                     .truncate(false)
+                     .open(&stripe_path)?;
+                 lock.lock()?;
+-                match fs::File::open(&path) {
++                match Self::open_entry(&path) {
+                     Ok(file) => file,
+                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                         self.materialize(
+@@ -104,7 +112,7 @@ impl DaxCache {
+                             blob_engine,
+                             tokio_handle,
+                         )?;
+-                        fs::File::open(&path)?
++                        Self::open_entry(&path)?
+                     }
+                     Err(e) => return Err(e),
+                 }
+@@ -151,6 +159,7 @@ impl DaxCache {
+         let out = fs::OpenOptions::new()
+             .write(true)
+             .create_new(true)
++            .mode(0o400)
+             .open(temp)?;
+ 
+         let result = tokio_handle.block_on(async {
+@@ -257,6 +266,19 @@ mod tests {
+         utils::gen_test_blob_engine,
+     };
+ 
++    #[test]
++    fn cache_entry_does_not_follow_symlinks() {
++        let dir = TempDir::new().unwrap();
++        let target = dir.path().join("target");
++        let entry = dir.path().join("entry");
++        std::fs::write(&target, b"not cache data").unwrap();
++        std::os::unix::fs::symlink(target, &entry).unwrap();
++        assert_eq!(
++            DaxCache::open_entry(&entry).unwrap_err().raw_os_error(),
++            Some(libc::ELOOP)
++        );
++    }
++
+     async fn blob_engine_with_helloworld() -> Arc<dyn BlobEngine> {
+         let blob_engine = Arc::new(gen_test_blob_engine()) as Arc<dyn BlobEngine>;
+         let mut w = blob_engine.open_write().await;
+-- 
+2.54.0
+

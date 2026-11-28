@@ -21,13 +21,9 @@
   # Host-side socket serving this VM's view of the lower store's contents.
   lowerStoreFsSocket,
 
-  # Kernel built with CONFIG_FUSE_DAX. Without it the guest cannot mount
-  # virtio-fs with `-o dax` and quietly falls back to copying reads, so this is
-  # not something to leave to the caller's configuration.
+  # Architecture-specific boot kernel selected by the runner. The ARM64
+  # development kernel is only allowed with an ordinary-read mount.
   guestKernel,
-
-  # Context id for the vsock carrying lower-store metadata. Unique per VM.
-  vsockCid,
 
   # DAX policy selected by the wrapper.
   daxMode,
@@ -36,6 +32,16 @@
 [
   microvm.nixosModules.microvm
   overlayStoreModule
+  (
+    { lib, ... }:
+    {
+      options.supervm.stateVolumeMiB = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 4096;
+        description = "Capacity in MiB when creating a new private state image. Existing images are not resized.";
+      };
+    }
+  )
   (
     {
       config,
@@ -65,8 +71,7 @@
         };
       };
 
-      # mkForce: the caller may well have set a kernel, but DAX is the reason
-      # this VM exists and a kernel without it fails silently.
+      # Do not let a caller replace the selected boot kernel implicitly.
       boot = {
         kernelPackages = lib.mkForce (pkgs.linuxPackagesFor guestKernel);
         # NixOS applies these modifiers after `kernelPackages`; force them empty
@@ -111,7 +116,13 @@
         # host runtime path in the Nix derivation.
         socket = "crosvm.sock";
 
-        crosvm.extraArgs = [ "--balloon-page-reporting" ]
+        crosvm.extraArgs = [
+          "--balloon-page-reporting"
+        ]
+        ++ lib.optionals (config.supervm.dax.mode != "never") [
+          "--require-fs-shmem"
+          lowerStoreFsSocket
+        ]
         ++ lib.optionals isX86_64 [
           "--disable-sandbox"
           "--private-ram-map"
@@ -122,7 +133,7 @@
         # Carries the Nix daemon protocol to the shared lower store. A unix
         # socket cannot be reached across virtio-fs, since connect() resolves
         # to an inode and the guest kernel has no listener bound to the host's.
-        vsock.cid = vsockCid;
+        vsock.cid = 2147483647; # Placeholder replaced in the generated runner.
 
         # The overlay's upper layer, on a real filesystem. OverlayFS needs an
         # upper supporting trusted.*/user.* xattrs and valid d_type, which
@@ -132,7 +143,7 @@
           {
             image = "${upperStoreDir}/state.img";
             mountPoint = config.supervm.dataDir;
-            size = 4096;
+            size = config.supervm.stateVolumeMiB;
           }
         ];
       };

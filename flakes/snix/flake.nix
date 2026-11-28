@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     snix-src = {
-      url = "git+https://git.snix.dev/snix/snix.git?rev=efbc95558ac72105dce13ee7bef679b766d0c69a";
+      url = "git+https://git.snix.dev/snix/snix.git?rev=1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92";
       flake = false;
     };
   };
@@ -24,30 +24,11 @@
         "aarch64-linux"
       ];
       forAllSystems = lib.genAttrs systems;
+      checkSystems = systems ++ [ "aarch64-darwin" ];
 
-      # There is one supported stack. SuperVM uses crosvm's standard
-      # vhost-user shared-memory transport, per-inode DAX policy, and the
-      # immutable shared metadata index. The subdirectories remain separate
-      # upstream-review series; their order here is the product composition.
-      patches = [
-        ./patches/forget/0001-fix-castore-fs-return-ESTALE-for-unknown-inodes.patch
-        ./patches/forget/0002-fix-castore-fs-honour-FUSE-FORGET-and-bound-the-inod.patch
-        ./patches/shmem-map/0001-feat-castore-fs-add-a-materialization-cache-for-DAX-.patch
-        ./patches/shmem-map/0002-feat-castore-fs-serve-DAX-mappings-over-vhost-user-s.patch
-        ./patches/shmem-map/0003-feat-cli-configure-virtio-fs-identity-and-DAX-mappin.patch
-        ./patches/shmem-map/0004-fix-castore-fs-complete-failed-virtio-descriptor-cha.patch
-        ./patches/fsmeta/0001-fix-castore-fs-do-not-share-an-inode-between-files-d.patch
-        ./patches/fsmeta/0002-feat-castore-model-attributes-a-tree-declares-about-.patch
-        ./patches/fsmeta/0003-feat-castore-fs-serve-the-attributes-a-tree-declares.patch
-        ./patches/fsmeta/0004-feat-castore-fs-decide-DAX-per-inode-rather-than-per.patch
-        ./patches/fsmeta/0005-fix-castore-fs-open-blob-readers-lazily.patch
-        ./patches/shared-index/0001-feat-castore-fs-add-a-flat-mmapable-metadata-index-f.patch
-        ./patches/shared-index/0002-feat-castore-fs-build-a-metadata-index-from-a-set-of.patch
-        ./patches/shared-index/0003-feat-castore-fs-serve-indexed-inodes-from-a-shared-i.patch
-        ./patches/shared-index/0004-feat-cli-build-and-serve-a-shared-metadata-index.patch
-        ./patches/dax-window/0001-feat-castore-fs-make-the-DAX-window-size-configurabl.patch
-        ./patches/grpc-drain/0001-fix-castore-directoryservice-drain-the-gRPC-get-strea.patch
-      ];
+      patches = map (name: ./patches/series + "/${name}") (
+        builtins.filter (lib.hasSuffix ".patch") (builtins.attrNames (builtins.readDir ./patches/series))
+      );
 
       patchedSource =
         pkgs:
@@ -85,21 +66,45 @@
       # modifying Snix's crate override machinery.
       fuseBackendRsAbiPatch = ./patches/fuse-backend-rs/0001-fix-linux-advertise-FUSE-protocol-7.36.patch;
 
-      withFuseBackendRsAbiPatch =
+      withVirtioFsAbiPatches =
         package:
         package.override (old: {
-          crateOverrides = old.crateOverrides // {
-            fuse-backend-rs =
-              prev:
-              let
-                inherited = (old.crateOverrides.fuse-backend-rs or (_: { })) prev;
-              in
-              inherited
-              // {
-                patches = (inherited.patches or [ ]) ++ [ fuseBackendRsAbiPatch ];
-              };
-          };
+          crateOverrides =
+            old.crateOverrides
+            // (lib.mapAttrs
+              (
+                crate: patch: prev:
+                let
+                  inherited = (old.crateOverrides.${crate} or (_: { })) prev;
+                in
+                inherited // { patches = (inherited.patches or [ ]) ++ [ patch ]; }
+              )
+              {
+                fuse-backend-rs = fuseBackendRsAbiPatch;
+                vhost = ./patches/vhost/0001-vhost_user-fix-SHMEM-protocol-feature-bit-to-22.patch;
+              }
+            );
         });
+
+      checksFor =
+        depot: pkgs:
+        let
+          linux = pkgs.stdenv.hostPlatform.isLinux;
+          castoreFs = depot.snix.crates.workspaceMembers.snix-castore.build.override {
+            runTests = true;
+            features = [
+              "fs"
+              "mocks"
+            ]
+            ++ lib.optional linux "virtiofs";
+            testPreRun = ''
+              export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+            '';
+          };
+        in
+        {
+          castore-fs = if linux then withVirtioFsAbiPatches castoreFs else castoreFs;
+        };
 
       snixCliFor =
         depot:
@@ -115,7 +120,7 @@
                 "snix-cli-store"
               ]
             then
-              withFuseBackendRsAbiPatch package
+              withVirtioFsAbiPatches package
             else
               package
           ) old.paths;
@@ -142,14 +147,19 @@
         inherit (self.packages.${prev.stdenv.hostPlatform.system}) snix;
       };
 
+      checks = lib.genAttrs checkSystems (
+        system: checksFor (depotFor system) nixpkgs.legacyPackages.${system}
+      );
+
       lib = {
         inherit patches;
         snixSource = snix-src;
 
         inherit
+          checksFor
           depotFor
           snixCliFor
-          withFuseBackendRsAbiPatch
+          withVirtioFsAbiPatches
           ;
       };
     };

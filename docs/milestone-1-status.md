@@ -1,0 +1,209 @@
+# Rebased baseline status
+
+The root lock records crosvm `4cfcb4055c6227cfbe57d7002858de58524ba02f`
+and Snix `1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92`. This is a candidate pair.
+
+- Crosvm uses seven rebased patches and a startup DAX negotiation check. SuperVM's external virtio-fs path uses
+  the generic vhost-user frontend. The old built-in passthrough patch was
+  removed, and built-in virtio-fs is rejected when private boot RAM is selected.
+- Snix uses BlobEngine for DAX materialization and normal file reads.
+  The upstream directory-stream drain replaces the local fix. The lock and
+  generated Cargo.nix pin vhost 0.16.0 and vhost-user-backend 0.22.0.
+  Dependency patches align SHMEM with bit 22 and advertise FUSE 7.36.
+- Preparation ingests Nix path-info JSON directly. It writes new shared
+  storage and preparation records under `supervm-v2`. Run `supervm prepare`
+  again for each guest. The caller's upper-store directory still owns
+  `state.img`.
+- The runner records its effective DAX mode. With `never`, the launcher
+  starts Snix without a DAX backing directory or window and rejects an
+  explicit `--dax-window`.
+
+## Verification
+
+The crosvm series applied on its pinned source, and its package derivation
+evaluated for both Linux architectures. The packaged Snix source series
+applied on Darwin. The Darwin CLI accepted a native path-info JSON document
+over stdin and uploaded a one-file closure to a Unix-socket Snix daemon
+using separate blob and chunk stores. Linux-only virtio-fs and index paths
+were excluded from that smoke test.
+
+The root Linux Snix evaluation schedules source patching on Linux. For
+inspection from macOS, apply the same source patches locally and import the
+result with each Linux system. Both Linux CLI derivations evaluated this way.
+Their recursive build graphs included the FUSE 7.36 patch on
+fuse-backend-rs 0.14.0 and the SHMEM bit correction on vhost 0.16.0.
+
+```sh
+src=$(nix build --impure --no-link --print-out-paths --expr '
+  let f = builtins.getFlake ("path:" + toString ./flakes/snix);
+  in f.inputs.nixpkgs.legacyPackages.${builtins.currentSystem}.applyPatches {
+    name = "snix-source-patched";
+    src = f.inputs.snix-src;
+    inherit (f.lib) patches;
+  }')
+for system in x86_64-linux aarch64-linux; do
+  drv=$(SNIX_PATCHED_SRC="$src" SNIX_TARGET="$system" nix eval --impure --raw --expr '
+    let f = builtins.getFlake ("path:" + toString ./flakes/snix);
+        system = builtins.getEnv "SNIX_TARGET";
+        depot = import (builtins.toPath (builtins.getEnv "SNIX_PATCHED_SRC")) {
+          localSystem = system;
+        };
+    in (f.lib.snixCliFor depot).drvPath')
+  nix derivation show --recursive "$drv" |
+    jq -r '.derivations[].env.patches // empty' |
+    sort -u |
+    grep -E 'FUSE-protocol-7\.36|SHMEM-protocol-feature-bit-to-22'
+done
+```
+
+The runner build script evaluated and included the selected DAX mode. A
+shell fixture checked all three prepared modes and verified rejection of
+a window in `never` mode.
+
+```sh
+nix eval path:.#packages.x86_64-linux.snix.drvPath
+nix eval path:./flakes/crosvm#packages.aarch64-linux.crosvm-super.drvPath
+bash -n super/cli/launch.sh
+git diff --check HEAD
+```
+
+The next integration check is a native x86_64 boot with the locked pair,
+including SHMEM negotiation and mapping in `inode` and `always`, and ordinary
+reads in `never`. The launcher requires SHMEM, BACKEND_REQ, REPLY_ACK and a nonzero window
+for DAX-enabled guests. The incompatible-peer rejection path still needs
+a Linux integration test.
+The seal, KSM accounting, reclaim and repeated teardown checks remain open
+on x86_64. Native ARM64 testing remains open.
+
+## ARM64 development boot path
+
+The ARM64 development runner uses a kernel with the virtio and overlay
+root drivers built in. It does not apply the x86 seal patch or the DAX
+patches, and it requires explicit `dax=never`. The launcher reports that
+reduced-sharing mode before boot. The root flake's release packages and
+apps remain x86_64-only.
+
+On an ARM64 Linux development host, build and try the opt-in launcher:
+
+```sh
+nix build --impure --out-link result-arm64 --expr '
+  (builtins.getFlake ("path:" + toString ./.)).lib.supervm.arm64DevelopmentLauncher'
+./result-arm64/bin/supervm prepare --dax=never ./state-arm64
+./result-arm64/bin/supervm launch ./state-arm64
+```
+
+`bash tests/runner-eval.sh` checks both runner evaluations, failure for
+ARM64 `inode` and `always`, and the absence of an ARM64 release package.
+It does not build the kernel or verify native boot, FDT/console behavior,
+vsock, page-size compatibility, or isolation. The first native run should
+record the host and guest page sizes, mount the ordinary-read lower store,
+and verify CID/token-scoped metadata access before enabling any sharing.
+
+On the native host, record `uname -a`, `getconf PAGESIZE`, and the
+launch console from a fresh preparation. In the guest console run
+`tests/native-guest-smoke.sh` (copy the file in or paste its contents into
+Bash). This checks the default virtio-fs mount, the private credential
+handoff, and a real Nix metadata query through the authenticated guest
+relay. Run it as root. The script does not infer DAX mapping, KSM sharing,
+or a successful seal from a passing metadata query; verify those
+separately. This check has not run on a native guest yet.
+
+The x86_64 sealed-boot range producer uses 4 KiB guest page units.
+The launcher rejects non-4-KiB host pages for this profile before
+starting VM services. This is a conservative launch prerequisite, not
+a native validation result. ARM64 ordinary-read development launches
+report the host page size without claiming any validated host/guest
+page-size pair. `bash tests/boot-profile.sh` exercises both policy gates.
+
+## Castore filesystem regression check
+
+```sh
+nix build --no-link path:./flakes/snix#checks.aarch64-darwin.castore-fs
+```
+
+The flake check includes the pinned CA bundle as `SSL_CERT_FILE` in
+`testPreRun`, matching the upstream castore package. Without it, two HTTPS
+channel construction tests failed before exercising the cache. The cache
+requires an exact castore file size at its API boundary, rejects cached
+entries of another size, and refuses a blob stream that would write past the
+expected size. A regression test checks that an overlong stream publishes
+neither a cache entry nor a remaining staging file. This is a per-blob bound,
+not a disk quota or a reclamation policy.
+
+The Linux check enables `virtiofs` and applies the same dependency ABI
+patches as the CLI. The Darwin check does not exercise Linux FUSE, SHMEM
+negotiation, or live DAX mappings.
+
+Verified on November 28, 2026: **356 passed, 1 ignored** on Apple Silicon,
+including the overlong stream regression. Both Linux castore check
+derivations evaluated using the locally patched source procedure above
+(substitute `(f.lib.checksFor depot f.inputs.nixpkgs.legacyPackages.${system}).castore-fs.drvPath`
+for the CLI derivation expression). Both build graphs contain the FUSE
+and SHMEM dependency patches. Neither Linux check was built or run here.
+
+### Host seal evidence on x86_64
+
+With two identical guests running, save each VMM's seal log and, after KSM
+has had time to scan, run `awk -f tests/sealed-smaps.awk /proc/PID/smaps`
+against each crosvm process (use the actual crosvm PID, not the launcher).
+The check requires read-only and mergeable labeled boot VMAs and nonzero
+per-VMA KSM accounting. It needs a kernel that exposes VMA names and the
+`KSM:` field. Record the two snapshots and the kernel version. To attribute
+sharing to these guests, use a controlled host with no other KSM workloads
+and compare one-guest and two-guest runs. The check alone cannot identify
+the sharing peer, verify KVM slot permissions, or prove device isolation.
+
+`bash tests/sealed-smaps-test.sh` passed against synthetic snapshots, including
+writable, unmerged, and ineligible failure cases. Native evidence is pending.
+
+The launcher now rejects DAX window sizes outside its signed 64-bit
+arithmetic range before checking 2 MiB alignment. This prevents a decimal
+value that wraps to an aligned value in Bash from passing launch preflight.
+`bash tests/arguments.sh` covers that failure. Passing the parser is not a
+claim that the requested aperture fits the VMM's address space.
+
+Prepared guests now recover missing runtime coverage markers on launch
+(e.g. after tmpfs is cleared by a reboot). The launcher uses the same
+idempotent closure ingestion path as preparation, publishes coverage only
+after a successful upload, then leases an index generation. A shell fixture
+(`bash tests/closure-ingestion.sh`) verified missing-marker recovery, failed
+upload handling, and reuse of existing coverage. Native reboot testing is
+still pending.
+
+Shutdown signals now use Linux pidfds. The launcher still records process
+start times, but checks the record after opening a pidfd and sends TERM
+(and, after a timeout, KILL) to that descriptor, not the numeric PID.
+Per-VM teardown no longer depends on matching a command-line substring.
+An unsuccessful shutdown preserves the affected service socket and reports
+failure. This is a launcher safety improvement, not a replacement for the
+versioned registration contract or cgroup-based supervision. Run
+`python3 tests/stop-process.py` on Linux; this test skipped on macOS.
+
+The guest template now exposes `supervm.stateVolumeMiB` for newly created
+private state images (default unchanged at 4096 MiB). The pinned microvm.nix
+volume script creates and formats the image only when absent; existing
+images are not resized. The README documents this alongside the existing
+RAM and vCPU profile options. Both runner evaluations passed
+(`bash tests/runner-eval.sh`); actual image creation remains a Linux test.
+
+`bash tests/profile-eval.sh` now verifies that profile RAM, vCPU count,
+state volume sizing and TAP attachment make it into the generated crosvm
+launcher. This is command generation evidence, not a live network test.
+
+Launch checks `KVM_GET_API_VERSION` as the current account before starting
+Snix services or recovering closure coverage. A missing or inaccessible KVM
+device fails early. `bash tests/kvm-preflight.sh` verified that a failed probe
+does not start services. The real probe reported missing `/dev/kvm` on macOS;
+a successful probe would establish API access, not feature parity or a boot.
+
+`supervm stats STATE_DIR` queries crosvm balloon statistics, and
+`supervm shutdown STATE_DIR` sends a virtual power-button event. They use
+the pinned crosvm CLI directly and bypass initialization and storage locks.
+A successful shutdown request does not mean the guest has finished shutting
+down. The socket dispatch test passed; live crosvm replies remain untested.
+
+Per-VM workers no longer inherit the service/publication lock descriptor.
+Only the launcher and VMM retain the CID descriptor; the filesystem worker
+retains its index generation and upper-state locks. The shell descriptor
+regression test (`bash tests/worker-locks.sh`) passed. This reduces cross-
+component authority but is not worker sandboxing or a host-wide allocator.

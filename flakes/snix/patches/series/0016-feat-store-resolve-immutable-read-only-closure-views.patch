@@ -1,0 +1,172 @@
+From 4c9bacc93921c9e2053e1565e32b86896c1adc37 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:37:14 +0000
+Subject: [PATCH] feat(store): resolve immutable read-only closure views
+
+---
+ snix/store/src/pathinfoservice/mod.rs      |   2 +
+ snix/store/src/pathinfoservice/snapshot.rs | 135 +++++++++++++++++++++
+ 2 files changed, 137 insertions(+)
+ create mode 100644 snix/store/src/pathinfoservice/snapshot.rs
+
+diff --git a/snix/store/src/pathinfoservice/mod.rs b/snix/store/src/pathinfoservice/mod.rs
+index ede741475..bb10c5bfc 100644
+--- a/snix/store/src/pathinfoservice/mod.rs
++++ b/snix/store/src/pathinfoservice/mod.rs
+@@ -4,6 +4,7 @@ mod grpc;
+ mod lru;
+ mod nix_http;
+ mod redb;
++mod snapshot;
+ mod signing_wrapper;
+ 
+ #[cfg(test)]
+@@ -25,6 +26,7 @@ pub use self::lru::{LruPathInfoService, LruPathInfoServiceConfig};
+ pub use self::nix_http::{NixHTTPPathInfoService, NixHTTPPathInfoServiceConfig};
+ pub use self::redb::{RedbPathInfoService, RedbPathInfoServiceConfig};
+ pub use self::signing_wrapper::{KeyFileSigningPathInfoServiceConfig, SigningPathInfoService};
++pub use self::snapshot::ClosureSnapshot;
+ 
+ #[cfg(feature = "cloud")]
+ mod bigtable;
+diff --git a/snix/store/src/pathinfoservice/snapshot.rs b/snix/store/src/pathinfoservice/snapshot.rs
+new file mode 100644
+index 000000000..6637ca839
+--- /dev/null
++++ b/snix/store/src/pathinfoservice/snapshot.rs
+@@ -0,0 +1,135 @@
++use std::{collections::BTreeMap, io, sync::Arc};
++
++use futures::stream::{self, BoxStream};
++use nix_compat::store_path::StorePath;
++use tonic::async_trait;
++
++use super::{Error, PathInfo, PathInfoService};
++
++/// An immutable store view resolved from a session's authorized closure roots.
++pub struct ClosureSnapshot {
++    paths: Arc<BTreeMap<[u8; 20], PathInfo>>,
++}
++
++impl ClosureSnapshot {
++    /// Resolve the complete reference graph with a bound on distinct paths.
++    /// Every lookup must match the full store path, including its name.
++    pub async fn resolve(
++        source: &dyn PathInfoService,
++        roots: impl IntoIterator<Item = StorePath>,
++        max_paths: usize,
++    ) -> Result<Self, Error> {
++        let mut pending = BTreeMap::new();
++        let mut paths = BTreeMap::<_, PathInfo>::new();
++
++        fn enqueue(
++            path: StorePath,
++            pending: &mut BTreeMap<[u8; 20], StorePath>,
++            paths: &BTreeMap<[u8; 20], PathInfo>,
++            max_paths: usize,
++        ) -> io::Result<()> {
++            let digest = *path.digest();
++            if let Some(existing) = paths
++                .get(&digest)
++                .map(|info| &info.store_path)
++                .or_else(|| pending.get(&digest))
++            {
++                return if existing == &path {
++                    Ok(())
++                } else {
++                    Err(io::Error::other("conflicting store paths for one digest"))
++                };
++            }
++            if pending.len() + paths.len() >= max_paths {
++                return Err(io::Error::other("authorized closure exceeds its path limit"));
++            }
++            pending.insert(digest, path);
++            Ok(())
++        }
++
++        for root in roots {
++            enqueue(root, &mut pending, &paths, max_paths)?;
++        }
++        while let Some((digest, path)) = pending.pop_first() {
++            let info = source
++                .get(digest)
++                .await?
++                .filter(|info| info.store_path == path)
++                .ok_or_else(|| io::Error::other(format!("missing closure path {path}")))?;
++            paths.insert(digest, info);
++            for reference in &paths[&digest].references {
++                enqueue(reference.clone(), &mut pending, &paths, max_paths)?;
++            }
++        }
++        Ok(Self {
++            paths: Arc::new(paths),
++        })
++    }
++
++    pub fn contains(&self, path: &StorePath) -> bool {
++        self.paths
++            .get(path.digest())
++            .is_some_and(|info| &info.store_path == path)
++    }
++}
++
++#[async_trait]
++impl PathInfoService for ClosureSnapshot {
++    async fn get(&self, digest: [u8; 20]) -> Result<Option<PathInfo>, Error> {
++        Ok(self.paths.get(&digest).cloned())
++    }
++
++    async fn put(&self, _path_info: PathInfo) -> Result<PathInfo, Error> {
++        Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only store view").into())
++    }
++
++    fn list(&self) -> BoxStream<'static, Result<PathInfo, Error>> {
++        let paths = self.paths.clone();
++        Box::pin(stream::unfold(
++            (paths, None),
++            |(paths, previous)| async move {
++                use std::ops::Bound::{Excluded, Unbounded};
++                let first = match previous {
++                    Some(digest) => paths.range((Excluded(digest), Unbounded)).next(),
++                    None => paths.first_key_value(),
++                };
++                let (&digest, info) = first?;
++                Some((Ok(info.clone()), (paths, Some(digest))))
++            },
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use futures::TryStreamExt;
++
++    use super::*;
++    use crate::fixtures::PATH_INFO;
++    use crate::pathinfoservice::MockPathInfoService;
++
++    #[tokio::test]
++    async fn snapshot_contains_only_the_resolved_closure() {
++        let mut info = PATH_INFO.clone();
++        info.references.clear();
++        let root = info.store_path.clone();
++        let mut source = MockPathInfoService::new();
++        let returned = info.clone();
++        source
++            .expect_get()
++            .withf(move |digest| digest == returned.store_path.digest())
++            .once()
++            .returning({
++                let info = info.clone();
++                move |_| Ok(Some(info.clone()))
++            });
++
++        let snapshot = ClosureSnapshot::resolve(&source, [root.clone(), root.clone()], 1)
++            .await
++            .unwrap();
++        assert!(snapshot.contains(&root));
++        assert!(snapshot.get([0xff; 20]).await.unwrap().is_none());
++        assert_eq!(snapshot.list().try_collect::<Vec<_>>().await.unwrap(), [info.clone()]);
++        assert!(snapshot.put(info).await.is_err());
++    }
++}

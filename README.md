@@ -1,91 +1,39 @@
 # SuperVM
 
 > [!WARNING]
-> Experimental Demo, Not Audited! Works on x86_64.
+> Experimental. The rebased stack has not passed native KVM release gates.
+> ARM64 is an opt-in development path with sealing and DAX disabled.
 
-SuperVM is an aggressively memory-optimized runner for heterogeneous VMs.
-SuperVM VMs can run different packages, services, etc, but must use NixOS. Any
-software packages from public Nix caches are stored exactly once on disk and
-cached once in shared memory across all guests; private state remains private.
+SuperVM is a memory-optimized runner for heterogeneous NixOS guests.
+It shares authorized package data through Snix and gives each guest its own
+writable upper store and state image.
 
 ```console
 nix run .#supervm -- prepare ./my-vm
 nix run .#supervm -- launch ./my-vm
 ```
 
-Yet, each guest retains its own kernel, distinct writable Nix store, and state
-that is invisible to every other guest.
+## What is shared
 
-## Why this exists
+On the x86_64 path, crosvm excludes the selected boot-kernel text
+ranges from KSM until the guest requests sealing and the VMM makes them
+read-only. SuperVM does not mark arbitrary guest RAM mergeable. Successful
+deduplication still depends on host KSM and matching page contents.
 
-SuperVM is a proof of concept for seeing how far VM memory efficiency can be
-pushed under production constraints using selective kernel-page merging and
-policy-controlled sharing of Nix package files. It demonstrates that we can
-exercise granular control over what enters shared memory, avoiding broad
-cache-side-channel exposure. The same mechanism has near-zero discovery cost at
-runtime: known pages are mapped directly rather than found by scanning memory
-for duplicates, so the safer approach is also faster than scan-based
-deduplication.
-
-## Why it is so efficient
-
-Firstly, SuperVM makes the core kernel text and rodata in each guest's memory
-KSM-mergeable, so VMs running the same kernel share one physical copy of those
-pages. Notably, no other guest memory is eligible. This cuts the overhead of the
-read-only kernel image without scanning changeable or secret data, where
-copy-on-write churn would hurt performance and merging could create side
-channels.
-
-Secondly, Nix packages can annotate which files, including binaries, are safe to
-share; unmarked files never enter the shared cache. SuperVM applies that policy
-file by file, serving annotated files from one common cache instead of copying
-them into every VM. This captures most of the memory savings without exposing
-secret-handling code to cross-guest cache side-channel attacks.
-
-SuperVM is built around a patched crosvm, which provides the memory mappings
-these mechanisms need. Its stripped build has Firecracker-class overhead: 6.7
-MiB of measured host memory per VM outside guest RAM, versus 2.8 MiB for
-Firecracker.
-
-## How much memory it saves
-
-### Fleet measurements
-
-Measured in idle fixed-count runs at 1, 4, and 32 VMs on 512 MiB minimal NixOS
-guests, including runtime infrastructure and resident host caches.
-
-### Deployment memory
-
-Aggregate physical memory, with shared pages counted once:
-
-| VM count | LameVM     | SuperVM    |
-| -------- | ---------- | ---------- |
-| 1        | 416.7 MiB  | 480.0 MiB  |
-| 4        | 1183.6 MiB | 776.0 MiB  |
-| 32       | 8329.9 MiB | 3512.8 MiB |
-
-At 32 VMs the deployments measure 8.1 GiB against 3.4 GiB.
-
-### Shared mappings (not per-VM)
-
-| Shared, once per host             | SuperVM     |
-| --------------------------------- | ----------- |
-| DAX pool (mapped)                 | ~50 MiB     |
-| Metadata index                    | ~9.8 MiB    |
-
-### DAX window overhead
-
-Earlier guest-side changes cut an idle guest's host-resident RAM from 270 MiB
-to 118 MiB without KSM, mainly by reducing DAX window page metadata from 129 MiB
-to 5 MiB; these measurements predate dynamic DAX metadata allocation.
-
-## Charts
-
-![Idle Memory Consumption](./media/memory_consumption.png)
+In the default `dax=inode` mode, in-NAR `nix-support/fsmeta` declarations
+select files eligible for DAX. Authorized mappings of the same blob can
+reuse the same host backing file. Unmarked files can still be read normally;
+`dax=always` explicitly bypasses the per-file eligibility check. Neither a
+DAX marker nor read-only protection proves that sharing a page is safe
+against timing or cache side channels. The x86_64 prototype also disables
+crosvm sandboxing for its private boot memory path; do not deploy it as a
+production boundary for mutually untrusted guests.
 
 ## Run it
 
-Use a Linux host with Nix flakes and KVM.
+Use an x86_64 Linux host with Nix flakes and KVM to exercise the experimental
+sealed-boot profile. See the [integration status](docs/milestone-1-status.md)
+for verification and the opt-in ARM64 procedure.
 
 Preparation builds the guest and adds its packages to the shared store.
 Launching boots that prepared guest with the state folder as its private layer.
@@ -114,6 +62,36 @@ nix run .#supervm -- launch ./vm-web
 `launch` boots the last successfully prepared runner without evaluating the
 guest again.
 
+A guest profile can also set deployment sizing before preparation:
+
+```nix
+{
+  microvm.mem = 1024; # MiB of guest RAM
+  microvm.vcpu = 2;
+  supervm.stateVolumeMiB = 8192; # initial capacity of state.img
+}
+```
+
+The private state volume defaults to 4096 MiB. Re-preparing changes the
+runner but does not resize an existing image. Use a fresh state directory
+to test a new capacity without modifying the existing VM's data.
+
+For networking, attach a pre-created Linux TAP device by name:
+
+```nix
+microvm.interfaces = [{
+  type = "tap";
+  id = "svm-web";
+  mac = "02:00:00:00:00:01";
+}];
+```
+
+Create the TAP on the host for the account running SuperVM, attach it to
+an existing bridge, and bring it up before launch. SuperVM does not create
+the bridge or configure addressing. Use a distinct TAP and MAC per guest
+and configure guest addressing in the profile. Test on an isolated bridge
+before exposing the guest to another network.
+
 `launch --dax-window=BYTES` sets the DAX window size (default 1 GiB). It
 costs the guest 16 MiB of RAM per GiB, so size it to the files a guest maps at
 once, not to the store:
@@ -129,31 +107,3 @@ preparing:
 nix run .#supervm -- prepare --dax=always ./vm-a
 nix run .#supervm -- launch ./vm-a
 ```
-
-## Compare with vanilla crosvm
-
-`lamevm` runs the same NixOS guest with mainline microvm.nix and nixpkgs crosvm:
-
-```console
-nix run .#lamevm -- prepare ./baseline-vm
-nix run .#lamevm -- launch ./baseline-vm
-```
-
-As with SuperVM, select a profile while preparing; `launch` reuses the prepared
-runner without evaluating it again:
-
-```console
-nix run .#lamevm -- prepare --profile ./machines#web ./baseline-web
-nix run .#lamevm -- launch ./baseline-web
-```
-
-For a fair comparison, run multiple instances of each, since SuperVM's benefit
-comes from sharing common pages between guests. If you just want to see how much
-performance SuperVM can achieve, pass `--dax=always` so every common store page
-is shared. Alternatively, to test the production-style fine-grained sharing
-policy used to avoid cross-guest cache side channels, use the default
-`--dax=inode` mode and add an `$out/nix-support/fsmeta` file to packages whose
-files should be shared. Each line in `fsmeta` has the form
-`snix.dax <path-relative-to-the-package-root>`, for example
-`snix.dax bin/example`; listed files enter the shared cache, whereas unlisted
-files stay out.

@@ -2,10 +2,14 @@ usage() {
   cat >&2 <<'USAGE'
 usage: supervm prepare [--dax=MODE] [--profile=FLAKE#CONFIG] <upper-store-dir>
        supervm launch [--dax-window=BYTES] <upper-store-dir>
+       supervm {stats|shutdown} <upper-store-dir>
 
   prepare   Build the guest and populate the shared store without booting.
 
   launch    Boot the most recently prepared guest for this state directory.
+
+  stats     Query live crosvm balloon statistics as JSON.
+  shutdown  Request guest shutdown through the virtual power button.
 
   --dax     DAX policy: never, inode, or always. Defaults to inode.
 
@@ -36,10 +40,16 @@ parse_arguments() {
   shift
   case ${subcommand} in
     prepare | launch) ;;
+    stats | shutdown)
+      (($# == 1)) && [[ $1 != -* ]] || usage
+      positionals=("$1")
+      return
+      ;;
     -h | --help) usage ;;
     *) usage ;;
   esac
 
+  local LC_ALL=C
   dax_mode=inode
   dax_set=false
   dax_window=$((1024 * 1024 * 1024))
@@ -105,6 +115,11 @@ parse_arguments() {
   esac
   [[ -z ${profile} || ${profile} == ?*#?* ]] || usage
   [[ ${dax_window} =~ ^[1-9][0-9]*$ ]] || usage
+  # Bash arithmetic wraps; validate the decimal input before evaluating it.
+  if ((${#dax_window} > 19)) ||
+    { ((${#dax_window} == 19)) && [[ $dax_window > 9223372036854775807 ]]; }; then
+    fail "--dax-window exceeds the signed 64-bit byte range"
+  fi
   ((dax_window % (2 * 1024 * 1024) == 0)) || usage
   ((${#positionals[@]} == 1)) || usage
   if [[ ${subcommand} == launch &&

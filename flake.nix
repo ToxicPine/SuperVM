@@ -9,9 +9,6 @@
     microvm-super.url = "github:ToxicPine/microvm.nix/supervm";
     microvm-super.inputs.nixpkgs.follows = "nixpkgs";
 
-    microvm-lame.url = "github:ToxicPine/microvm.nix/lamevm";
-    microvm-lame.inputs.nixpkgs.follows = "nixpkgs";
-
     crosvm-super.url = "path:./flakes/crosvm";
     crosvm-super.inputs.nixpkgs.follows = "nixpkgs";
   };
@@ -22,21 +19,10 @@
       nixpkgs,
       snix,
       microvm-super,
-      microvm-lame,
       crosvm-super,
     }:
     let
-      sourceFlake = nixpkgs.lib.cleanSourceWith {
-        src = ./.;
-        filter =
-          path: type:
-          let
-            relative = nixpkgs.lib.removePrefix "${toString ./.}/" (toString path);
-          in
-          nixpkgs.lib.cleanSourceFilter path type
-          && relative != "bench"
-          && !nixpkgs.lib.hasPrefix "bench/" relative;
-      };
+      sourceFlake = nixpkgs.lib.cleanSource ./.;
       systems = [
         "x86_64-linux"
       ];
@@ -57,13 +43,12 @@
         microvm = microvm-super;
       };
 
-      benchmarkFor =
+      supervmLauncherFor =
         system:
-        import ./bench/package.nix {
-          inherit (nixpkgs) lib;
-          pkgs = nixpkgs.legacyPackages.${system};
-          supervmPackage = self.packages.${system}.supervm;
-          lamevmPackage = self.packages.${system}.lamevm;
+        nixpkgs.legacyPackages.${system}.callPackage ./super/supervm.nix {
+          inherit (snix.packages.${system}) snix;
+          crosvm = crosvm-super.packages.${system}.crosvm-super;
+          self = sourceFlake;
         };
 
     in
@@ -79,16 +64,7 @@
         {
           inherit (snix.packages.${system}) snix;
 
-          supervm = pkgs.callPackage ./super/supervm.nix {
-            inherit (snix.packages.${system}) snix;
-            self = sourceFlake;
-          };
-
-          lamevm = pkgs.callPackage ./lame/lamevm.nix {
-            self = sourceFlake;
-          };
-
-          benchmark-suite = (benchmarkFor system).package;
+          supervm = supervmLauncherFor system;
 
           # Imported rather than callPackage'd: callPackage would replace the
           # kernel's own `.override` with its own, and NixOS overrides kernels
@@ -107,40 +83,25 @@
       # served by Snix, and the transport carrying its metadata. This is policy
       # that deliberately does not belong in microvm.nix, whose equivalent
       # options stay generic.
+      nixosModules.host = ./super/host.nix;
       nixosModules.overlayStore = ./super/overlay-store.nix;
 
       overlays.default = vmPackagesOverlay;
 
-      apps = forAllSystems (
-        system:
-        {
-          default = self.apps.${system}.supervm;
-          supervm = {
-            type = "app";
-            program = "${self.packages.${system}.supervm}/bin/supervm";
-            meta.description = "Boot a SuperVM with persistent private state";
-          };
-          lamevm = {
-            type = "app";
-            program = "${self.packages.${system}.lamevm}/bin/lamevm";
-            meta.description = "Boot the vanilla microvm.nix baseline";
-          };
-        }
-        // (benchmarkFor system).apps
-      );
-
-      checks = forAllSystems (system: {
-        benchmark-shellcheck = (benchmarkFor system).check;
+      apps = forAllSystems (system: {
+        default = self.apps.${system}.supervm;
+        supervm = {
+          type = "app";
+          program = "${self.packages.${system}.supervm}/bin/supervm";
+          meta.description = "Boot a SuperVM with persistent private state";
+        };
       });
 
       # The prepare commands use this narrow evaluation API at run time so
       # runner construction stays pinned to this flake's inputs.
       lib = {
-        lamevm.mkRunner = import ./lame/mk-runner.nix {
-          inherit defaultGuestConfigurationFor;
-          guestKernelFor = system: self.packages.${system}.guest-kernel;
-          microvm = microvm-lame;
-        };
+        # Explicit development entry point only; not a release package or app.
+        supervm.arm64DevelopmentLauncher = supervmLauncherFor "aarch64-linux";
 
         supervm.mkRunner = import ./super/mk-runner.nix {
           inherit (nixpkgs) lib;
@@ -148,7 +109,15 @@
             templateModules
             defaultGuestConfigurationFor
             ;
-          guestKernelFor = system: self.packages.${system}.guest-kernel;
+          guestKernelFor =
+            system:
+            if system == "aarch64-linux" then
+              let
+                pkgs = nixpkgs.legacyPackages.${system};
+              in
+              import ./super/arm64-boot-kernel.nix { inherit (pkgs) lib linux_latest; }
+            else
+              self.packages.${system}.guest-kernel;
           vmPackagesModule =
             { lib, ... }:
             {
@@ -166,17 +135,12 @@
             mkdir -p "$out/bin"
             ln -s ${crosvmSuper}/bin/crosvm "$out/bin/crosvm-super"
           '';
-          crosvmLameCli = pkgs.runCommand "crosvm-lame-cli" { } ''
-            mkdir -p "$out/bin"
-            ln -s ${pkgs.crosvm}/bin/crosvm "$out/bin/crosvm-lame"
-          '';
         in
         {
           default = pkgs.mkShell {
             packages = [
               snix.packages.${system}.snix
               crosvmSuperCli
-              crosvmLameCli
             ];
           };
         }

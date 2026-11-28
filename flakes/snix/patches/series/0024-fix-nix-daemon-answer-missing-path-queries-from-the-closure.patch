@@ -1,0 +1,39 @@
+From 192d96539d8ae053befd0a9d599984f80f46d427 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:47:02 +0000
+Subject: [PATCH] fix(nix-daemon): answer missing-path queries from the closure
+ view
+
+---
+ snix/nix-daemon/src/read_only.rs | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/snix/nix-daemon/src/read_only.rs b/snix/nix-daemon/src/read_only.rs
+index bc36b8aa9..d8999f18c 100644
+--- a/snix/nix-daemon/src/read_only.rs
++++ b/snix/nix-daemon/src/read_only.rs
+@@ -121,8 +121,22 @@ impl NixDaemonIO for ReadOnlyDaemon {
+         Err(denied())
+     }
+ 
+-    async fn query_missing(&self, _paths: Vec<DerivedPath>) -> Result<QueryMissingResult> {
+-        Err(denied())
++    async fn query_missing(&self, paths: Vec<DerivedPath>) -> Result<QueryMissingResult> {
++        let unknown = paths
++            .into_iter()
++            .filter_map(|request| match request {
++                DerivedPath::Opaque(path) if self.paths.contains(&path) => None,
++                DerivedPath::Opaque(path) => Some(path),
++                DerivedPath::Built { drv_path, .. } => Some(drv_path),
++            })
++            .collect();
++        Ok(QueryMissingResult {
++            will_build: Vec::new(),
++            will_substitute: Vec::new(),
++            unknown,
++            download_size: 0,
++            nar_size: 0,
++        })
+     }
+ 
+     async fn query_derivation_output_map(

@@ -24,6 +24,7 @@
 
 let
   cfg = config.supervm;
+  metadataCredential = "/run/supervm-private/metadata";
 in
 {
   options.supervm = with lib; {
@@ -90,12 +91,6 @@ in
       '';
     };
 
-    lowerStoreDaemonPort = mkOption {
-      type = types.port;
-      default = 5000;
-      description = "vsock port on which the host serves the Snix Nix daemon.";
-    };
-
     dax = {
       mode = mkOption {
         type = types.enum [
@@ -128,6 +123,25 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    boot.initrd.systemd = {
+      enable = true;
+      services.supervm-metadata-credential = {
+        description = "Move SuperVM metadata credential to volatile storage";
+        requiredBy = [ "initrd-switch-root.service" ];
+        before = [ "initrd-switch-root.service" ];
+        unitConfig.DefaultDependencies = false;
+        serviceConfig.Type = "oneshot";
+        script = ''
+          set -eu
+          umask 077
+          test "$(${pkgs.coreutils}/bin/stat -c %s /supervm-private/metadata)" = 36
+          ${pkgs.coreutils}/bin/install -d -m 0700 /run/supervm-private
+          ${pkgs.coreutils}/bin/install -m 0400 /supervm-private/metadata ${metadataCredential}
+          ${pkgs.coreutils}/bin/rm /supervm-private/metadata
+        '';
+      };
+    };
+
     microvm.shares = [
       {
         proto = "virtiofs";
@@ -160,27 +174,34 @@ in
     # activated, so an idle guest runs no proxy at all; a resident forwarder
     # would be a few MiB per VM spent waiting for a client that may never come.
     systemd.sockets.supervm-lower-store = {
-      description = "Socket for the shared Snix lower store";
+      description = "Socket for the scoped Snix lower store";
       wantedBy = [ "sockets.target" ];
       socketConfig = {
         ListenStream = cfg.lowerStoreDaemonSocket;
         Accept = true;
+        MaxConnections = 64;
         SocketMode = "0666";
         DirectoryMode = "0755";
       };
     };
 
     systemd.services."supervm-lower-store@" = {
-      description = "Proxy to the shared Snix lower store";
+      description = "Relay to the scoped Snix lower store";
       serviceConfig = {
         ExecStart = lib.escapeShellArgs [
-          (lib.getExe pkgs.socat)
-          "STDIO"
-          "VSOCK-CONNECT:2:${toString cfg.lowerStoreDaemonPort}"
+          (lib.getExe pkgs.python3)
+          "${./boot/metadata-relay.py}"
+          metadataCredential
         ];
         StandardInput = "socket";
         StandardOutput = "socket";
         StandardError = "journal";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        CapabilityBoundingSet = "";
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_VSOCK" ];
       };
     };
 

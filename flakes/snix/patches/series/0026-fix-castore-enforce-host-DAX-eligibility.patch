@@ -1,0 +1,136 @@
+From ecef28928fde02facfa8d50716a26d7d671b6ba1 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:49:04 +0000
+Subject: [PATCH] fix(castore): enforce host DAX eligibility on mapping
+ requests
+
+---
+ snix/castore/src/fs/mod.rs | 32 +++++++++++++++++++++++---------
+ snix/cli/store/src/main.rs |  8 ++++++++
+ 2 files changed, 31 insertions(+), 9 deletions(-)
+
+diff --git a/snix/castore/src/fs/mod.rs b/snix/castore/src/fs/mod.rs
+index 53f3ebf49..55e3df359 100644
+--- a/snix/castore/src/fs/mod.rs
++++ b/snix/castore/src/fs/mod.rs
+@@ -168,6 +168,8 @@ pub struct SnixStoreFs<BE: ?Sized, DS, RN: RootNodes> {
+     /// maps everything or nothing, according to how it was mounted.
+     #[cfg(all(feature = "virtiofs", target_os = "linux"))]
+     perfile_dax: std::sync::atomic::AtomicBool,
++    #[cfg(feature = "virtiofs")]
++    dax_allow_unmarked: bool,
+ }
+ 
+ /// Configures some filesystem settings
+@@ -212,6 +214,13 @@ where
+         self
+     }
+ 
++    /// Permit DAX mappings for all served regular files.
++    #[cfg(feature = "virtiofs")]
++    pub fn allow_unmarked_dax(mut self) -> Self {
++        self.dax_allow_unmarked = true;
++        self
++    }
++
+     /// Serve the inodes covered by `index` straight from it.
+     ///
+     /// The index owns a fixed, dense inode range starting at
+@@ -254,6 +263,8 @@ where
+ 
+             #[cfg(feature = "virtiofs")]
+             dax_cache: None,
++            #[cfg(feature = "virtiofs")]
++            dax_allow_unmarked: false,
+ 
+             #[cfg(all(feature = "virtiofs", target_os = "linux"))]
+             perfile_dax: std::sync::atomic::AtomicBool::new(false),
+@@ -725,10 +736,10 @@ where
+     /// The blob digest an indexed inode maps to, for the DAX setupmapping path,
+     /// resolved through the index exactly as reads resolve it.
+     #[cfg(feature = "virtiofs")]
+-    fn index_blob(&self, inode: u64) -> Option<io::Result<(B3Digest, u64)>> {
++    fn index_blob(&self, inode: u64) -> Option<io::Result<(B3Digest, u64, bool)>> {
+         let record = self.index()?.record(inode)?;
+         Some(match record {
+-            Record::File { digest, size, .. } => Ok((digest, size)),
++            Record::File { digest, size, dax, .. } => Ok((digest, size, dax)),
+             Record::Directory { .. } => Err(io::Error::from_raw_os_error(libc::EISDIR)),
+             Record::Symlink { .. } => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+         })
+@@ -1542,11 +1553,8 @@ where
+     /// Reports `ENOSYS` when no cache is configured, which makes the guest fall
+     /// back to ordinary reads.
+     ///
+-    /// Which inodes a guest maps is the guest's business. Where per-inode DAX
+-    /// was negotiated it will only ask about inodes we marked, but a guest
+-    /// mounted with DAX for the whole filesystem asks about all of them, and
+-    /// answering is still correct -- mapping is a way of reading, not a
+-    /// different view of the data. So this does not re-check eligibility.
++    /// The host checks per-inode eligibility before materializing the blob,
++    /// unless the operator explicitly selected the whole-store DAX policy.
+     ///
+     /// Nothing here requires the cache directory to live on a DAX-capable
+     /// filesystem. The pages a guest ends up mapping are host page cache pages
+@@ -1580,7 +1588,7 @@ where
+ 
+         // An indexed inode resolves to its blob through the index, exactly as
+         // the read path does; otherwise the tracker is consulted.
+-        let (blob_digest, blob_size) = match self.index_blob(inode) {
++        let (blob_digest, blob_size, dax_marked) = match self.index_blob(inode) {
+             Some(result) => result?,
+             None => match *self.inode_tracker.read().get(inode).ok_or_else(|| {
+                 // A mapping request for an inode we no longer track is stale,
+@@ -1591,12 +1599,18 @@ where
+                 warn!("inode not found");
+                 io::Error::from_raw_os_error(libc::ESTALE)
+             })? {
+-                InodeData::Regular(ref blob_digest, blob_size, ..) => (*blob_digest, blob_size),
++                ref data @ InodeData::Regular(blob_digest, blob_size, ..) => {
++                    (blob_digest, blob_size, data.attrs().attrs().dax)
++                }
+                 InodeData::Directory(..) => return Err(io::Error::from_raw_os_error(libc::EISDIR)),
+                 InodeData::Symlink(_) => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+             },
+         };
+ 
++        if !self.dax_allow_unmarked && !dax_marked {
++            return Err(io::Error::from_raw_os_error(libc::EACCES));
++        }
++
+         Span::current().record("blob.digest", blob_digest.to_string());
+ 
+         let file = dax_cache.open_blob(
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index c3bcd283e..af70afefa 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -190,6 +190,10 @@ enum Command {
+         #[arg(long, value_name = "DIR")]
+         dax_backing_dir: Option<PathBuf>,
+ 
++        /// Permit DAX mappings for regular files without a DAX policy declaration.
++        #[arg(long, requires = "dax_backing_dir")]
++        dax_allow_unmarked: bool,
++
+         /// Size of the DAX shared-memory window advertised to the VMM, in bytes.
+         /// Must be a non-zero multiple of 2 MiB; only applies with --dax-backing-dir.
+         #[arg(long, default_value_t = 1 << 30, value_name = "BYTES")]
+@@ -726,6 +730,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             show_xattr,
+             tag,
+             dax_backing_dir,
++            dax_allow_unmarked,
+             dax_window_size,
+         } => {
+             let (
+@@ -789,6 +794,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             if let Some(dax_cache) = dax_cache {
+                 fs = fs.with_dax_cache(dax_cache);
+             }
++            if dax_allow_unmarked {
++                fs = fs.allow_unmarked_dax();
++            }
+             if let Some(path) = metadata_index {
+                 info!(metadata_index=?path, "serving inode metadata from a shared index");
+                 let index = snix_castore::fs::index::SharedIndex::open(path)?;

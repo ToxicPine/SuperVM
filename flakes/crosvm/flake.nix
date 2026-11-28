@@ -1,10 +1,22 @@
 {
-  description = "crosvm with selectively private guest RAM regions";
+  description = "crosvm with selectively private guest RAM regions and boot memory sealing";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/624af665418d3c65d544145b4d34ad696439570e";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/624af665418d3c65d544145b4d34ad696439570e";
+
+    crosvm-src = {
+      url = "git+https://chromium.googlesource.com/crosvm/crosvm?ref=main&rev=4cfcb4055c6227cfbe57d7002858de58524ba02f&submodules=1";
+      flake = false;
+    };
+  };
 
   outputs =
-    { self, nixpkgs, ... }:
+    {
+      self,
+      nixpkgs,
+      crosvm-src,
+      ...
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -13,39 +25,39 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
 
       overlay = final: prev: {
-        crosvm-super = prev.crosvm.overrideAttrs (
-          old:
-          assert final.lib.assertMsg (
-            (old.src.rev or null) == "ffbf0df34699f9670db015962bac83d0d417d7e7"
-          ) "crosvm-super patches require crosvm revision ffbf0df34699f9670db015962bac83d0d417d7e7";
-          {
-            pname = "crosvm-super";
-            # SuperVM uses raw block devices, serial, vsock, and a generic
-            # vhost-user virtio-fs frontend. Keep balloon because microvm.nix
-            # uses its --no-balloon flag when the device is off, and net for
-            # guest profiles with TAP interfaces.
-            cargoBuildNoDefaultFeatures = true;
-            cargoBuildFeatures = [
-              "balloon"
-              "net"
-            ];
-            cargoCheckNoDefaultFeatures = true;
-            cargoCheckFeatures = [
-              "balloon"
-              "net"
-            ];
-            patches = (old.patches or [ ]) ++ [
-              ./patches/0001-base-add-private-anonymous-memory-mappings.patch
-              ./patches/0002-vm_memory-support-private-anonymous-RAM-regions.patch
-              ./patches/0003-vm_memory-span-adjacent-guest-memory-regions.patch
-              ./patches/0004-x86_64-coalesce-adjacent-E820-entries.patch
-              ./patches/0005-crosvm-keep-virtio-fs-in-process-without-sandboxing.patch
-              ./patches/0006-crosvm-add-selective-private-RAM-maps.patch
-              ./patches/0007-crosvm-name-private-guest-RAM-regions-for-host-accounting.patch
-              ./patches/0008-crosvm-seal-direct-boot-memory-before-KSM.patch
-            ];
-          }
-        );
+        crosvm-super = prev.crosvm.overrideAttrs (old: {
+          pname = "crosvm-super";
+          version = "0-unstable-2026-11-25";
+          src = crosvm-src;
+          cargoDeps = final.rustPlatform.importCargoLock {
+            lockFile = "${crosvm-src}/Cargo.lock";
+          };
+          # SuperVM uses raw block devices, serial, vsock, and a generic
+          # vhost-user virtio-fs frontend. Keep balloon because microvm.nix
+          # uses its --no-balloon flag when the device is off, and net for
+          # guest profiles with TAP interfaces. With no default features,
+          # optional devices including virtio_wl, audio, gpu, and vtpm stay off.
+          cargoBuildNoDefaultFeatures = true;
+          cargoBuildFeatures = [
+            "balloon"
+            "net"
+          ];
+          cargoCheckNoDefaultFeatures = true;
+          cargoCheckFeatures = [
+            "balloon"
+            "net"
+          ];
+          patches = (old.patches or [ ]) ++ [
+            ./patches/0001-base-add-private-anonymous-mappings.patch
+            ./patches/0002-vm_memory-support-private-anonymous-regions.patch
+            ./patches/0003-vm_memory-span-adjacent-regions.patch
+            ./patches/0004-x86_64-coalesce-adjacent-E820-entries.patch
+            ./patches/0005-crosvm-add-selective-private-RAM.patch
+            ./patches/0006-crosvm-name-private-guest-RAM-regions-for-host-accou.patch
+            ./patches/0007-crosvm-seal-direct-boot-memory-before-enabling-KSM.patch
+            ./patches/0008-crosvm-require-a-negotiated-window-for-DAX-virtio-fs.patch
+          ];
+        });
 
         crosvm = final.crosvm-super;
       };

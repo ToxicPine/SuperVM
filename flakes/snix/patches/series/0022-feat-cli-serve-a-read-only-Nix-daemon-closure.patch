@@ -1,0 +1,161 @@
+From b7ada28b4f49c8c170c90164c3184e8ccad91553 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:43:07 +0000
+Subject: [PATCH] feat(cli): serve a read-only Nix daemon closure
+
+---
+ snix/cli/nix-daemon/src/main.rs           | 68 ++++++++++++++++++-----
+ snix/nix-compat/src/nix_daemon/handler.rs | 13 ++++-
+ 2 files changed, 63 insertions(+), 18 deletions(-)
+
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index 7dfe70f76..9a388ece6 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -1,11 +1,18 @@
+ use clap::Parser;
+ use mimalloc::MiMalloc;
+-use nix_compat::nix_daemon::handler::NixDaemon;
+-use nix_daemon::SnixDaemon;
++use nix_compat::{
++    nix_daemon::{NixDaemonIO, handler::NixDaemon, worker_protocol::Trust},
++    store_path::StorePath,
++};
++use nix_daemon::{ReadOnlyDaemon, SnixDaemon};
+ use snix_build::buildservice;
+ use snix_cli::make_listener;
+-use snix_store::utils::{ServiceUrlsGrpc, construct_services};
+-use std::{error::Error, sync::Arc};
++use snix_store::{
++    pathinfoservice::ClosureSnapshot,
++    utils::{ServiceUrlsGrpc, construct_services},
++};
++use std::{error::Error, sync::Arc, time::Duration};
++use tokio::{sync::Semaphore, time::timeout};
+ use tracing::error;
+ 
+ #[global_allocator]
+@@ -38,6 +45,10 @@ struct Cli {
+     ///   for a GRPC remote builder.
+     #[arg(long, env, default_value = "dummy:")]
+     build_service_addr: String,
++
++    /// Serve an untrusted, read-only view of these host-authorized closure roots.
++    #[arg(long = "closure-root", value_name = "STORE_PATH")]
++    closure_roots: Vec<String>,
+ }
+ 
+ #[tokio::main]
+@@ -74,6 +85,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+         nar_calculation_service,
+     ) = construct_services(cli.service_addrs).await?;
+ 
++    if !cli.closure_roots.is_empty() {
++        let roots = cli
++            .closure_roots
++            .iter()
++            .map(|root| StorePath::from_absolute_path(root.as_bytes()))
++            .collect::<Result<Vec<_>, _>>()?;
++        let snapshot = ClosureSnapshot::resolve(path_info_service.as_ref(), roots, 100_000).await?;
++        let io = ReadOnlyDaemon::new(Arc::new(snapshot), blob_engine, directory_service);
++        return serve(io, cli.listen_args, false).await;
++    }
++
+     let build_service = buildservice::from_addr(
+         &cli.build_service_addr,
+         blob_engine.clone(),
+@@ -81,28 +103,46 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     )
+     .await?;
+ 
+-    let io = Arc::new(SnixDaemon::new(
++    let io = SnixDaemon::new(
+         blob_engine,
+         directory_service,
+         path_info_service,
+         nar_calculation_service,
+         build_service,
+         Vec::new(),
+-    ));
++    );
++    serve(io, cli.listen_args, true).await
++}
+ 
+-    let listen_address = cli.listen_args.listen_address.unwrap_or_else(|| {
++async fn serve<IO: NixDaemonIO + Send + 'static>(
++    io: IO,
++    args: tokio_listener::ListenerAddressLFlag,
++    trusted: bool,
++) -> Result<(), Box<dyn Error + Send + Sync>> {
++    let io = Arc::new(io);
++    let listen_address = args.listen_address.unwrap_or_else(|| {
+         "/tmp/snix-daemon.sock"
+             .parse()
+             .expect("invalid fallback listen address")
+     });
+ 
+-    let mut listener = make_listener(&listen_address, &cli.listen_args.listener_options).await?;
++    let mut listener = make_listener(&listen_address, &args.listener_options).await?;
++    let slots = Arc::new(Semaphore::new(64));
+ 
+-    while let Ok((connection, _)) = listener.accept().await {
++    loop {
++        let permit = slots.clone().acquire_owned().await?;
++        let (connection, _) = listener.accept().await?;
+         let io = io.clone();
+         tokio::spawn(async move {
+-            match NixDaemon::initialize(io.clone(), connection).await {
+-                Ok(mut daemon) => {
++            let _permit = permit;
++            let trust = if trusted {
++                Trust::Trusted
++            } else {
++                Trust::NotTrusted
++            };
++            let handshake = NixDaemon::initialize_with_trust(io, connection, trust);
++            match timeout(Duration::from_secs(5), handshake).await {
++                Ok(Ok(mut daemon)) => {
+                     if let Err(error) = daemon.handle_client().await {
+                         match error.kind() {
+                             std::io::ErrorKind::UnexpectedEof => {
+@@ -115,11 +155,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                         }
+                     }
+                 }
+-                Err(err) => {
+-                    error!(%err, "nix-daemon handshake failed");
+-                }
++                Ok(Err(err)) => error!(%err, "nix-daemon handshake failed"),
++                Err(_) => error!("nix-daemon handshake timed out"),
+             }
+         });
+     }
+-    Ok(())
+ }
+diff --git a/snix/nix-compat/src/nix_daemon/handler.rs b/snix/nix-compat/src/nix_daemon/handler.rs
+index 5dbb4b53b..2c3b79c85 100644
+--- a/snix/nix-compat/src/nix_daemon/handler.rs
++++ b/snix/nix-compat/src/nix_daemon/handler.rs
+@@ -77,12 +77,19 @@ where
+     /// settings.
+     ///
+     /// The resulting daemon can handle the client session by calling [NixDaemon::handle_client].
+-    pub async fn initialize(io: Arc<IO>, mut connection: RW) -> Result<Self, std::io::Error>
++    pub async fn initialize(io: Arc<IO>, connection: RW) -> Result<Self, std::io::Error>
+     where
+         RW: AsyncReadExt + AsyncWriteExt + Send + Unpin,
+     {
+-        let protocol_version =
+-            server_handshake_client(&mut connection, "2.18.2", Trust::Trusted).await?;
++        Self::initialize_with_trust(io, connection, Trust::Trusted).await
++    }
++
++    pub async fn initialize_with_trust(
++        io: Arc<IO>,
++        mut connection: RW,
++        trust: Trust,
++    ) -> Result<Self, std::io::Error> {
++        let protocol_version = server_handshake_client(&mut connection, "2.18.2", trust).await?;
+ 
+         connection.write_u64_le(STDERR_LAST).await?;
+         let (reader, writer) = split(connection);

@@ -1,0 +1,207 @@
+From a5ee1bc882745e2631ea8ba881e0c4a4b0771de8 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:40:43 +0000
+Subject: [PATCH] feat(castore): restrict shared indexes to authorized roots
+
+---
+ snix/castore/src/fs/index/format.rs | 130 +++++++++++++++++++++++++++-
+ 1 file changed, 127 insertions(+), 3 deletions(-)
+
+diff --git a/snix/castore/src/fs/index/format.rs b/snix/castore/src/fs/index/format.rs
+index 2d578f781..512bfcab0 100644
+--- a/snix/castore/src/fs/index/format.rs
++++ b/snix/castore/src/fs/index/format.rs
+@@ -39,9 +39,10 @@
+ //! which is what lets every consumer of one index file agree on every inode by
+ //! construction.
+ 
+-use std::collections::HashMap;
++use std::collections::{BTreeSet, HashMap};
++use std::io;
+ 
+-use crate::B3Digest;
++use crate::{B3Digest, Node};
+ 
+ /// Identifies the format. Bumped on any incompatible layout change.
+ pub const MAGIC: [u8; 8] = *b"SNIXMIX1";
+@@ -341,6 +342,11 @@ impl AttrsSection {
+     }
+ }
+ 
++struct Scope {
++    names: BTreeSet<Vec<u8>>,
++    inodes: BTreeSet<u64>,
++}
++
+ /// A validated, read-only view over the bytes of an index.
+ ///
+ /// Constructed by [Index::parse], which checks the entire file. Every accessor
+@@ -349,6 +355,7 @@ impl AttrsSection {
+ /// tree.
+ pub struct Index<B> {
+     bytes: B,
++    scope: Option<Scope>,
+     inode_base: u64,
+     inode_count: u64,
+     records_off: usize,
+@@ -460,6 +467,7 @@ impl<B: AsRef<[u8]>> Index<B> {
+ 
+         let index = Index {
+             bytes,
++            scope: None,
+             inode_base,
+             inode_count,
+             records_off: records_off as usize,
+@@ -593,7 +601,12 @@ impl<B: AsRef<[u8]>> Index<B> {
+ 
+     /// Whether `ino` is one of the index's inodes.
+     pub fn is_index_inode(&self, ino: u64) -> bool {
+-        ino >= self.inode_base && ino < self.inode_base + self.inode_count
++        ino >= self.inode_base
++            && ino < self.inode_base + self.inode_count
++            && self
++                .scope
++                .as_ref()
++                .is_none_or(|scope| scope.inodes.contains(&ino))
+     }
+ 
+     fn pool_slice(&self, off: usize, len: usize) -> Option<&[u8]> {
+@@ -641,6 +654,70 @@ impl<B: AsRef<[u8]>> Index<B> {
+         })
+     }
+ 
++    /// Restrict an index built from trusted store metadata to this session.
++    pub fn restrict(
++        mut self,
++        roots: impl IntoIterator<Item = (Vec<u8>, Node)>,
++        max_entries: usize,
++    ) -> io::Result<Self> {
++        let mut names = BTreeSet::new();
++        let mut inodes = BTreeSet::new();
++        let mut pending = Vec::new();
++        let mut remaining = max_entries;
++        let limit = || io::Error::other("scoped index exceeds its traversal limit");
++
++        for (name, node) in roots {
++            remaining = remaining.checked_sub(1).ok_or_else(limit)?;
++            let inode = self
++                .lookup_root(&name)
++                .ok_or_else(|| io::Error::other("authorized root is missing from index"))?;
++            let matches = match (node, self.record(inode)) {
++                (
++                    Node::Directory { digest, size },
++                    Some(Record::Directory {
++                        digest: indexed,
++                        size: indexed_size,
++                        ..
++                    }),
++                ) => digest == indexed && size == indexed_size,
++                (
++                    Node::File {
++                        digest,
++                        size,
++                        executable,
++                    },
++                    Some(Record::File {
++                        digest: indexed,
++                        size: indexed_size,
++                        executable: indexed_exec,
++                        ..
++                    }),
++                ) => digest == indexed && size == indexed_size && executable == indexed_exec,
++                (Node::Symlink { target }, Some(Record::Symlink { target: indexed })) => {
++                    target.as_ref() == indexed
++                }
++                _ => false,
++            };
++            if !matches {
++                return Err(io::Error::other("authorized root differs from index"));
++            }
++            names.insert(name);
++            if inodes.insert(inode) {
++                pending.push(inode);
++            }
++        }
++        while let Some(inode) = pending.pop() {
++            for (_, child) in self.children(inode) {
++                remaining = remaining.checked_sub(1).ok_or_else(limit)?;
++                if inodes.insert(child) {
++                    pending.push(child);
++                }
++            }
++        }
++        self.scope = Some(Scope { names, inodes });
++        Ok(self)
++    }
++
+     /// The record for `ino`, if it is an index inode.
+     pub fn record(&self, ino: u64) -> Option<Record<'_>> {
+         if !self.is_index_inode(ino) {
+@@ -668,6 +745,13 @@ impl<B: AsRef<[u8]>> Index<B> {
+ 
+     /// Looks up a root by basename, returning its inode.
+     pub fn lookup_root(&self, name: &[u8]) -> Option<u64> {
++        if self
++            .scope
++            .as_ref()
++            .is_some_and(|scope| !scope.names.contains(name))
++        {
++            return None;
++        }
+         self.search_dirents(0, self.roots_count, self.roots_off, name)
+     }
+ 
+@@ -706,6 +790,11 @@ impl<B: AsRef<[u8]>> Index<B> {
+     /// Iterates the mount root's listing as (name, inode), in name order.
+     pub fn roots(&self) -> impl Iterator<Item = (&[u8], u64)> + '_ {
+         self.dirent_run(0, self.roots_count, self.roots_off)
++            .filter(|(name, _)| {
++                self.scope
++                    .as_ref()
++                    .is_none_or(|scope| scope.names.contains(*name))
++            })
+     }
+ 
+     fn dirent_run(
+@@ -798,6 +887,41 @@ mod tests {
+         write(&records, &[(b"root".to_vec(), INODE_BASE)])
+     }
+ 
++    #[test]
++    fn scope_checks_names_and_direct_inode_access() {
++        let records = (1..=2)
++            .map(|n| RecordSpec::File {
++                digest: digest(n),
++                size: 1,
++                executable: false,
++                attrs: RecordAttrs::default(),
++            })
++            .collect::<Vec<_>>();
++        let roots = [
++            (b"allowed".to_vec(), INODE_BASE),
++            (b"alias".to_vec(), INODE_BASE),
++            (b"hidden".to_vec(), INODE_BASE + 1),
++        ];
++        let visible = [(
++            b"allowed".to_vec(),
++            Node::File {
++                digest: digest(1),
++                size: 1,
++                executable: false,
++            },
++        )];
++        let index = SharedIndex::from_bytes(write(&records, &roots))
++            .unwrap()
++            .restrict(visible, 1)
++            .unwrap();
++        assert_eq!(index.lookup_root(b"allowed"), Some(INODE_BASE));
++        assert_eq!(index.lookup_root(b"alias"), None);
++        assert_eq!(index.roots().count(), 1);
++        assert!(index.record(INODE_BASE).is_some());
++        assert!(index.record(INODE_BASE + 1).is_none());
++        assert_eq!(index.overlay_base(), INODE_BASE + 2);
++    }
++
+     #[test]
+     fn build_open_roundtrip() {
+         let idx = SharedIndex::from_bytes(sample()).expect("valid index");

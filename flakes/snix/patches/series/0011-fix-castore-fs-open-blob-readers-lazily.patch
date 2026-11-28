@@ -1,0 +1,267 @@
+From b8687a2d837711ce55fafed589ae7b6a3b2db803 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:11:02 +0000
+Subject: [PATCH 11/15] fix(castore/fs): open blob readers lazily
+
+Defer BlobEngine::open_read until the first ordinary read on a file handle
+so DAX-only files do not duplicate backend I/O. Preserve the zero-buffer
+BlobReader::copy_limited fast path with a generic Reader fallback for
+custom/mock BlobEngines, and add a MockBlobEngine regression test.
+---
+ snix/castore/src/fs/dax_tests.rs |  60 ++++++++++++++--
+ snix/castore/src/fs/mod.rs       | 117 +++++++++++++++++++++----------
+ 2 files changed, 133 insertions(+), 44 deletions(-)
+
+diff --git a/snix/castore/src/fs/dax_tests.rs b/snix/castore/src/fs/dax_tests.rs
+index 7a7d07756..9f8f49786 100644
+--- a/snix/castore/src/fs/dax_tests.rs
++++ b/snix/castore/src/fs/dax_tests.rs
+@@ -17,20 +17,17 @@ use tempfile::TempDir;
+ use crate::{
+     Directory, Node, PathComponent,
+     attrs::ATTR_DAX,
+-    blob_engine::BlobEngine,
+-    utils::gen_test_blob_engine,
++    blob_engine::{BlobEngine, MockBlobEngine},
+     directoryservice::DirectoryService,
+     fixtures,
+     fs::{FSSettings, SnixStoreFs, dax::DaxCache},
++    utils::gen_test_blob_engine,
+ };
+ 
+ const ROOT: &str = "00000000000000000000000000000000-test";
+ 
+-type Fs = SnixStoreFs<
+-    dyn BlobEngine,
+-    Arc<dyn DirectoryService>,
+-    Arc<BTreeMap<PathComponent, Node>>,
+->;
++type Fs =
++    SnixStoreFs<dyn BlobEngine, Arc<dyn DirectoryService>, Arc<BTreeMap<PathComponent, Node>>>;
+ 
+ /// A tree of `bin/hello`, `share/doc` and a declaration naming one of them.
+ ///
+@@ -244,3 +241,52 @@ async fn without_a_cache_perfile_dax_is_declined() {
+         lookup(&fs, &[ROOT, "bin", "hello"]).await.attr_flags & FUSE_ATTR_DAX
+     );
+ }
++
++/// Opening and releasing a regular file without issuing an ordinary `read`
++/// must not call `BlobEngine::open_read` (DAX files are materialized via
++/// `DaxCache` instead).
++#[tokio::test]
++async fn open_and_release_does_not_open_blob_reader() {
++    let mut blob_engine = MockBlobEngine::new();
++    blob_engine.expect_open_read().times(0);
++    let directory_service =
++        Arc::new(crate::utils::gen_test_directory_service()) as Arc<dyn DirectoryService>;
++    let root_nodes = BTreeMap::from([(
++        ROOT.try_into().unwrap(),
++        Node::File {
++            digest: crate::fixtures::HELLOWORLD_BLOB_DIGEST,
++            size: crate::fixtures::HELLOWORLD_BLOB_CONTENTS.len() as u64,
++            executable: false,
++        },
++    )]);
++    let fs = Arc::new(SnixStoreFs::new(
++        Arc::new(blob_engine) as Arc<dyn BlobEngine>,
++        directory_service,
++        Arc::new(root_nodes),
++        FSSettings::default(),
++        tokio::runtime::Handle::current(),
++    ));
++
++    let entry = lookup(&fs, &[ROOT]).await;
++    let (handle, _, _) = tokio::task::spawn_blocking({
++        let fs = fs.clone();
++        move || fs.open(&Context::default(), entry.inode, 0, 0).unwrap()
++    })
++    .await
++    .unwrap();
++    let handle = handle.expect("expected file handle");
++    tokio::task::spawn_blocking(move || {
++        fs.release(
++            &Context::default(),
++            entry.inode,
++            0,
++            handle,
++            false,
++            false,
++            None,
++        )
++        .unwrap()
++    })
++    .await
++    .unwrap();
++}
+diff --git a/snix/castore/src/fs/mod.rs b/snix/castore/src/fs/mod.rs
+index ba674653a..c45292036 100644
+--- a/snix/castore/src/fs/mod.rs
++++ b/snix/castore/src/fs/mod.rs
+@@ -43,7 +43,6 @@ use fuse_backend_rs::{
+ };
+ use futures::{StreamExt, stream::BoxStream};
+ use parking_lot::RwLock;
+-use std::ffi::CStr;
+ use std::sync::Mutex;
+ use std::{
+     any::Any,
+@@ -53,9 +52,20 @@ use std::{
+     sync::{Arc, atomic::Ordering},
+     time::Duration,
+ };
++use std::{ffi::CStr, io::Cursor};
++use tokio::io::{AsyncReadExt, AsyncSeekExt};
+ use tracing::{Span, debug, instrument, warn};
+ 
++/// Per-handle reader state. Opening a file does not eagerly contact the
++/// [BlobEngine], because DAX-mapped files read via [DaxCache] instead.
++enum FileHandleState {
++    Lazy { digest: B3Digest, size: u64 },
++    Exact(blobstore::BlobReader<Arc<dyn ChunkStore + 'static>>),
++    Generic(Box<dyn blobstore::Reader + 'static>),
++}
++
+ /// This implements a read-only [FileSystem] for a snix-castore
++
+ /// with the passed [BlobEngine], [DirectoryService] and [RootNodes].
+ ///
+ /// Linux uses inodes in filesystems. When implementing the trait, most calls
+@@ -123,8 +133,7 @@ pub struct SnixStoreFs<BE: ?Sized, DS, RN: RootNodes> {
+     /// This holds all open file handles.
+     /// For each open file handle we store the span this relates to and a [blobstore::BlobReader].
+     #[allow(clippy::type_complexity)]
+-    file_handles:
+-        RwLock<HashMap<u64, (Span, Arc<Mutex<blobstore::BlobReader<Arc<dyn ChunkStore>>>>)>>,
++    file_handles: RwLock<HashMap<u64, (Span, Arc<Mutex<FileHandleState>>)>>,
+ 
+     next_file_handle: AtomicU64,
+ 
+@@ -1062,34 +1071,16 @@ where
+                 // for the discussion on alternatives.
+                 let fh = self.next_file_handle.fetch_add(1, Ordering::SeqCst);
+ 
+-                let blob_reader = match self.tokio_handle.block_on(async {
+-                    self.blob_engine
+-                        .open_read(blob_digest, Some(blob_size))
+-                        .await
+-                }) {
+-                    Ok(Some(blob_reader)) => blob_reader,
+-                    Ok(None) => {
+-                        warn!("blob not found");
+-                        return Err(io::Error::from_raw_os_error(libc::EIO));
+-                    }
+-                    Err(err) => {
+-                        warn!(%err, "error opening blob");
+-                        return Err(io::Error::from_raw_os_error(libc::EIO));
+-                    }
+-                };
+-
+-                // downcast blob_reader so we can use [ExactBlobReader].
+-                let blob_reader: Box<dyn Any> = blob_reader;
+-                let blob_reader = blob_reader
+-                    .downcast::<blobstore::BlobReader<Arc<dyn ChunkStore + 'static>>>()
+-                    .map_err(|_| {
+-                        tracing::error!("unable to downcast to blobstore::BlobReader<Arc<dyn ChunkStore + 'static>>");
+-                        io::Error::from_raw_os_error(libc::EIO)
+-                    })?;
+-
+-                self.file_handles
+-                    .write()
+-                    .insert(fh, (Span::current(), Arc::new(Mutex::new(*blob_reader))));
++                self.file_handles.write().insert(
++                    fh,
++                    (
++                        Span::current(),
++                        Arc::new(Mutex::new(FileHandleState::Lazy {
++                            digest: *blob_digest,
++                            size: blob_size,
++                        })),
++                    ),
++                );
+ 
+                 Ok((
+                     Some(fh),
+@@ -1139,8 +1130,7 @@ where
+     ) -> io::Result<usize> {
+         debug!("read");
+ 
+-        // Get the sender to the task serving reads for this file handle.
+-        let (_span, blob_reader) = self
++        let (_span, state) = self
+             .file_handles
+             .read()
+             .get(&handle)
+@@ -1150,15 +1140,68 @@ where
+             })
+             .cloned()?;
+ 
+-        let blob_reader = blob_reader
++        let mut state = state
+             .lock()
+             .map_err(|_| io::Error::other("mutex poisoned"))?;
+ 
+         self.tokio_handle.block_on(async {
+-            let bytes_written = blob_reader.copy_limited(offset, size as u64, w).await?;
++            if let FileHandleState::Lazy {
++                digest,
++                size: blob_size,
++            } = *state
++            {
++                let blob_reader = match self.blob_engine.open_read(&digest, Some(blob_size)).await {
++                    Ok(Some(blob_reader)) => blob_reader,
++                    Ok(None) => {
++                        warn!("blob not found");
++                        return Err(io::Error::from_raw_os_error(libc::EIO));
++                    }
++                    Err(err) => {
++                        warn!(%err, "error opening blob");
++                        return Err(io::Error::from_raw_os_error(libc::EIO));
++                    }
++                };
+ 
+-            // size is u32
+-            Ok(bytes_written as usize)
++                *state = if (&*blob_reader as &dyn Any)
++                    .is::<blobstore::BlobReader<Arc<dyn ChunkStore + 'static>>>()
++                {
++                    let any_reader: Box<dyn Any> = blob_reader;
++                    let exact = any_reader
++                        .downcast::<blobstore::BlobReader<Arc<dyn ChunkStore + 'static>>>()
++                        .expect("type checked above");
++                    FileHandleState::Exact(*exact)
++                } else {
++                    FileHandleState::Generic(blob_reader)
++                };
++            }
++
++            match &mut *state {
++                FileHandleState::Exact(blob_reader) => {
++                    let bytes_written = blob_reader.copy_limited(offset, size as u64, w).await?;
++                    Ok(bytes_written as usize)
++                }
++                FileHandleState::Generic(blob_reader) => {
++                    let pos = blob_reader
++                        .seek(io::SeekFrom::Start(offset))
++                        .await
++                        .map_err(|e| {
++                            warn!("failed to seek to offset {}: {}", offset, e);
++                            io::Error::from_raw_os_error(libc::EIO)
++                        })?;
++                    debug_assert_eq!(offset, pos);
++
++                    let mut buf: Vec<u8> = Vec::with_capacity(size as usize);
++                    tokio::io::copy(&mut blob_reader.as_mut().take(size as u64), &mut buf).await?;
++
++                    let bytes_written = io::copy(&mut Cursor::new(&buf), w)?;
++                    if bytes_written != buf.len() as u64 {
++                        tracing::error!(%bytes_written, "unable to write all of buf to kernel");
++                        return Err(io::Error::from_raw_os_error(libc::EIO));
++                    }
++                    Ok(bytes_written as usize)
++                }
++                FileHandleState::Lazy { .. } => unreachable!("lazy state initialized above"),
++            }
+         })
+     }
+ 

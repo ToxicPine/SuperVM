@@ -1,0 +1,75 @@
+From fd6e2e5f071f3d616b85d790c497d0f6dd2a0d05 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 20:50:19 +0000
+Subject: [PATCH] fix(castore): validate DAX mapping ranges and backing sizes
+
+---
+ snix/castore/src/fs/dax.rs |  8 ++++++++
+ snix/castore/src/fs/mod.rs | 21 ++++++++++++++++++++-
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index 29931bf16..258ba4605 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -101,6 +101,11 @@ impl DaxCache {
+             Err(e) => return Err(e),
+         };
+ 
++        let metadata = file.metadata()?;
++        if !metadata.is_file() || size_hint.is_some_and(|expected| metadata.len() != expected) {
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DAX cache entry"));
++        }
++
+         Ok(Arc::new(file))
+     }
+ 
+@@ -134,6 +139,9 @@ impl DaxCache {
+ 
+             let mut out = tokio::fs::File::from_std(out);
+             let size = tokio::io::copy(&mut reader, &mut out).await?;
++            if size_hint.is_some_and(|expected| size != expected) {
++                return Err(io::Error::new(io::ErrorKind::InvalidData, "DAX blob size mismatch"));
++            }
+ 
+             // The descriptor is handed to a VMM which maps it directly, so the
+             // complete contents must be visible before we publish the entry.
+diff --git a/snix/castore/src/fs/mod.rs b/snix/castore/src/fs/mod.rs
+index 55e3df359..1417981c3 100644
+--- a/snix/castore/src/fs/mod.rs
++++ b/snix/castore/src/fs/mod.rs
+@@ -1581,7 +1581,9 @@ where
+ 
+         // A castore is immutable, and the cache entry is shared between every
+         // guest mapping that blob. A writable mapping could never be honoured.
+-        if flags & SetupmappingFlags::WRITE.bits() != 0 {
++        let mapping_flags = SetupmappingFlags::from_bits(flags)
++            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
++        if mapping_flags.contains(SetupmappingFlags::WRITE) {
+             warn!("rejecting writable DAX mapping");
+             return Err(io::Error::from_raw_os_error(libc::EROFS));
+         }
+@@ -1613,6 +1615,23 @@ where
+ 
+         Span::current().record("blob.digest", blob_digest.to_string());
+ 
++        // SAFETY: sysconf takes a scalar selector and does not access guest memory.
++        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++        if page_size <= 0 {
++            return Err(io::Error::other("host page size is unavailable"));
++        }
++        let page_size = page_size as u64;
++        if len == 0
++            || foffset >= blob_size
++            || foffset.checked_add(len).is_none()
++            || moffset.checked_add(len).is_none()
++            || foffset % page_size != 0
++            || moffset % page_size != 0
++            || len % page_size != 0
++        {
++            return Err(io::Error::from_raw_os_error(libc::EINVAL));
++        }
++
+         let file = dax_cache.open_blob(
+             &blob_digest,
+             Some(blob_size),

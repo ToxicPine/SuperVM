@@ -1,7 +1,7 @@
-From 563ea3efc07273fa9250a7852c2f39dc4f6366ce Mon Sep 17 00:00:00 2001
+From acd2b1014e079b821b38294eb5e95c83479d6c01 Mon Sep 17 00:00:00 2001
 From: Arbion Halili <99731180+ToxicPine@users.noreply.github.com>
 Date: Wed, 29 Jul 2026 00:57:48 +0100
-Subject: [PATCH 4/6] x86_64: coalesce adjacent E820 entries
+Subject: [PATCH] x86_64: coalesce adjacent E820 entries
 
 Merge adjacent E820 entries of the same type so private/shared host-backing
 boundaries do not become guest-visible firmware boundaries.
@@ -10,10 +10,10 @@ boundaries do not become guest-visible firmware boundaries.
  1 file changed, 53 insertions(+), 1 deletion(-)
 
 diff --git a/x86_64/src/lib.rs b/x86_64/src/lib.rs
-index 80b739927..c580e8fe3 100644
+index 6d29dcf95..e8bf1b7f0 100644
 --- a/x86_64/src/lib.rs
 +++ b/x86_64/src/lib.rs
-@@ -396,7 +396,7 @@ impl SetupDataEntries {
+@@ -398,7 +398,7 @@ impl SetupDataEntries {
      }
  }
  
@@ -22,7 +22,7 @@ index 80b739927..c580e8fe3 100644
  enum E820Type {
      Ram = 0x01,
      Reserved = 0x2,
-@@ -832,6 +832,20 @@ fn add_e820_entry(
+@@ -834,6 +834,20 @@ fn add_e820_entry(
      range: AddressRange,
      mem_type: E820Type,
  ) -> Result<()> {
@@ -43,7 +43,7 @@ index 80b739927..c580e8fe3 100644
      e820_entries.push(E820Entry {
          address: GuestAddress(range.start),
          len: range.len().ok_or(Error::E820Configuration)?,
-@@ -2602,6 +2616,44 @@ mod tests {
+@@ -2613,6 +2627,44 @@ mod tests {
          create_arch_memory_layout(&pci_config, false).unwrap()
      }
  
@@ -88,6 +88,3 @@ index 80b739927..c580e8fe3 100644
      #[test]
      fn regions_lt_4gb_nobios() {
          let arch_memory_layout = setup();
--- 
-2.51.2
-

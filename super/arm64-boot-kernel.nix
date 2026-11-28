@@ -1,0 +1,20 @@
+# Reduced-sharing ARM64 boot profile. It does not use the x86 seal or the
+# DAX patches; keep the virtio/overlay root path available before switch-root.
+{ lib, linux_latest }:
+
+linux_latest.override {
+  structuredExtraConfig = with lib.kernel; {
+    FUSE_FS = yes;
+    VIRTIO_FS = yes;
+    VIRTIO_PCI = yes;
+    VIRTIO_MMIO = yes;
+    VIRTIO_BLK = yes;
+    VIRTIO_BALLOON = yes;
+    VIRTIO_CONSOLE = yes;
+    VSOCKETS = yes;
+    VIRTIO_VSOCKETS = yes;
+    EXT4_FS = yes;
+    OVERLAY_FS = yes;
+  };
+  ignoreConfigErrors = false;
+}
