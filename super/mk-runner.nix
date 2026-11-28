@@ -86,6 +86,10 @@ let
       linuxTarget = pkgs.linux.target or pkgs.stdenv.hostPlatform.linux-kernel.target;
       ranges = pkgs.callPackage ./kernel-image-ranges { guestKernel = kernel; };
       image = if arm64BootOnly then "${kernel.out}/${linuxTarget}" else "${ranges}/kernel-image";
+      cmdline = pkgs.writeText "supervm-kernel-cmdline" (
+        "console=ttyS0 reboot=k panic=1 ${toString cfg.microvm.kernelParams}\n"
+      );
+
       manifest = pkgs.writeText "supervm-boot.json" (
         builtins.toJSON {
           version = 1;
@@ -105,6 +109,8 @@ let
         ln -s ${lib.escapeShellArg baseInitrd} "$out/base-initrd"
         ln -s ${lib.escapeShellArg cfg.system.build.toplevel} "$out/system"
         ln -s ${manifest} "$out/boot.json"
+        ln -s ${cmdline} "$out/cmdline"
+
       ''
       + lib.optionalString (!arm64BootOnly) ''
         ln -s ${ranges}/ranges.json "$out/ranges.json"

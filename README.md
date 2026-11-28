@@ -165,10 +165,12 @@ boot inputs only; it does not prepare a state image or start any services.
 
 
 `lib.supervm.mkBootArtifacts { profile = { flakeRef = "..."; attribute = "..."; }; }`
-builds a guest bundle with `system`, `kernel`, `base-initrd`, and a versioned
+builds a guest bundle with `system`, `kernel`, `base-initrd`, `cmdline`, and a versioned
 `boot.json` descriptor. Drop `profile` for the default guest. On x86_64 the
 bundle includes `ranges.json` from the same derivation as the direct-boot
 kernel. ARM64 requires `system = "aarch64-linux"; daxMode = "never";`.
+
+Pass the command line as one argument to crosvm: `-p "$(cat "$bundle/cmdline")"`.
 
 The bundle does not start a VM or provision storage. Use its `system` as
 the Snix closure root. A direct VMM invocation still needs a private state

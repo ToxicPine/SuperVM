@@ -47,6 +47,8 @@ for file in "$work/boot-x86" "$work/boot-arm"; do
   grep -Fq '"$out/system"' "$file"
   grep -Fq '"$out/base-initrd"' "$file"
   grep -Fq '"$out/boot.json"' "$file"
+  grep -Fq '"$out/cmdline"' "$file"
+
   if grep -Eq 'microvm-run|unused-supervm|state.img' "$file"; then
     echo "runner or host deployment path leaked into boot artifacts" >&2
     exit 1
