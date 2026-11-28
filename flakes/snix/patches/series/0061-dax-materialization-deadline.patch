@@ -1,0 +1,141 @@
+From b8878988ee2d5bd33098af1553e3705e966e6352 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:54:42 +0000
+Subject: [PATCH] Expire stalled DAX materializations without publishing
+ entries
+
+---
+ snix/Cargo.nix             |  1 +
+ snix/castore/Cargo.toml    |  1 +
+ snix/castore/src/fs/dax.rs | 84 ++++++++++++++++++++------------------
+ 3 files changed, 46 insertions(+), 40 deletions(-)
+
+diff --git a/snix/Cargo.nix b/snix/Cargo.nix
+index 5d22ee6de..03ef1b767 100644
+--- a/snix/Cargo.nix
++++ b/snix/Cargo.nix
+@@ -23457,6 +23457,7 @@ rec {
+               "rt"
+               "rt-multi-thread"
+               "signal"
++              "time"
+             ];
+           }
+           {
+diff --git a/snix/castore/Cargo.toml b/snix/castore/Cargo.toml
+index 29a4cefa4..5b0034224 100644
+--- a/snix/castore/Cargo.toml
++++ b/snix/castore/Cargo.toml
+@@ -46,6 +46,7 @@ tokio = { workspace = true, features = [
+   "rt",
+   "rt-multi-thread",
+   "signal",
++  "time",
+ ] }
+ tokio-stream = { workspace = true, features = ["fs", "net"] }
+ tokio-tar.workspace = true
+diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
+index 20fdefb01..ab6e1a934 100644
+--- a/snix/castore/src/fs/dax.rs
++++ b/snix/castore/src/fs/dax.rs
+@@ -164,53 +164,57 @@ impl DaxCache {
+             .open(temp)?;
+ 
+         let result = tokio_handle.block_on(async {
+-            let mut reader = blob_engine
+-                .open_read(digest, Some(expected_size))
+-                .await
+-                .map_err(io::Error::other)?
+-                .ok_or_else(|| {
+-                    io::Error::new(io::ErrorKind::NotFound, "blob not found in blob engine")
+-                })?;
+-
+-            let mut out = tokio::fs::File::from_std(out);
+-            let mut size = 0u64;
+-            let mut hasher = blake3::Hasher::new();
+-            let mut buffer = vec![0; 64 * 1024];
+-            loop {
+-                let count = reader.read(&mut buffer).await?;
+-                if count == 0 {
+-                    break;
++            tokio::time::timeout(std::time::Duration::from_secs(60), async {
++                let mut reader = blob_engine
++                    .open_read(digest, Some(expected_size))
++                    .await
++                    .map_err(io::Error::other)?
++                    .ok_or_else(|| {
++                        io::Error::new(io::ErrorKind::NotFound, "blob not found in blob engine")
++                    })?;
++
++                let mut out = tokio::fs::File::from_std(out);
++                let mut size = 0u64;
++                let mut hasher = blake3::Hasher::new();
++                let mut buffer = vec![0; 64 * 1024];
++                loop {
++                    let count = reader.read(&mut buffer).await?;
++                    if count == 0 {
++                        break;
++                    }
++                    size = size.checked_add(count as u64).ok_or_else(|| {
++                        io::Error::new(io::ErrorKind::InvalidData, "DAX blob size overflow")
++                    })?;
++                    if size > expected_size {
++                        return Err(io::Error::new(
++                            io::ErrorKind::InvalidData,
++                            "DAX blob exceeds declared size",
++                        ));
++                    }
++                    hasher.update(&buffer[..count]);
++                    out.write_all(&buffer[..count]).await?;
+                 }
+-                size = size.checked_add(count as u64).ok_or_else(|| {
+-                    io::Error::new(io::ErrorKind::InvalidData, "DAX blob size overflow")
+-                })?;
+-                if size > expected_size {
++                if size != expected_size {
+                     return Err(io::Error::new(
+                         io::ErrorKind::InvalidData,
+-                        "DAX blob exceeds declared size",
++                        "DAX blob size mismatch",
++                    ));
++                }
++                if B3Digest::from(hasher.finalize()) != *digest {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        "DAX blob digest mismatch",
+                     ));
+                 }
+-                hasher.update(&buffer[..count]);
+-                out.write_all(&buffer[..count]).await?;
+-            }
+-            if size != expected_size {
+-                return Err(io::Error::new(
+-                    io::ErrorKind::InvalidData,
+-                    "DAX blob size mismatch",
+-                ));
+-            }
+-            if B3Digest::from(hasher.finalize()) != *digest {
+-                return Err(io::Error::new(
+-                    io::ErrorKind::InvalidData,
+-                    "DAX blob digest mismatch",
+-                ));
+-            }
+ 
+-            // The descriptor is handed to a VMM which maps it directly, so the
+-            // complete contents must be visible before we publish the entry.
+-            out.sync_all().await?;
++                // The descriptor is handed to a VMM which maps it directly, so the
++                // complete contents must be visible before we publish the entry.
++                out.sync_all().await?;
+ 
+-            Ok::<_, io::Error>(size)
++                Ok::<_, io::Error>(size)
++            })
++            .await
++            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DAX materialization timed out"))?
+         });
+ 
+         match result {
+-- 
+2.54.0
+
