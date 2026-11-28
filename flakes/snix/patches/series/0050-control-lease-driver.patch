@@ -1,0 +1,126 @@
+From 9d7ea7188cce039e607955441264338ef8a91af7 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:39:15 +0000
+Subject: [PATCH] Drive control lease cancellation and endpoint draining
+
+---
+ snix/cli/nix-daemon/src/control_hello.rs | 106 +++++++++++++++++++++++
+ 1 file changed, 106 insertions(+)
+
+diff --git a/snix/cli/nix-daemon/src/control_hello.rs b/snix/cli/nix-daemon/src/control_hello.rs
+index c066dd973..eb0999452 100644
+--- a/snix/cli/nix-daemon/src/control_hello.rs
++++ b/snix/cli/nix-daemon/src/control_hello.rs
+@@ -174,3 +174,109 @@ async fn active_partial_frame_times_out_without_idle_deadline() {
+         io::ErrorKind::TimedOut
+     );
+ }
++
++/// Drive an already admitted reservation. Until startup succeeds no request
++/// can use it. The endpoint owner must survive cancellation of its startup
++/// future and must implement drain for partially started endpoints.
++trait Endpoints {
++    async fn start(&mut self) -> io::Result<String>;
++    async fn drain(&mut self) -> io::Result<()>;
++}
++
++async fn drive_lease(
++    socket: &mut UnixStream,
++    table: &std::sync::Mutex<super::control_leases::Leases>,
++    lease: &super::control_leases::Lease,
++    endpoints: &mut impl Endpoints,
++    deadline: Duration,
++) -> io::Result<()> {
++    use tokio::io::AsyncReadExt;
++
++    let result = async {
++        let ready = tokio::select! {
++            biased;
++            incoming = socket.read_u8() => {
++                incoming?;
++                return Err(io::Error::new(io::ErrorKind::InvalidData, "request during startup"));
++            }
++            ready = timeout(deadline, endpoints.start()) => {
++                ready.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "endpoint startup deadline"))??
++            }
++        };
++        if !table.lock().unwrap().activate(lease) {
++            return Err(io::Error::other("lease activation failed"));
++        }
++        timeout(deadline, write_frame(socket, &ready))
++            .await
++            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ready write deadline"))??;
++        match read_request(socket, None, deadline).await? {
++            Request::Release {} => Ok(()),
++            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "lease already registered")),
++        }
++    }.await;
++
++    table.lock().unwrap().revoke(lease);
++    // Even after a failed startup or a disconnected client, do not free the
++    // reservation until endpoint ownership confirms teardown.
++    endpoints.drain().await?;
++    if !table.lock().unwrap().finish_draining(lease) {
++        return Err(io::Error::other("lease drain completion failed"));
++    }
++    result?;
++    timeout(deadline, write_frame(socket, r#"{"op":"released"}"#))
++        .await
++        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "release write deadline"))?
++}
++
++#[tokio::test]
++async fn disconnect_during_start_revokes_and_drains() {
++    use super::control_leases::{Leases, ReserveError};
++    use std::sync::Mutex;
++
++    struct Pending<'a> {
++        table: &'a Mutex<Leases>,
++        fail_drain: bool,
++    }
++
++    impl Endpoints for Pending<'_> {
++        async fn start(&mut self) -> io::Result<String> {
++            std::future::pending().await
++        }
++
++        async fn drain(&mut self) -> io::Result<()> {
++            assert_eq!(
++                self.table.lock().unwrap().reserve(3).unwrap_err(),
++                ReserveError::InUse
++            );
++            if self.fail_drain {
++                return Err(io::Error::other("endpoints did not stop"));
++            }
++            Ok(())
++        }
++    }
++
++    for fail_drain in [false, true] {
++        let table = Mutex::new(Leases::new(1));
++        let lease = table.lock().unwrap().reserve(3).unwrap();
++        let (client, mut server) = UnixStream::pair().unwrap();
++        drop(client);
++        let mut endpoints = Pending {
++            table: &table,
++            fail_drain,
++        };
++        assert!(
++            drive_lease(
++                &mut server,
++                &table,
++                &lease,
++                &mut endpoints,
++                Duration::from_secs(1)
++            )
++            .await
++            .is_err()
++        );
++        let mut table = table.lock().unwrap();
++        assert!(!table.is_active(&lease));
++        assert_eq!(table.reserve(3).is_err(), fail_drain);
++    }
++}
+-- 
+2.54.0
+
