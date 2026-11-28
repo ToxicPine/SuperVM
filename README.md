@@ -170,3 +170,10 @@ the Snix closure root. A direct VMM invocation still needs a private state
 volume, virtio-fs and metadata endpoints, and a per-launch metadata credential
 appended to the base initrd. The bundle makes NixOS build outputs independent
 of those runtime inputs; the wrapper-free boot flow is not validated yet.
+
+On x86_64 Linux, `nix run .#vmm -- --help` and
+`nix run .#snix -- --help` invoke the packaged crosvm and Snix binaries
+directly, without the prototype launcher. Snix can run independently of
+a VM; crosvm takes explicit boot inputs and device endpoints. These entry
+points do not yet automate registration, state volume setup, or metadata
+credentials.

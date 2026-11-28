@@ -98,6 +98,16 @@
 
       apps = forAllSystems (system: {
         default = self.apps.${system}.supervm;
+        vmm = {
+          type = "app";
+          program = "${self.packages.${system}.crosvm-super}/bin/crosvm";
+          meta.description = "Run crosvm directly, without the SuperVM launcher";
+        };
+        snix = {
+          type = "app";
+          program = "${self.packages.${system}.snix}/bin/snix";
+          meta.description = "Run the Snix storage and guest-serving CLI directly";
+        };
         supervm = {
           type = "app";
           program = "${self.packages.${system}.supervm}/bin/supervm";
