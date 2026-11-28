@@ -1,0 +1,180 @@
+From 8335c6a18d28026dc38b68381b9684f5b49db540 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:10:47 +0000
+Subject: [PATCH] Route guest-staged x86 reports to selected private KVM slots
+
+---
+ src/crosvm/sys/linux.rs             |  2 +-
+ src/crosvm/sys/linux/boot_memory.rs | 68 +++++++++++++++++++++++++++--
+ vm_control/src/lib.rs               | 21 ++++-----
+ 3 files changed, 76 insertions(+), 15 deletions(-)
+
+diff --git a/src/crosvm/sys/linux.rs b/src/crosvm/sys/linux.rs
+index 536fe0020..4375c4d58 100644
+--- a/src/crosvm/sys/linux.rs
++++ b/src/crosvm/sys/linux.rs
+@@ -6,7 +6,7 @@
+ mod android;
+ #[cfg(target_arch = "x86_64")]
+ mod boot_memory;
+-#[cfg(test)]
++#[cfg(any(test, target_arch = "x86_64"))]
+ mod boot_seal_report;
+ pub mod cmdline;
+ pub mod config;
+diff --git a/src/crosvm/sys/linux/boot_memory.rs b/src/crosvm/sys/linux/boot_memory.rs
+index 237ba0be7..00b55bb33 100644
+--- a/src/crosvm/sys/linux/boot_memory.rs
++++ b/src/crosvm/sys/linux/boot_memory.rs
+@@ -17,8 +17,11 @@ use sync::Mutex;
+ use vm_control::{DeviceId, PlatformDeviceId, VmRequest};
+ use vm_memory::BackingObject;
+ 
++use super::boot_seal_report::{select_slots, StagedReport};
++
+ const PORT: u64 = 0x5050;
+ const REQUEST: u32 = 0x5345414c;
++const REPORT_REQUEST: u32 = 0x53564d11;
+ const READY: u32 = 0x53564d01;
+ const SEALED: u32 = 0x53564d02;
+ const PENDING: u32 = 0x53564d03;
+@@ -26,6 +29,7 @@ const PENDING: u32 = 0x53564d03;
+ struct BootMemory {
+     vm: Arc<dyn VmArch>,
+     requested: bool,
++    report: Option<StagedReport>,
+     control: Tube,
+ }
+ 
+@@ -56,13 +60,68 @@ impl BusDevice for BootMemory {
+         data.copy_from_slice(&status.to_le_bytes());
+     }
+     fn write(&mut self, access: BusAccessInfo, data: &[u8]) {
+-        if access.offset != 0 || data != REQUEST.to_le_bytes() || self.requested {
+-            violation("invalid or repeated seal request");
++        if self.requested {
++            violation("repeated seal request");
++        }
++        if access.offset == 4 {
++            self.report
++                .get_or_insert_with(StagedReport::new)
++                .push(data)
++                .unwrap_or_else(|e| violation(e));
++            return;
+         }
++        if access.offset != 0 {
++            violation("invalid seal register");
++        }
++
++        let slots = if data == REPORT_REQUEST.to_le_bytes() {
++            let memory = self.vm.get_memory();
++            let regions: Vec<_> = memory
++                .regions()
++                .filter(|r| matches!(r.backing, BackingObject::PrivateAnonymous))
++                .collect();
++            let inventory: Vec<_> = regions
++                .iter()
++                .map(|r| {
++                    let start = r.guest_addr.offset();
++                    let end = start
++                        .checked_add(r.size as u64)
++                        .unwrap_or_else(|| violation("invalid private RAM geometry"));
++                    start..end
++                })
++                .collect();
++            let start = inventory
++                .first()
++                .unwrap_or_else(|| violation("no private RAM"))
++                .start;
++            let end = inventory
++                .last()
++                .unwrap_or_else(|| violation("no private RAM"))
++                .end;
++            let report = self
++                .report
++                .as_mut()
++                .unwrap_or_else(|| violation("missing seal report"));
++            let ranges = report
++                .submit(start..end, base::pagesize() as u64)
++                .unwrap_or_else(|e| violation(e));
++            Some(
++                select_slots(&ranges, &inventory)
++                    .unwrap_or_else(|e| violation(e))
++                    .into_iter()
++                    .map(|i| regions[i].index)
++                    .collect(),
++            )
++        } else if data == REQUEST.to_le_bytes() && self.report.is_none() {
++            None
++        } else {
++            violation("invalid seal request");
++        };
++
+         self.requested = true;
+         info!("boot-memory state=sealing");
+         // Do not block this vCPU waiting for a reply: the main loop must suspend it.
+-        if let Err(e) = self.control.send(&VmRequest::SealBootMemory) {
++        if let Err(e) = self.control.send(&VmRequest::SealBootMemory { slots }) {
+             violation(&format!("cannot request seal: {e}"));
+         }
+     }
+@@ -100,10 +159,11 @@ pub fn install(linux: &mut RunnableLinuxVm) -> anyhow::Result<()> {
+             Arc::new(Mutex::new(BootMemory {
+                 vm: linux.vm.clone(),
+                 requested: false,
++                report: None,
+                 control,
+             })),
+             PORT,
+-            4,
++            8,
+         )
+         .context("reserve boot memory handshake port")?;
+     for region in linux.vm.get_memory().regions() {
+diff --git a/vm_control/src/lib.rs b/vm_control/src/lib.rs
+index c7460d9f2..866a9a67e 100644
+--- a/vm_control/src/lib.rs
++++ b/vm_control/src/lib.rs
+@@ -1762,7 +1762,7 @@ pub enum VmRequest {
+     /// Suspend the VM's VCPUs until resume.
+     SuspendVcpus,
+     /// Complete the one-way direct boot memory transition with all vCPUs stopped.
+-    SealBootMemory,
++    SealBootMemory { slots: Option<Vec<usize>> },
+     /// Swap the memory content into files on a disk
+     Swap(SwapCommand),
+     /// Resume the VM's VCPUs that were previously suspended.
+@@ -2154,20 +2154,21 @@ impl VmRequest {
+                     VmResponse::Err(SysError::new(ENOTSUP))
+                 }
+             }
+-            VmRequest::SealBootMemory => {
++            VmRequest::SealBootMemory { slots } => {
+                 // Never drop the guard and resume a partially protected VM on failure.
+                 let guard = VcpuSuspendGuard::new(&kick_vcpus, vcpu_size).unwrap_or_else(|e| {
+                     error!("cannot stop vCPUs for boot memory sealing: {e:#}");
+                     std::process::exit(1);
+                 });
+-                let indices: Vec<_> = vm
+-                    .get_memory()
+-                    .regions()
+-                    .filter(|region| {
+-                        matches!(region.backing, vm_memory::BackingObject::PrivateAnonymous)
+-                    })
+-                    .map(|region| region.index)
+-                    .collect();
++                let indices = slots.clone().unwrap_or_else(|| {
++                    vm.get_memory()
++                        .regions()
++                        .filter(|region| {
++                            matches!(region.backing, vm_memory::BackingObject::PrivateAnonymous)
++                        })
++                        .map(|region| region.index)
++                        .collect()
++                });
+                 if let Err(e) = vm.seal_boot_memory(&indices, true) {
+                     error!("boot memory sealing failed: {e:#}");
+                     std::process::exit(1);
+-- 
+2.54.0
+

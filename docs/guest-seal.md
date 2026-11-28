@@ -98,3 +98,12 @@ a separate host KSM decision. It rejects empty, unordered, unknown or
 non-private selections before any KVM mutation. The current x86 control
 caller still passes its configured private slots with KSM enabled; report
 transport has not been connected to that caller.
+
+Patch 0014 wires report v1 to the experimental x86 I/O device. Write
+each four-byte word to 0x5054, then write 0x53564d11 to 0x5050 to
+submit; poll status at 0x5050. The device resolves its host-owned copy
+against whole private slots and passes only those indices to the
+vCPU-stop transition. An invalid report terminates that VM; staging
+words precludes falling back to the old signal. The existing kernel
+still uses the old signal until its reporting patch is updated. This
+device has not yet been compiled or exercised on Linux.
