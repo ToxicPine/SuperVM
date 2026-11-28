@@ -1,0 +1,157 @@
+From 0a172e4c799e28172f6e4bf3abfa0a0f534dbde1 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:34:50 +0000
+Subject: [PATCH] Budget pooled index bytes during serialization
+
+---
+ snix/castore/src/fs/index/format.rs | 66 +++++++++++++++++++++--------
+ 1 file changed, 49 insertions(+), 17 deletions(-)
+
+diff --git a/snix/castore/src/fs/index/format.rs b/snix/castore/src/fs/index/format.rs
+index 7d0c898c4..2135b9883 100644
+--- a/snix/castore/src/fs/index/format.rs
++++ b/snix/castore/src/fs/index/format.rs
+@@ -191,6 +191,7 @@ pub(super) fn write_bounded(
+         return None;
+     }
+ 
++    let mut variable_budget = limit - fixed;
+     let mut pool = Pool::default();
+     let mut attrs = AttrsSection::default();
+ 
+@@ -212,11 +213,15 @@ pub(super) fn write_bounded(
+                 let mut sorted = children.clone();
+                 sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                 for (name, ino) in &sorted {
+-                    let (off, len) = pool.intern(name);
++                    let (off, len) = pool.intern(name, &mut variable_budget)?;
+                     dirents.push((off, len, *ino));
+                 }
+                 rec[0] = Kind::Directory as u8;
+-                rec[4..8].copy_from_slice(&attrs.intern(node_attrs, &mut pool).to_le_bytes());
++                rec[4..8].copy_from_slice(
++                    &attrs
++                        .intern(node_attrs, &mut pool, &mut variable_budget)?
++                        .to_le_bytes(),
++                );
+                 rec[8..16].copy_from_slice(&size.to_le_bytes());
+                 rec[16..48].copy_from_slice(digest.as_ref());
+                 rec[48..52].copy_from_slice(&first.to_le_bytes());
+@@ -231,12 +236,16 @@ pub(super) fn write_bounded(
+                 rec[0] = Kind::File as u8;
+                 rec[1] = u8::from(*executable);
+                 rec[2] = u8::from(node_attrs.dax);
+-                rec[4..8].copy_from_slice(&attrs.intern(node_attrs, &mut pool).to_le_bytes());
++                rec[4..8].copy_from_slice(
++                    &attrs
++                        .intern(node_attrs, &mut pool, &mut variable_budget)?
++                        .to_le_bytes(),
++                );
+                 rec[8..16].copy_from_slice(&size.to_le_bytes());
+                 rec[16..48].copy_from_slice(digest.as_ref());
+             }
+             RecordSpec::Symlink { target } => {
+-                let (off, len) = pool.intern(target);
++                let (off, len) = pool.intern(target, &mut variable_budget)?;
+                 rec[0] = Kind::Symlink as u8;
+                 rec[4..8].copy_from_slice(&NO_ATTRS.to_le_bytes());
+                 rec[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+@@ -250,7 +259,7 @@ pub(super) fn write_bounded(
+     roots_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+     let mut root_bytes = vec![0u8; roots_sorted.len() * DIRENT_SIZE];
+     for (i, (name, ino)) in roots_sorted.iter().enumerate() {
+-        let (off, len) = pool.intern(name);
++        let (off, len) = pool.intern(name, &mut variable_budget)?;
+         let e = &mut root_bytes[i * DIRENT_SIZE..(i + 1) * DIRENT_SIZE];
+         e[0..4].copy_from_slice(&off.to_le_bytes());
+         e[4..8].copy_from_slice(&len.to_le_bytes());
+@@ -326,15 +335,16 @@ struct Pool {
+ }
+ 
+ impl Pool {
+-    fn intern(&mut self, s: &[u8]) -> (u32, u32) {
+-        let len = s.len() as u32;
++    fn intern(&mut self, s: &[u8], remaining: &mut usize) -> Option<(u32, u32)> {
++        let len = u32::try_from(s.len()).ok()?;
+         if let Some(&off) = self.seen.get(s) {
+-            return (off, len);
++            return Some((off, len));
+         }
+-        let off = self.bytes.len() as u32;
++        let off = u32::try_from(self.bytes.len()).ok()?;
++        *remaining = remaining.checked_sub(s.len())?;
+         self.bytes.extend_from_slice(s);
+         self.seen.insert(s.to_vec(), off);
+-        (off, len)
++        Some((off, len))
+     }
+ }
+ 
+@@ -347,9 +357,14 @@ struct AttrsSection {
+ }
+ 
+ impl AttrsSection {
+-    fn intern(&mut self, attrs: &RecordAttrs, pool: &mut Pool) -> u32 {
++    fn intern(
++        &mut self,
++        attrs: &RecordAttrs,
++        pool: &mut Pool,
++        remaining: &mut usize,
++    ) -> Option<u32> {
+         if attrs.xattrs.is_empty() {
+-            return NO_ATTRS;
++            return Some(NO_ATTRS);
+         }
+ 
+         // Serialize into the pool references first, then dedup by the serialized
+@@ -357,8 +372,8 @@ impl AttrsSection {
+         let mut entry = Vec::with_capacity(4 + attrs.xattrs.len() * 16);
+         entry.extend_from_slice(&(attrs.xattrs.len() as u32).to_le_bytes());
+         for (name, value) in &attrs.xattrs {
+-            let (noff, nlen) = pool.intern(name);
+-            let (voff, vlen) = pool.intern(value);
++            let (noff, nlen) = pool.intern(name, remaining)?;
++            let (voff, vlen) = pool.intern(value, remaining)?;
+             entry.extend_from_slice(&noff.to_le_bytes());
+             entry.extend_from_slice(&nlen.to_le_bytes());
+             entry.extend_from_slice(&voff.to_le_bytes());
+@@ -366,12 +381,13 @@ impl AttrsSection {
+         }
+ 
+         if let Some(&off) = self.seen.get(&entry) {
+-            return off;
++            return Some(off);
+         }
+-        let off = self.bytes.len() as u32;
++        let off = u32::try_from(self.bytes.len()).ok()?;
++        *remaining = remaining.checked_sub(entry.len())?;
+         self.bytes.extend_from_slice(&entry);
+         self.seen.insert(entry, off);
+-        off
++        Some(off)
+     }
+ }
+ 
+@@ -1100,3 +1116,19 @@ fn bounded_writer_accepts_exact_size_and_rejects_one_byte_less() {
+     assert!(write_bounded(&records, &[], bytes.len() - 1).is_none());
+     assert!(write_bounded(&records, &[], HEADER_SIZE).is_none());
+ }
++
++#[test]
++fn variable_budget_charges_only_unique_strings_and_attribute_entries() {
++    let mut pool = Pool::default();
++    let mut attrs = AttrsSection::default();
++    let spec = RecordAttrs {
++        dax: false,
++        xattrs: vec![(b"x".to_vec(), b"v".to_vec())],
++    };
++    let mut remaining = 22; // two pool bytes and one 20-byte attributes entry
++    assert_eq!(attrs.intern(&spec, &mut pool, &mut remaining), Some(0));
++    assert_eq!(remaining, 0);
++    assert_eq!(attrs.intern(&spec, &mut pool, &mut remaining), Some(0));
++    assert!(pool.intern(b"new", &mut remaining).is_none());
++    assert_eq!(pool.bytes, b"xv");
++}
+-- 
+2.54.0
+

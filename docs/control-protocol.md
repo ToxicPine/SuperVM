@@ -288,3 +288,8 @@ Patch 0070 charges fixed-format inode and directory-entry costs during
 traversal. Once those alone cannot fit in the published index, the builder
 stops rather than expanding more directories. This is a lower-bound
 format budget, not a bound on backend response size or process RSS.
+
+Patch 0071 also charges unique pooled strings and extended-attribute
+entries before appending them to temporary serialization sections.
+Repeated values share their existing budget charge. This bounds retained
+serialized bytes, not allocator overhead or the earlier graph walk.
