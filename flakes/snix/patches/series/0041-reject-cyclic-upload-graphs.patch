@@ -1,0 +1,109 @@
+From 8d5834a0e542170376ff52ae4f1b40639b45a416 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:21:11 +0000
+Subject: [PATCH] Reject cyclic reference graph uploads before scheduling
+
+---
+ snix/cli/store/src/upload_closure.rs | 64 +++++++++++++++++++++++++---
+ 1 file changed, 57 insertions(+), 7 deletions(-)
+
+diff --git a/snix/cli/store/src/upload_closure.rs b/snix/cli/store/src/upload_closure.rs
+index c672ee320..f4462d276 100644
+--- a/snix/cli/store/src/upload_closure.rs
++++ b/snix/cli/store/src/upload_closure.rs
+@@ -117,27 +117,77 @@ fn already_imported_metadata_must_match() {
+     assert!(!same_content_metadata(&info, &path, &metadata));
+ }
+ 
+-fn validate_reference_coverage(graph: &[(StorePath, PathMetadata)]) -> std::io::Result<()> {
++fn validate_reference_graph(graph: &[(StorePath, PathMetadata)]) -> std::io::Result<()> {
+     let paths: HashMap<_, _> = graph
+         .iter()
+-        .map(|(path, _)| (path.digest(), path))
++        .enumerate()
++        .map(|(index, (path, _))| (path.digest(), (path, index)))
+         .collect();
+-    for (source, metadata) in graph {
++    let mut remaining = vec![0usize; graph.len()];
++    let mut dependents = vec![Vec::new(); graph.len()];
++    for (index, (source, metadata)) in graph.iter().enumerate() {
+         for reference in &metadata.references {
+-            if !paths
++            let Some(&(_, target)) = paths
+                 .get(reference.digest())
+-                .is_some_and(|path| path.name() == reference.name())
+-            {
++                .filter(|(path, _)| path.name() == reference.name())
++            else {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!("reference graph is missing {reference}, referenced by {source}"),
+                 ));
++            };
++            // Self-references are valid Nix metadata and not DAG dependencies.
++            if index != target {
++                remaining[index] += 1;
++                dependents[target].push(index);
+             }
+         }
+     }
++    let mut ready: Vec<_> = remaining
++        .iter()
++        .enumerate()
++        .filter_map(|(index, &count)| (count == 0).then_some(index))
++        .collect();
++    let mut visited = 0;
++    while let Some(index) = ready.pop() {
++        visited += 1;
++        for &dependent in &dependents[index] {
++            remaining[dependent] -= 1;
++            if remaining[dependent] == 0 {
++                ready.push(dependent);
++            }
++        }
++    }
++    if visited != graph.len() {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::InvalidData,
++            "reference graph contains a dependency cycle",
++        ));
++    }
+     Ok(())
+ }
+ 
++#[test]
++fn graph_preflight_checks_coverage_and_cycles_but_allows_self_edges() {
++    let a =
++        StorePath::from_absolute_path(b"/nix/store/00000000000000000000000000000000-a").unwrap();
++    let b =
++        StorePath::from_absolute_path(b"/nix/store/11111111111111111111111111111111-b").unwrap();
++    let entry = |references| PathMetadata {
++        references,
++        nar_size: 0,
++        nar_sha256: [0; 32],
++        deriver: None,
++        signatures: vec![],
++    };
++    let mut graph = vec![(a.clone(), entry(vec![a.clone(), b.clone()]))];
++    assert!(validate_reference_graph(&graph).is_err());
++    graph.push((b.clone(), entry(vec![])));
++    assert!(validate_reference_graph(&graph).is_ok());
++    graph[1].1.references.push(a);
++    assert!(validate_reference_graph(&graph).is_err());
++}
++
+ /// Takes a closure of store path metadata (keyed by StorePath),
+ /// and uploads it to the passed services.
+ ///
+@@ -162,7 +212,7 @@ where
+     BE: BlobEngine,
+ {
+     validate_unique_paths(reference_graph.iter().map(|(path, _)| path))?;
+-    validate_reference_coverage(&reference_graph)?;
++    validate_reference_graph(&reference_graph)?;
+     let closure_span = Span::current();
+     closure_span.pb_set_style(&snix_tracing::PB_PROGRESS_STYLE);
+     closure_span.pb_set_message("Uploading closure");
+-- 
+2.54.0
+
