@@ -299,3 +299,10 @@ builds without a virtio-fs backend. On aarch64-darwin, the standalone CLI
 ingested a local directory and produced byte-identical indexes on two
 builds (`SNIX_STORE=/path/to/snix-store bash tests/offline-index.sh`).
 This tests storage composition and index publication, not guest serving.
+
+Index publication now creates a new mode-0600 staging inode exclusively,
+syncs the contents, and publishes via rename. On a normal write or rename
+error it cleans up its own staging file; after a crash, a stale staging
+name is refused rather than reopened. Use a private output directory and
+coordinate worker permissions explicitly. This does not fsync the parent
+directory or guarantee publication survives a power loss.

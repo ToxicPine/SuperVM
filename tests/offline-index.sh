@@ -28,3 +28,28 @@ assert struct.unpack_from("<Q", data, 104)[0] == len(data)
 assert sys.argv[2].encode() in data
 assert b"data" in data
 PY
+
+# Force the predictable temporary name to be occupied before exec. The
+# publisher must fail without opening it or replacing the current index.
+printf 'do not modify\n' >"$work/unrelated"
+if bash -c '
+    ln -s "$1/unrelated" "$1/index.index.tmp.$$"
+    exec "$2" index "$1/index"
+  ' _ "$work" "$snix_store" >"$work/collision.log" 2>&1; then
+  echo 'index publication accepted a stale temporary symlink' >&2
+  exit 1
+fi
+test "$(cat "$work/unrelated")" = 'do not modify'
+cmp "$work/index" "$work/rebuilt"
+
+# A failed rename must remove the temporary file this invocation created.
+mkdir "$work/occupied"
+if "$snix_store" index "$work/occupied" >"$work/rename.log" 2>&1; then
+  echo 'index publication replaced a directory' >&2
+  exit 1
+fi
+compgen -G "$work/occupied.index.tmp.*" >/dev/null && {
+  echo 'failed publication leaked a temporary file' >&2
+  exit 1
+}
+test -d "$work/occupied"

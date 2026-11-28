@@ -1,0 +1,46 @@
+From 859d26d5e561b452910c4d3eefafb56376bffb4c Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:37:42 +0000
+Subject: [PATCH] Publish metadata indexes without opening stale temporary
+ files
+
+---
+ snix/cli/store/src/main.rs | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index bcabdee65..aa8541a4e 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -1042,15 +1042,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+ /// complete new one, never a half-written index.
+ #[cfg(any(feature = "fuse", feature = "virtiofs"))]
+ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+-    use std::io::Write;
++    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+ 
+     let tmp = path.with_extension(format!("index.tmp.{}", std::process::id()));
+-    {
+-        let mut file = std::fs::File::create(&tmp)?;
++    let mut file = std::fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(&tmp)?;
++    let result = (|| {
+         file.write_all(bytes)?;
+         file.sync_all()?;
++        drop(file);
++        std::fs::rename(&tmp, path)
++    })();
++    if result.is_err() {
++        let _ = std::fs::remove_file(&tmp);
+     }
+-    std::fs::rename(&tmp, path)
++    result
+ }
+ 
+ #[cfg(any(feature = "fuse", feature = "virtiofs"))]
+-- 
+2.54.0
+
