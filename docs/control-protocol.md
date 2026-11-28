@@ -267,3 +267,9 @@ Pass a second argument, the built crosvm executable, to also exercise its
 the crosvm client module compiled in a standalone harness and negotiated v1
 with the real Snix process. The full Linux crosvm CLI still needs a build
 and run on the target platform.
+
+A metadata index must be a regular file. Snix rejects named pipes without
+waiting for a writer and checks the file can be represented as a Rust slice
+before mapping it. Index files must remain immutable for the entire mapping
+lifetime: never truncate or edit a live inode in place. The regular-file
+check does not enforce immutability against another host process.
