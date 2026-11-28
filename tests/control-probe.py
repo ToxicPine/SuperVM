@@ -21,12 +21,15 @@ def receive(stream):
     return json.loads(stream.read(size))
 
 
-def exercise(binary, allowed_uid, authorized, crosvm=None):
+def exercise(binary, allowed_uid, authorized, crosvm=None, registry=None, expected="endpoint_failed"):
     with tempfile.TemporaryDirectory(prefix="svm-ctl-", dir="/tmp") as work:
         path = str(Path(work) / "control.sock")
-        proc = subprocess.Popen(
-            [binary, "--control-probe-socket", path, "--control-probe-uid", str(allowed_uid)]
-        )
+        args = [binary, "--control-probe-socket", path, "--control-probe-uid", str(allowed_uid)]
+        if registry is not None:
+            config = Path(work) / "registry.json"
+            config.write_text(json.dumps(registry))
+            args += ["--control-probe-registry", str(config)]
+        proc = subprocess.Popen(args)
         try:
             deadline = time.monotonic() + 5
             with socket.socket(socket.AF_UNIX) as connection:
@@ -47,7 +50,7 @@ def exercise(binary, allowed_uid, authorized, crosvm=None):
                     send(connection, op="hello", version=1)
                     assert receive(stream) == {"op": "hello", "version": 1}
                     send(connection, op="register", manifest_id="test", cid=3, instance_id="test")
-                    assert receive(stream) == {"op": "error", "code": "endpoint_failed"}
+                    assert receive(stream) == {"op": "error", "code": expected}
                     assert stream.read(1) == b"", "failed registration left connection open"
                     if crosvm:
                         subprocess.run(
@@ -67,4 +70,18 @@ def exercise(binary, allowed_uid, authorized, crosvm=None):
 if __name__ == "__main__":
     exercise(sys.argv[1], os.getuid(), authorized=True, crosvm=next(iter(sys.argv[2:]), None))
     exercise(sys.argv[1], os.getuid() ^ 1, authorized=False)
+    uid = os.getuid()
+    manifest = {
+        "version": 1, "launcher_uid": uid, "vm_id": "fixture",
+        "trust_domain": "builds", "sharing_policy": "default", "dax_mode": "never",
+        "roots": ["/nix/store/00000000000000000000000000000000-system"],
+        "kernel_artifact": "kernel-v1",
+    }
+    def registry(**override):
+        return [{"id": "test", "manifest": manifest | override}]
+    exercise(sys.argv[1], uid, authorized=True, registry=[], expected="unknown_artifact")
+    exercise(sys.argv[1], uid, authorized=True, registry=registry())
+    exercise(sys.argv[1], uid, authorized=True, registry=registry(launcher_uid=uid ^ 1),
+             expected="unknown_artifact")
+    exercise(sys.argv[1], uid, authorized=True, registry=registry(roots=[]), expected="denied")
     print("PASS: live control hello, fail-closed registration, and wrong-UID disconnect")

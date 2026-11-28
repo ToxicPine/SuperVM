@@ -372,3 +372,12 @@ misses and scans published entries on each miss. It does not evict,
 account for staging leftovers or disk block overhead, or constrain
 writers that ignore the cap. Use a filesystem quota as well where a hard
 physical disk limit is required. Native throughput remains unmeasured.
+
+Pass `--control-probe-registry PATH` to exercise manifest admission over
+an authenticated socket. The host-provisioned file is a JSON array of
+`{"id":"prepared","manifest":{...}}` entries using the manifest v1 fields
+above. It is loaded once before binding, with a 1 MiB limit and unique
+nonempty IDs. With a registry, unknown or other-UID manifests return
+`unknown_artifact`, invalid admission returns `denied`, and admitted
+manifests still return `endpoint_failed`. The probe allocates no leases
+and does not start guest-facing endpoints.
