@@ -107,3 +107,12 @@ vCPU-stop transition. An invalid report terminates that VM; staging
 words precludes falling back to the old signal. The existing kernel
 still uses the old signal until its reporting patch is updated. This
 device has not yet been compiled or exercised on Linux.
+
+The x86 guest kernel patch now emits report v1 after initialization.
+It derives core text pages from live linker symbols, excludes pages
+containing static-call trampolines, and translates the selected ranges
+with the kernel image's runtime physical mapping. The artifact still
+defines private candidate slots for the current launcher. The guest
+does not retry the legacy signal. Patch syntax and x86_64 kernel
+derivation evaluation passed; Linux compilation and native boot
+remain unverified.

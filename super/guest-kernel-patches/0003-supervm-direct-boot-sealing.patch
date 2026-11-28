@@ -10,8 +10,8 @@ excludes. Enable the handshake with the supervm_seal boot parameter.
 ---
  arch/x86/Kconfig              | 14 +++++++++--
  arch/x86/kernel/alternative.c |  5 +++-
- init/main.c                   | 47 +++++++++++++++++++++++++++++++++++
- 3 files changed, 63 insertions(+), 3 deletions(-)
+ init/main.c                   | 78 +
+ 3 files changed, 94 insertions(+), 3 deletions(-)
 
 diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
 index f3f7cb0..6eae0fb 100644
@@ -78,11 +78,14 @@ diff --git a/init/main.c b/init/main.c
 index 96f93bb..3c60c5a 100644
 --- a/init/main.c
 +++ b/init/main.c
-@@ -1553,6 +1553,52 @@ static int __init set_debug_rodata(char *str)
+@@ -1553,6 +1553,83 @@ static int __init set_debug_rodata(char *str)
  early_param("rodata", set_debug_rodata);
  #endif
  
 +#ifdef CONFIG_SUPERVM_BOOT_SEAL
++#include <asm/sections.h>
++#include <asm/page.h>
++
 +#if defined(CONFIG_JUMP_LABEL) || defined(CONFIG_HAVE_STATIC_CALL_INLINE) || \
 +    defined(CONFIG_FTRACE) || defined(CONFIG_KPROBES) || defined(CONFIG_BPF_JIT) || \
 +    defined(CONFIG_KGDB) || defined(CONFIG_CALL_THUNKS)
@@ -92,10 +95,13 @@ index 96f93bb..3c60c5a 100644
 +enum {
 +	SUPERVM_SEAL_PORT = 0x5050,
 +	SUPERVM_SEAL_READY = 0x53564d01,
-+	SUPERVM_SEAL_REQUEST = 0x5345414c,
++	SUPERVM_SEAL_REPORT = 0x5054,
++	SUPERVM_SEAL_REQUEST = 0x53564d11,
 +	SUPERVM_SEAL_DONE = 0x53564d02,
 +	SUPERVM_SEAL_PENDING = 0x53564d03,
 +};
++
++extern char __static_call_text_start[], __static_call_text_end[];
 +
 +static bool supervm_seal_requested __ro_after_init;
 +
@@ -106,12 +112,37 @@ index 96f93bb..3c60c5a 100644
 +}
 +__setup("supervm_seal", supervm_seal_setup);
 +
++static void supervm_report_range(unsigned long first, unsigned long last)
++{
++	u64 addr = __pa_symbol(first);
++	u64 length = last - first;
++
++	outl(lower_32_bits(addr), SUPERVM_SEAL_REPORT);
++	outl(upper_32_bits(addr), SUPERVM_SEAL_REPORT);
++	outl(lower_32_bits(length), SUPERVM_SEAL_REPORT);
++	outl(upper_32_bits(length), SUPERVM_SEAL_REPORT);
++}
++
 +static void supervm_seal_boot_memory(void)
 +{
++	unsigned long start = PAGE_ALIGN((unsigned long)_text);
++	unsigned long end = (unsigned long)_etext & PAGE_MASK;
++	unsigned long left = min(end, (unsigned long)__static_call_text_start & PAGE_MASK);
++	unsigned long right = max(start, PAGE_ALIGN((unsigned long)__static_call_text_end));
++	u32 count = (start < left) + (right < end);
++
 +	if (!supervm_seal_requested)
 +		return;
 +	if (inl(SUPERVM_SEAL_PORT) != SUPERVM_SEAL_READY)
 +		panic("SuperVM boot memory sealing protocol unavailable");
++	if (!count)
++		panic("SuperVM has no immutable text pages to seal");
++	outl(1, SUPERVM_SEAL_REPORT);
++	outl(count, SUPERVM_SEAL_REPORT);
++	if (start < left)
++		supervm_report_range(start, left);
++	if (right < end)
++		supervm_report_range(right, end);
 +	outl(SUPERVM_SEAL_REQUEST, SUPERVM_SEAL_PORT);
 +	for (;;) {
 +		u32 status = inl(SUPERVM_SEAL_PORT);
@@ -131,7 +162,7 @@ index 96f93bb..3c60c5a 100644
  static void mark_readonly(void)
  {
  	if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) && rodata_enabled) {
-@@ -1607,6 +1653,7 @@ static int __ref kernel_init(void *unused)
+@@ -1607,6 +1684,7 @@ static int __ref kernel_init(void *unused)
  	 * to finalize PTI.
  	 */
  	pti_finalize();
