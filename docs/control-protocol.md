@@ -386,3 +386,9 @@ The control listener refuses to overwrite an existing socket path. On
 orderly shutdown it removes its own bound path if it still names the
 same socket inode. This relies on the operator-owned directory; it is not
 a substitute for directory permissions or cleanup after SIGKILL.
+
+Registry IDs and registration manifest/instance IDs are opaque ASCII
+identifiers of up to 128 bytes. Start with a letter or digit; subsequent
+characters may also include dots, dashes, and underscores. The wire parser
+rejects reserved CIDs 0–2 and 4294967295 before admission. These checks do
+not allocate a CID or authenticate an instance by themselves.
