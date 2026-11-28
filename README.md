@@ -181,7 +181,8 @@ credentials.
 To smoke-test Snix preparation without crosvm, put the patched `snix` and
 `nix` on PATH and run
 `bash tests/direct-sandbox-store.sh "$(readlink -f ./boot-artifacts/system)"`
-on Linux. The test starts a private temporary Snix store, ingests the realized
-closure via Nix's native path-info JSON, builds a metadata index, and cleans
-up. The administrative socket is not a guest endpoint. This helper tests
-only ingestion and index creation, not VM integration.
+on Linux. The test ingests the realized closure via Nix's native path-info
+JSON, builds an index, and starts a closure-scoped virtio-fs socket using
+Snix's direct local services. It does not start a gRPC daemon or a VM.
+Local database operations are sequential in this test; it does not
+exercise concurrent ingestion, DAX, or a frontend connection.
