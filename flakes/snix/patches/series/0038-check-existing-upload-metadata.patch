@@ -1,0 +1,74 @@
+From 1638bbe7c1f37de7bc3f617779223010e812a19b Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 22:18:53 +0000
+Subject: [PATCH] Reject conflicting metadata at an existing store digest
+
+---
+ snix/cli/store/src/main.rs           |  8 +++-----
+ snix/cli/store/src/upload_closure.rs | 24 +++++++++++++++++++++++-
+ 2 files changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index 64d907e08..d6763d585 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -668,11 +668,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                             store_path, path_metadata
+                         ) = path_metadata::parse_one(line?.as_bytes())?;
+ 
+-                        if path_info_service
+-                            .has(*store_path.digest())
+-                            .await
+-                            .map_err(std::io::Error::other)?
+-                        {
++                        if upload_closure::already_imported(
++                            &path_info_service, &store_path, &path_metadata,
++                        ).await? {
+                             debug!(path_info.store_path = %store_path, "skipped, already exists");
+                             return Ok::<_, std::io::Error>(None);
+                         }
+diff --git a/snix/cli/store/src/upload_closure.rs b/snix/cli/store/src/upload_closure.rs
+index a00ad7170..25a935d0c 100644
+--- a/snix/cli/store/src/upload_closure.rs
++++ b/snix/cli/store/src/upload_closure.rs
+@@ -46,6 +46,28 @@ fn repeated_graph_digest_is_rejected() {
+     assert!(validate_unique_paths([&path, &alias]).is_err());
+ }
+ 
++/// Treat a digest hit as already imported only if it describes this exact path.
++pub async fn already_imported(
++    service: &impl PathInfoService,
++    path: &StorePath,
++    metadata: &PathMetadata,
++) -> std::io::Result<bool> {
++    let Some(info) = service.get(*path.digest()).await.map_err(std::io::Error::other)? else {
++        return Ok(false);
++    };
++    if info.store_path.name() != path.name()
++        || info.nar_size != metadata.nar_size
++        || info.nar_sha256 != metadata.nar_sha256
++        || !info.references.iter().collect::<HashSet<_>>().eq(&metadata.references.iter().collect())
++    {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::InvalidData,
++            format!("stored path metadata conflicts with upload: {path}"),
++        ));
++    }
++    Ok(true)
++}
++
+ /// Takes a closure of store path metadata (keyed by StorePath),
+ /// and uploads it to the passed services.
+ ///
+@@ -90,7 +112,7 @@ where
+     for (store_path, path_metadata) in &reference_graph {
+         // Check if the PathInfo already exists. If it does, we don't need to do any work,
+         // so add an empty metadata task for other tasks to depend on.
+-        if path_info_service.has(*store_path.digest()).await? {
++        if already_imported(&path_info_service, store_path, path_metadata).await? {
+             dag.insert(
+                 DagKey::PathInfo { store_path },
+                 [].into(), // we transitively assume this also means all children exist.
+-- 
+2.54.0
+
