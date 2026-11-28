@@ -140,3 +140,8 @@ It requires a private RAM map and is mutually exclusive with
 `--private-ram-mergeable`, which opts the selected slots into KSM after
 protection. Both modes require the same guest report; the guest cannot
 choose KSM policy.
+
+For `--private-ram-seal`, pass `-v expect_ksm=0` to the smaps checker.
+It then requires read-only selected VMAs with neither mergeable flags
+nor KSM accounting. Both checker modes require Size, KSM and VmFlags
+fields for every private VMA so incomplete snapshots cannot pass.

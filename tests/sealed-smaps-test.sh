@@ -33,3 +33,17 @@ if subset 0 mr | awk -f "$checker"; then
   echo "incorrectly accepted unexpected writable footprint" >&2
   exit 1
 fi
+
+sample r--p 0 mr | awk -v expect_ksm=0 -v expected_sealed_kib=4 -f "$checker"
+for case_id in eligible merged missing_accounting; do
+  case $case_id in
+    eligible) sample r--p 0 mg ;;
+    merged) sample r--p 4 mr ;;
+    missing_accounting) sample r--p 0 mr | sed '/^KSM:/d' ;;
+  esac | {
+    if awk -v expect_ksm=0 -f "$checker"; then
+      echo "incorrectly accepted seal-only case: $case_id" >&2
+      exit 1
+    fi
+  }
+done
