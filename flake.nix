@@ -65,6 +65,8 @@
           inherit (snix.packages.${system}) snix;
 
           supervm = supervmLauncherFor system;
+          guest-boot-artifacts = self.lib.supervm.mkBootArtifacts { inherit system; };
+
 
           # Imported rather than callPackage'd: callPackage would replace the
           # kernel's own `.override` with its own, and NixOS overrides kernels

@@ -10,6 +10,8 @@ nix eval --impure --expr '
     apps = f.apps.x86_64-linux;
     pkgs = f.packages.x86_64-linux;
   in
+    assert pkgs.guest-boot-artifacts.drvPath == (f.lib.supervm.mkBootArtifacts { system = "x86_64-linux"; }).drvPath;
+
     assert apps.vmm.type == "app";
     assert apps.snix.type == "app";
     assert apps.vmm.program == "${pkgs.crosvm-super}/bin/crosvm";

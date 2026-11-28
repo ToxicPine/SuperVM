@@ -159,6 +159,11 @@ host before enabling them, especially when starting several guests together.
 
 ### Build boot artifacts without a launcher
 
+On x86_64 Linux, build the default guest bundle with
+`nix build .#guest-boot-artifacts --out-link boot-artifacts`. This builds
+boot inputs only; it does not prepare a state image or start any services.
+
+
 `lib.supervm.mkBootArtifacts { profile = { flakeRef = "..."; attribute = "..."; }; }`
 builds a guest bundle with `system`, `kernel`, `base-initrd`, and a versioned
 `boot.json` descriptor. Drop `profile` for the default guest. On x86_64 the
