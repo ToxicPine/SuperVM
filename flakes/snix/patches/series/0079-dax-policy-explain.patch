@@ -1,0 +1,130 @@
+From 8a89957f76f2974ba1a3cc4e56705a62fc050363 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sat, 28 Nov 2026 23:47:51 +0000
+Subject: [PATCH] Expose the worker DAX policy decision as an offline CLI query
+
+---
+ snix/cli/store/src/dax_policy.rs | 22 ++++++++++++
+ snix/cli/store/src/main.rs       | 59 ++++++++++++++++++++++++--------
+ 2 files changed, 66 insertions(+), 15 deletions(-)
+
+diff --git a/snix/cli/store/src/dax_policy.rs b/snix/cli/store/src/dax_policy.rs
+index 3a1e682eb..38cd8aad1 100644
+--- a/snix/cli/store/src/dax_policy.rs
++++ b/snix/cli/store/src/dax_policy.rs
+@@ -16,6 +16,28 @@ struct PolicyDocument {
+     deny: Vec<String>,
+ }
+ 
++/// Resolve the same immutable policy for inspection and serving.
++pub fn load(
++    path: Option<&std::path::Path>,
++    allow: Vec<B3Digest>,
++    deny: Vec<B3Digest>,
++) -> io::Result<DigestPolicy> {
++    let mut policy = if let Some(path) = path {
++        if !std::fs::metadata(path)?.is_file() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "DAX policy must be a regular file",
++            ));
++        }
++        read_policy(std::fs::File::open(path)?)?
++    } else {
++        DigestPolicy::default()
++    };
++    policy.allow.extend(allow);
++    policy.deny.extend(deny);
++    Ok(policy)
++}
++
+ pub fn read_policy(source: impl Read) -> io::Result<DigestPolicy> {
+     let mut data = Vec::new();
+     source.take(MAX_POLICY_BYTES + 1).read_to_end(&mut data)?;
+diff --git a/snix/cli/store/src/main.rs b/snix/cli/store/src/main.rs
+index d15808628..bf66265fe 100644
+--- a/snix/cli/store/src/main.rs
++++ b/snix/cli/store/src/main.rs
+@@ -219,6 +219,22 @@ enum Command {
+         #[arg(long, default_value_t = 1 << 30, value_name = "BYTES")]
+         dax_window_size: u64,
+     },
++    /// Explain DAX eligibility for a digest without opening a store or mapping files.
++    #[cfg(any(feature = "fuse", feature = "virtiofs"))]
++    DaxPolicyExplain {
++        digest: snix_castore::B3Digest,
++        #[arg(long)]
++        dax_policy_file: Option<PathBuf>,
++        #[arg(long)]
++        dax_allow_digest: Vec<snix_castore::B3Digest>,
++        #[arg(long)]
++        dax_deny_digest: Vec<snix_castore::B3Digest>,
++        /// Evaluate as if an in-NAR declaration marked the file.
++        #[arg(long)]
++        marked: bool,
++        #[arg(long)]
++        dax_allow_unmarked: bool,
++    },
+     /// Inspect or empty an offline DAX backing cache, without touching the store.
+     #[cfg(any(feature = "fuse", feature = "virtiofs"))]
+     DaxCachePrune {
+@@ -788,6 +804,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             tokio::task::spawn_blocking(move || fuse_daemon.wait()).await?
+         }
+         #[cfg(any(feature = "fuse", feature = "virtiofs"))]
++        Command::DaxPolicyExplain {
++            digest,
++            dax_policy_file,
++            dax_allow_digest,
++            dax_deny_digest,
++            marked,
++            dax_allow_unmarked,
++        } => {
++            use std::io::Write as _;
++
++            let policy = snix_cli_store::dax_policy::load(
++                dax_policy_file.as_deref(),
++                dax_allow_digest,
++                dax_deny_digest,
++            )?;
++            let decision = policy.decide(&digest, marked, dax_allow_unmarked);
++            writeln!(
++                &mut stdout_writer,
++                "eligible={} reason={decision:?}",
++                decision.permits()
++            )?;
++        }
++        #[cfg(any(feature = "fuse", feature = "virtiofs"))]
+         Command::DaxCachePrune {
+             directory,
+             all_vms_stopped,
+@@ -886,21 +925,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             if let Some(dax_cache) = dax_cache {
+                 fs = fs.with_dax_cache(dax_cache);
+             }
+-            let mut policy = if let Some(path) = dax_policy_file {
+-                if !std::fs::metadata(&path)?.is_file() {
+-                    return Err(std::io::Error::new(
+-                        std::io::ErrorKind::InvalidData,
+-                        "DAX policy must be a regular file",
+-                    )
+-                    .into());
+-                }
+-                snix_cli_store::dax_policy::read_policy(std::fs::File::open(path)?)?
+-            } else {
+-                snix_castore::fs::dax::DigestPolicy::default()
+-            };
+-            policy.allow.extend(dax_allow_digest);
+-            policy.deny.extend(dax_deny_digest);
+-            fs = fs.with_dax_digest_policy(policy);
++            fs = fs.with_dax_digest_policy(snix_cli_store::dax_policy::load(
++                dax_policy_file.as_deref(),
++                dax_allow_digest,
++                dax_deny_digest,
++            )?);
+             if dax_allow_unmarked {
+                 fs = fs.allow_unmarked_dax();
+             }
+-- 
+2.54.0
+

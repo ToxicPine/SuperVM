@@ -339,3 +339,9 @@ unknown fields, unsupported versions, invalid digests, or input above
 64 KiB. Denials still win across file and CLI. Keep the file and its
 parent directory under host operator control; use a new worker to change
 policy, not an in-place update to a running session.
+
+Use `snix store dax-policy-explain DIGEST --dax-policy-file PATH` to
+evaluate the same configuration offline. Pass `--marked` to model an
+in-NAR hint; add the same digest or whole-store flags as the worker.
+The answer is conditional on those inputs: it does not look up the
+file, verify a declaration, authorize an inode, or attempt a mapping.

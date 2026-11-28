@@ -24,6 +24,8 @@ python3 tests/control-probe.py "$store/libexec/snix-nix-daemon" "$vmm/bin/crosvm
 SNIX_STORE="$store/libexec/snix-store" bash tests/upload-nar-verification.sh
 SNIX_STORE="$store/libexec/snix-store" bash tests/upload-signature-policy.sh
 SNIX_STORE="$store/libexec/snix-store" bash tests/offline-index.sh
+SNIX_STORE="$store/libexec/snix-store" bash tests/dax-policy.sh
+
 
 PATH="$store/bin:$PATH" bash tests/dax-cache-prune.sh
 work=$(mktemp -d)
