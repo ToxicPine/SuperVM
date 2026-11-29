@@ -1,0 +1,84 @@
+{
+  "nodes": {
+    "crosvm-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795671334,
+        "narHash": "sha256-NJlDoutLGhMDTrLNEgFkAO38GOjU1EBpoogr6cMpRL4=",
+        "ref": "main",
+        "rev": "4cfcb4055c6227cfbe57d7002858de58524ba02f",
+        "revCount": 12236,
+        "submodules": true,
+        "type": "git",
+        "url": "https://chromium.googlesource.com/crosvm/crosvm"
+      },
+      "original": {
+        "ref": "main",
+        "rev": "4cfcb4055c6227cfbe57d7002858de58524ba02f",
+        "submodules": true,
+        "type": "git",
+        "url": "https://chromium.googlesource.com/crosvm/crosvm"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1785090369,
+        "narHash": "sha256-m0pDuRJG7EDo9ri+4Ksu83VsI+PlxNC9lNBfydejce4=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "624af665418d3c65d544145b4d34ad696439570e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": [
+          "supervm",
+          "nixpkgs"
+        ],
+        "supervm": "supervm"
+      }
+    },
+    "snix-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795892003,
+        "narHash": "sha256-Li3CTDBZX9bRKKrHLaOk5IrcirCl84to9aIUJC+6pNk=",
+        "ref": "refs/heads/canon",
+        "rev": "1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92",
+        "revCount": 22935,
+        "type": "git",
+        "url": "https://git.snix.dev/snix/snix.git"
+      },
+      "original": {
+        "rev": "1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92",
+        "type": "git",
+        "url": "https://git.snix.dev/snix/snix.git"
+      }
+    },
+    "supervm": {
+      "inputs": {
+        "crosvm-src": "crosvm-src",
+        "nixpkgs": "nixpkgs",
+        "snix-src": "snix-src"
+      },
+      "locked": {
+        "path": "..",
+        "type": "path"
+      },
+      "original": {
+        "path": "..",
+        "type": "path"
+      },
+      "parent": []
+    }
+  },
+  "root": "root",
+  "version": 7
+}

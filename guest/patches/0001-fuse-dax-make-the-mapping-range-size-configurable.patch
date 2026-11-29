@@ -8,7 +8,7 @@ ranges use PTE mappings through the existing PMD fallback.
 Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
 ---
 diff --git a/fs/fuse/Kconfig b/fs/fuse/Kconfig
-index 3a4ae63..9a8ae15 100644
+index 3a4ae63..249366d 100644
 --- a/fs/fuse/Kconfig
 +++ b/fs/fuse/Kconfig
 @@ -54,6 +54,28 @@ config FUSE_DAX
@@ -26,9 +26,9 @@ index 3a4ae63..9a8ae15 100644
 +	  small it is, so with the 2 MiB default a window has to be many times
 +	  larger than the data mapped through it once many small files are
 +	  in use. A smaller range lets the same working set fit in a smaller
-+	  window; the window itself costs a struct page per 4 KiB of guest
-+	  RAM whether or not it is used, so this trades that fixed cost
-+	  against more mapping requests for large files.
++	  window; the window itself costs a struct page per 4 KiB whether or
++	  not it is used, so this trades that fixed cost against more mapping
++	  requests for large files.
 +
 +	  Ranges of at least 2 MiB (21) let the guest map files with huge
 +	  pages when the window is suitably aligned; smaller ranges use

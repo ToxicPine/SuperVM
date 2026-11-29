@@ -446,14 +446,14 @@ index 5363ef2f4..fcdf2cefd 100644
  }
  
 diff --git a/vm_control/src/lib.rs b/vm_control/src/lib.rs
-index 56659e675..4f21d9bec 100644
+index 56659e675..b2d75388d 100644
 --- a/vm_control/src/lib.rs
 +++ b/vm_control/src/lib.rs
 @@ -415,6 +415,8 @@ pub enum SnapshotCommand {
  /// Commands for actions on devices and the devices control thread.
  #[derive(Serialize, Deserialize, Debug)]
  pub enum DeviceControlCommand {
-+    /// Start virtio queues held until the guest-reported boot seal.
++    // Start virtio queues held until the guest-reported boot seal.
 +    ActivateBootDevices,
      SleepDevices,
      WakeDevices,
@@ -530,7 +530,7 @@ index 56659e675..4f21d9bec 100644
                  if current_mode != VmRunMode::Suspending {
                      kick_vcpus(VcpuControl::RunState(saved_run_mode));
                      bail!("vCPUs failed to all suspend. Kicking back all vCPUs to their previous state: {saved_run_mode}");
-@@ -2152,6 +2175,43 @@ impl VmRequest {
+@@ -2152,6 +2175,40 @@ impl VmRequest {
                      VmResponse::Err(SysError::new(ENOTSUP))
                  }
              }
@@ -541,12 +541,9 @@ index 56659e675..4f21d9bec 100644
 +                    std::process::exit(1);
 +                };
 +                let deadline = Instant::now() + std::time::Duration::from_secs(5);
-+                let guard = VcpuSuspendGuard::new_with_deadline(
-+                    &kick_vcpus,
-+                    vcpu_size,
-+                    Some(deadline),
-+                )
-+                .unwrap_or_else(|e| fatal(e.context("stop vCPUs")));
++                let guard =
++                    VcpuSuspendGuard::new_with_deadline(&kick_vcpus, vcpu_size, Some(deadline))
++                        .unwrap_or_else(|e| fatal(e.context("stop vCPUs")));
 +                // PCI queues have been held inactive since creation.
 +                // No worker has received the original memory table.
 +                if let Err(e) = vm.seal_reported_boot_memory(ranges, *enable_ksm) {
@@ -574,7 +571,7 @@ index 56659e675..4f21d9bec 100644
              VmRequest::SuspendVcpus => {
                  if !force_s2idle {
                      kick_vcpus(VcpuControl::RunState(VmRunMode::Suspending));
-@@ -3090,6 +3150,20 @@ mod tests {
+@@ -3090,6 +3147,20 @@ mod tests {
  
      use super::*;
  

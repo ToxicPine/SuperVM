@@ -1,0 +1,27 @@
+[package]
+name = "snix-supervm-fs"
+edition = "2024"
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
+libc.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+snix-castore = { path = "../castore", features = ["fs"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+fuse-backend-rs.workspace = true
+snix-castore = { path = "../castore", features = ["mocks"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tonic.workspace = true
+
+[features]
+virtiofs = ["snix-castore/virtiofs"]

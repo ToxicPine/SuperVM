@@ -1,30 +1,5 @@
-Subject: [PATCH] Resolve guest closure views and serve the authorized read-only Nix protocol
+Subject: [PATCH] Resolve closure views and serve a read-only Nix protocol over any store view
 
-diff --git a/snix/build/src/buildservice/bwrap.rs b/snix/build/src/buildservice/bwrap.rs
-index 02411cfd1..6b05dac2e 100644
---- a/snix/build/src/buildservice/bwrap.rs
-+++ b/snix/build/src/buildservice/bwrap.rs
-@@ -118,6 +118,8 @@ where
-                         list_root: true,
-                         uid_gid_override: None,
-                         show_xattr: false,
-+                        // Build inputs describe themselves in the castore model alone.
-+                        fsmeta_path: None,
-                     },
-                     tokio::runtime::Handle::current(),
-                 );
-diff --git a/snix/build/src/buildservice/oci.rs b/snix/build/src/buildservice/oci.rs
-index fab0ce9d5..ae1dceca8 100644
---- a/snix/build/src/buildservice/oci.rs
-+++ b/snix/build/src/buildservice/oci.rs
-@@ -93,6 +93,7 @@ where
-                     list_root: true,
-                     uid_gid_override: None,
-                     show_xattr: false,
-+                    fsmeta_path: None,
-                 },
-                 tokio::runtime::Handle::current(),
-             );
 diff --git a/snix/nix-compat/src/nix_daemon/handler.rs b/snix/nix-compat/src/nix_daemon/handler.rs
 index 5dbb4b53b..2c3b79c85 100644
 --- a/snix/nix-compat/src/nix_daemon/handler.rs
@@ -74,24 +49,26 @@ index d3e2da014..c4754148d 100644
          let blob_engine = self.build_scheduler.blob_engine.clone();
 diff --git a/snix/nix-daemon/src/read_only.rs b/snix/nix-daemon/src/read_only.rs
 new file mode 100644
-index 000000000..d8999f18c
+index 000000000..5bedb74b1
 --- /dev/null
 +++ b/snix/nix-daemon/src/read_only.rs
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,150 @@
 +use super::*;
-+use snix_store::pathinfoservice::ClosureSnapshot;
 +use std::io::ErrorKind;
 +
-+/// Nix protocol operations for a session's immutable lower store.
++/// Nix protocol queries against a store view that clients cannot change.
++///
++/// The view is whatever `paths` answers for: a whole store, or a snapshot of
++/// one closure. Nothing here widens or narrows it.
 +pub struct ReadOnlyDaemon {
-+    paths: Arc<ClosureSnapshot>,
++    paths: Arc<dyn PathInfoService>,
 +    blobs: Arc<dyn BlobEngine>,
 +    directories: Arc<dyn DirectoryService>,
 +}
 +
 +impl ReadOnlyDaemon {
 +    pub fn new(
-+        paths: Arc<ClosureSnapshot>,
++        paths: Arc<dyn PathInfoService>,
 +        blobs: Arc<dyn BlobEngine>,
 +        directories: Arc<dyn DirectoryService>,
 +    ) -> Self {
@@ -110,30 +87,30 @@ index 000000000..d8999f18c
 +            .map_err(Error::other)?
 +            .filter(|info| &info.store_path == path))
 +    }
-+
-+    fn metadata(&self, mut info: PathInfo) -> UnkeyedValidPathInfo {
-+        info.deriver = info.deriver.filter(|path| self.paths.contains(path));
-+        into_unkeyed_path_info(info)
-+    }
 +}
 +
 +fn denied() -> Error {
-+    Error::new(ErrorKind::PermissionDenied, "operation unavailable in read-only store")
++    Error::new(
++        ErrorKind::PermissionDenied,
++        "operation unavailable in read-only store",
++    )
 +}
 +
 +impl NixDaemonIO for ReadOnlyDaemon {
 +    async fn query_path_info(&self, path: &StorePath) -> Result<Option<UnkeyedValidPathInfo>> {
-+        Ok(self.get_path(path).await?.map(|info| self.metadata(info)))
++        Ok(self.get_path(path).await?.map(into_unkeyed_path_info))
 +    }
 +
 +    async fn query_path_from_hash_part(&self, hash: &[u8]) -> Result<Option<UnkeyedValidPathInfo>> {
-+        let digest = hash.try_into().map_err(|_| Error::other("invalid digest length"))?;
++        let digest = hash
++            .try_into()
++            .map_err(|_| Error::other("invalid digest length"))?;
 +        Ok(self
 +            .paths
 +            .get(digest)
 +            .await
 +            .map_err(Error::other)?
-+            .map(|info| self.metadata(info)))
++            .map(into_unkeyed_path_info))
 +    }
 +
 +    async fn nar_from_path(
@@ -144,13 +121,10 @@ index 000000000..d8999f18c
 +            .get_path(path)
 +            .await?
 +            .ok_or_else(|| Error::new(ErrorKind::NotFound, "unknown store path"))?;
-+        let reader = snix_store::nar::Reader::new(
-+            &info.node,
-+            self.blobs.clone(),
-+            self.directories.clone(),
-+        )
-+        .await
-+        .map_err(Error::other)?;
++        let reader =
++            snix_store::nar::Reader::new(&info.node, self.blobs.clone(), self.directories.clone())
++                .await
++                .map_err(Error::other)?;
 +        Ok(Box::new(reader))
 +    }
 +
@@ -168,8 +142,8 @@ index 000000000..d8999f18c
 +    }
 +
 +    async fn add_temp_root(&self, path: &StorePath) -> Result<()> {
-+        // The session already pins the authorized closure for every client.
-+        if self.paths.contains(path) {
++        // Nothing in a read-only view is collected, so a known path is rooted.
++        if self.get_path(path).await?.is_some() {
 +            Ok(())
 +        } else {
 +            Err(denied())
@@ -202,14 +176,17 @@ index 000000000..d8999f18c
 +    }
 +
 +    async fn query_missing(&self, paths: Vec<DerivedPath>) -> Result<QueryMissingResult> {
-+        let unknown = paths
-+            .into_iter()
-+            .filter_map(|request| match request {
-+                DerivedPath::Opaque(path) if self.paths.contains(&path) => None,
-+                DerivedPath::Opaque(path) => Some(path),
-+                DerivedPath::Built { drv_path, .. } => Some(drv_path),
-+            })
-+            .collect();
++        let mut unknown = Vec::new();
++        for request in paths {
++            match request {
++                DerivedPath::Opaque(path) => {
++                    if self.get_path(&path).await?.is_none() {
++                        unknown.push(path);
++                    }
++                }
++                DerivedPath::Built { drv_path, .. } => unknown.push(drv_path),
++            }
++        }
 +        Ok(QueryMissingResult {
 +            will_build: Vec::new(),
 +            will_substitute: Vec::new(),
@@ -251,17 +228,17 @@ index 5d6716a70..d99b4e40c 100644
      }
  
 diff --git a/snix/store/src/pathinfoservice/mod.rs b/snix/store/src/pathinfoservice/mod.rs
-index ede741475..bb10c5bfc 100644
+index ede741475..847c3966d 100644
 --- a/snix/store/src/pathinfoservice/mod.rs
 +++ b/snix/store/src/pathinfoservice/mod.rs
-@@ -4,6 +4,7 @@ mod grpc;
- mod lru;
+@@ -5,6 +5,7 @@ mod lru;
  mod nix_http;
  mod redb;
-+mod snapshot;
  mod signing_wrapper;
++mod snapshot;
  
  #[cfg(test)]
+ mod tests;
 @@ -25,6 +26,7 @@ pub use self::lru::{LruPathInfoService, LruPathInfoServiceConfig};
  pub use self::nix_http::{NixHTTPPathInfoService, NixHTTPPathInfoServiceConfig};
  pub use self::redb::{RedbPathInfoService, RedbPathInfoServiceConfig};
@@ -272,10 +249,10 @@ index ede741475..bb10c5bfc 100644
  mod bigtable;
 diff --git a/snix/store/src/pathinfoservice/snapshot.rs b/snix/store/src/pathinfoservice/snapshot.rs
 new file mode 100644
-index 000000000..97f97b29b
+index 000000000..3582f3897
 --- /dev/null
 +++ b/snix/store/src/pathinfoservice/snapshot.rs
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,288 @@
 +use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 +
 +use futures::stream::{self, BoxStream};
@@ -284,31 +261,75 @@ index 000000000..97f97b29b
 +
 +use super::{Error, PathInfo, PathInfoService};
 +
-+/// An immutable store view resolved from a session's authorized closure roots.
++/// An immutable store view: the reference closure of a set of root paths, as
++/// it was when the view was resolved.
 +pub struct ClosureSnapshot {
 +    paths: Arc<BTreeMap<[u8; 20], PathInfo>>,
 +}
 +
++/// Bounds on one view, so resolving a hostile or corrupt graph ends.
++struct Limits {
++    paths: usize,
++    /// Counted separately from distinct paths: repeated edges still consume
++    /// memory and traversal work.
++    references: usize,
++    deadline: Duration,
++}
++
++impl Limits {
++    const GUEST: Self = Self {
++        paths: 100_000,
++        references: 2_000_000,
++        deadline: Duration::from_secs(25),
++    };
++}
++
 +impl ClosureSnapshot {
-+    /// Resolve the complete reference graph with a bound on distinct paths.
-+    /// Every lookup must match the full store path, including its name.
-+    pub async fn resolve(
++    /// Resolve the closure of `roots`, given as absolute store paths.
++    /// An empty set is not permission to serve the unrestricted store.
++    pub async fn from_guest_roots(
 +        source: &dyn PathInfoService,
-+        roots: impl IntoIterator<Item = StorePath>,
-+        max_paths: usize,
-+    ) -> Result<Self, Error> {
-+        // Bound retained reference entries separately from distinct paths:
-+        // repeated edges still consume memory and traversal work.
-+        const MAX_REFERENCE_ENTRIES: usize = 2_000_000;
-+        Self::resolve_bounded(source, roots, max_paths, MAX_REFERENCE_ENTRIES).await
++        roots: &[String],
++    ) -> Result<Arc<Self>, Error> {
++        if roots.is_empty() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "missing authorized closure roots",
++            )
++            .into());
++        }
++        let roots = roots
++            .iter()
++            .map(|root| StorePath::from_absolute_path(root.as_bytes()))
++            .collect::<Result<Vec<_>, _>>()
++            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
++        Ok(Arc::new(Self::resolve(source, roots, Limits::GUEST).await?))
 +    }
 +
-+    async fn resolve_bounded(
++    async fn resolve(
 +        source: &dyn PathInfoService,
 +        roots: impl IntoIterator<Item = StorePath>,
-+        max_paths: usize,
-+        mut remaining_references: usize,
++        limits: Limits,
 +    ) -> Result<Self, Error> {
++        tokio::time::timeout(limits.deadline, Self::walk(source, roots, &limits))
++            .await
++            .map_err(|_| {
++                io::Error::new(
++                    io::ErrorKind::TimedOut,
++                    "authorized closure resolution timed out",
++                )
++            })?
++    }
++
++    /// Walk the complete reference graph. Every lookup must match the full
++    /// store path, including its name.
++    async fn walk(
++        source: &dyn PathInfoService,
++        roots: impl IntoIterator<Item = StorePath>,
++        limits: &Limits,
++    ) -> Result<Self, Error> {
++        let max_paths = limits.paths;
++        let mut remaining_references = limits.references;
 +        let mut pending = BTreeMap::new();
 +        let mut paths = BTreeMap::<_, PathInfo>::new();
 +
@@ -358,59 +379,25 @@ index 000000000..97f97b29b
 +                enqueue(reference.clone(), &mut pending, &paths, max_paths)?;
 +            }
 +        }
++        // A deriver outside the closure names a path this view does not answer
++        // for. Dropping it here keeps the view the only thing a server consults.
++        let outside: Vec<_> = paths
++            .iter()
++            .filter(|(_, info)| {
++                info.deriver.as_ref().is_some_and(|deriver| {
++                    paths
++                        .get(deriver.digest())
++                        .is_none_or(|known| &known.store_path != deriver)
++                })
++            })
++            .map(|(digest, _)| *digest)
++            .collect();
++        for digest in outside {
++            paths.get_mut(&digest).expect("collected above").deriver = None;
++        }
 +        Ok(Self {
 +            paths: Arc::new(paths),
 +        })
-+    }
-+
-+    /// Resolve one session view within an overall startup deadline.
-+    pub async fn resolve_for_guest(
-+        source: &dyn PathInfoService,
-+        roots: impl IntoIterator<Item = StorePath>,
-+    ) -> Result<Self, Error> {
-+        Self::resolve_with_deadline(source, roots, Duration::from_secs(25)).await
-+    }
-+
-+    /// Resolve an explicit authorized root set for sharing between guest endpoints.
-+    /// An empty set is not permission to serve the unrestricted store.
-+    pub async fn from_guest_roots(
-+        source: &dyn PathInfoService,
-+        roots: &[String],
-+    ) -> Result<Arc<Self>, Error> {
-+        if roots.is_empty() {
-+            return Err(io::Error::new(
-+                io::ErrorKind::InvalidInput,
-+                "missing authorized closure roots",
-+            )
-+            .into());
-+        }
-+        let roots = roots
-+            .iter()
-+            .map(|root| StorePath::from_absolute_path(root.as_bytes()))
-+            .collect::<Result<Vec<_>, _>>()
-+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-+        Ok(Arc::new(Self::resolve_for_guest(source, roots).await?))
-+    }
-+
-+    async fn resolve_with_deadline(
-+        source: &dyn PathInfoService,
-+        roots: impl IntoIterator<Item = StorePath>,
-+        deadline: Duration,
-+    ) -> Result<Self, Error> {
-+        tokio::time::timeout(deadline, Self::resolve(source, roots, 100_000))
-+            .await
-+            .map_err(|_| {
-+                io::Error::new(
-+                    io::ErrorKind::TimedOut,
-+                    "authorized closure resolution timed out",
-+                )
-+            })?
-+    }
-+
-+    pub fn contains(&self, path: &StorePath) -> bool {
-+        self.paths
-+            .get(path.digest())
-+            .is_some_and(|info| &info.store_path == path)
 +    }
 +}
 +
@@ -449,6 +436,14 @@ index 000000000..97f97b29b
 +    use crate::fixtures::PATH_INFO;
 +    use crate::pathinfoservice::MockPathInfoService;
 +
++    fn limits(paths: usize, references: usize) -> Limits {
++        Limits {
++            paths,
++            references,
++            ..Limits::GUEST
++        }
++    }
++
 +    #[tokio::test]
 +    async fn guest_roots_fail_before_backend_access() {
 +        let source = MockPathInfoService::new();
@@ -469,21 +464,30 @@ index 000000000..97f97b29b
 +        let mut info = PATH_INFO.clone();
 +        info.references.clear();
 +        let root = info.store_path.clone();
++        let mut stored = info.clone();
++        stored.deriver = Some(
++            StorePath::from_absolute_path(
++                b"/nix/store/00000000000000000000000000000000-outside.drv",
++            )
++            .unwrap(),
++        );
 +        let mut source = MockPathInfoService::new();
 +        let returned = info.clone();
 +        source
 +            .expect_get()
 +            .withf(move |digest| digest == returned.store_path.digest())
 +            .once()
-+            .returning({
-+                let info = info.clone();
-+                move |_| Ok(Some(info.clone()))
-+            });
++            .returning(move |_| Ok(Some(stored.clone())));
 +
-+        let snapshot = ClosureSnapshot::resolve(&source, [root.clone(), root.clone()], 1)
-+            .await
-+            .unwrap();
-+        assert!(snapshot.contains(&root));
++        let snapshot =
++            ClosureSnapshot::resolve(&source, [root.clone(), root.clone()], limits(1, 0))
++                .await
++                .unwrap();
++        // The stored deriver lies outside the closure, so the view omits it.
++        assert_eq!(
++            snapshot.get(*root.digest()).await.unwrap(),
++            Some(info.clone())
++        );
 +        assert!(snapshot.get([0xff; 20]).await.unwrap().is_none());
 +        assert_eq!(
 +            snapshot.list().try_collect::<Vec<_>>().await.unwrap(),
@@ -491,45 +495,49 @@ index 000000000..97f97b29b
 +        );
 +        assert!(snapshot.put(info).await.is_err());
 +    }
-+}
 +
-+#[tokio::test]
-+async fn references_have_a_separate_snapshot_limit() {
-+    let mut info = crate::fixtures::PATH_INFO.clone();
-+    let root = info.store_path.clone();
-+    let other = StorePath::from_absolute_path(b"/nix/store/00000000000000000000000000000000-other")
-+        .unwrap();
-+    info.references = [root.clone(), other].into_iter().collect();
-+    let mut source = super::MockPathInfoService::new();
-+    source
-+        .expect_get()
-+        .once()
-+        .returning(move |_| Ok(Some(info.clone())));
-+    let result = ClosureSnapshot::resolve_bounded(&source, [root], 10, 1).await;
-+    assert!(matches!(result, Err(err) if err.to_string().contains("reference limit")));
-+}
-+
-+#[tokio::test]
-+async fn stalled_backend_does_not_block_guest_readiness() {
-+    struct Stalled;
-+
-+    #[async_trait]
-+    impl PathInfoService for Stalled {
-+        async fn get(&self, _: [u8; 20]) -> Result<Option<PathInfo>, Error> {
-+            std::future::pending().await
-+        }
-+
-+        async fn put(&self, _: PathInfo) -> Result<PathInfo, Error> {
-+            unreachable!()
-+        }
-+
-+        fn list(&self) -> BoxStream<'static, Result<PathInfo, Error>> {
-+            unreachable!()
-+        }
++    #[tokio::test]
++    async fn references_have_a_separate_snapshot_limit() {
++        let mut info = PATH_INFO.clone();
++        let root = info.store_path.clone();
++        let other =
++            StorePath::from_absolute_path(b"/nix/store/00000000000000000000000000000000-other")
++                .unwrap();
++        info.references = [root.clone(), other].into_iter().collect();
++        let mut source = MockPathInfoService::new();
++        source
++            .expect_get()
++            .once()
++            .returning(move |_| Ok(Some(info.clone())));
++        let result = ClosureSnapshot::resolve(&source, [root], limits(10, 1)).await;
++        assert!(matches!(result, Err(err) if err.to_string().contains("reference limit")));
 +    }
 +
-+    let root = crate::fixtures::PATH_INFO.store_path.clone();
-+    let result =
-+        ClosureSnapshot::resolve_with_deadline(&Stalled, [root], Duration::from_millis(10)).await;
-+    assert!(matches!(result, Err(err) if err.to_string().contains("resolution timed out")));
++    #[tokio::test]
++    async fn stalled_backend_does_not_block_guest_readiness() {
++        struct Stalled;
++
++        #[async_trait]
++        impl PathInfoService for Stalled {
++            async fn get(&self, _: [u8; 20]) -> Result<Option<PathInfo>, Error> {
++                std::future::pending().await
++            }
++
++            async fn put(&self, _: PathInfo) -> Result<PathInfo, Error> {
++                unreachable!()
++            }
++
++            fn list(&self) -> BoxStream<'static, Result<PathInfo, Error>> {
++                unreachable!()
++            }
++        }
++
++        let root = PATH_INFO.store_path.clone();
++        let limits = Limits {
++            deadline: Duration::from_millis(10),
++            ..Limits::GUEST
++        };
++        let result = ClosureSnapshot::resolve(&Stalled, [root], limits).await;
++        assert!(matches!(result, Err(err) if err.to_string().contains("resolution timed out")));
++    }
 +}

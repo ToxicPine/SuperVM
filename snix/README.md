@@ -1,124 +1,123 @@
-# Snix virtio-fs DAX
+# Snix storage and sharing
 
-The root flake packages a pinned Snix with virtio-fs DAX support. It is intended to
-share only selected Nix store files across VMs: marked files are materialized
-by content digest and mapped from one host cache, while unmarked files continue
-through ordinary reads.
-
-The default build uses crosvm's standard vhost-user shared-memory protocol,
-per-inode DAX, and a shared, mmapable metadata index. The source is pinned to
-Snix revision
+`nix build .#snix` produces one `bin/snix` executable for x86_64 or ARM64 Linux,
+from [one recipe](package.nix) and Snix revision
 `1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92`.
 
-## Behavior
+- `snix store` imports closures, runs the store daemon, builds indexes and
+  serves files over virtio-fs.
+- `snix supervm metadata` answers Nix store queries, read-only.
 
-- `--dax-backing-dir DIR` gives `snix store virtiofs` a host-file cache for DAX mappings.
-- Identical blobs use the same cached file, so VMs map the same page-cache
-  pages rather than maintaining per-VM copies.
-- Store paths can declare DAX eligibility and extended attributes in
-  `nix-support/fsmeta`. The host rejects mappings of unmarked files unless
-  the operator selects `dax=always`, which passes `--dax-allow-unmarked`
-  to the store worker.
-- Missing, invalid, unreadable, or oversized metadata is ignored. Unmarked
-  files remain non-DAX.
-- `snix store index PATH` builds an immutable index over the served store.
-  Virtio-fs daemons read the path from `--metadata-index` or
-  `SNIX_METADATA_INDEX` and share its read-only pages through the host page
-  cache.
-- Without a configured cache, mapping requests return `ENOSYS` and guests fall
-  back to normal reads.
-- The cache verifies each new backing file's BLAKE3 digest and declared size
-  before publishing it.
+See the [launch recipe](../README.md#run-it) and
+[interfaces](../docs/architecture.md).
 
-Because `nix-support/fsmeta` is part of the store path, its policy travels with
-the NAR and is covered by the NAR hash and existing signatures.
+## Views
 
-## Package
+`snix store virtiofs` and `snix supervm metadata` each serve one view of the
+store:
 
-The flake exposes one Snix composition: FUSE inode eviction, crosvm's
-`SHMEM_MAP` transport, per-inode DAX, declared attributes, and the shared
-metadata index. There are no non-index or alternate-transport package variants.
+- `--whole-store`: every path, including paths imported later.
+- `--closure-root /nix/store/…`, repeatable: the reference closure of those
+  paths as it was at startup. The roots must already be imported.
 
-```sh
-nix build .#snix
-```
+A closure view limits lookups, inode access, mappings, listings and Nix queries
+alike. Both views refuse a query for a path with the right hash and the wrong
+name.
 
-Run from the repository root on either Linux architecture. Both use the
-same [recipe](package.nix), lockfile, and patch stack. The root flake's
-`overlays.default` also supplies it as `pkgs.snix`.
+One `snix supervm metadata --whole-store` listener serves every whole-store
+guest. It listens on a Unix socket path or `vsock:2:PORT`, never TCP, does not
+identify its callers and refuses every write. A guest confined to a closure
+normally reads its metadata from its boot bundle and needs no listener; see
+[connecting a guest](../docs/architecture.md#connecting-a-guest-to-snix). A
+`--closure-root` listener costs about 3 MiB when idle.
 
-## Checks
+## Choosing files to share
 
-Use `nix build --no-link .#checks.<system>.snix-castore-fs`. On Linux this
-check enables virtio-fs and uses the package's FUSE and vhost ABI patches.
-On Apple Silicon Darwin it only exercises portable filesystem and DAX cache
-logic. Neither runs a VM or validates guest DAX mappings.
-
-## Running
-
-The SuperVM package installs one native executable, `bin/snix`. `snix store`
-(ingestion, indexing, storage services, and Linux virtio-fs) and `snix nix-daemon`
-(the Nix protocol and host control probe) dispatch in-process without
-`SNIX_LIBEXEC_PATH` or an executable wrapper. Running two serving commands
-still starts two processes; this does not unify their service instances or make
-host control registration create endpoints. Unrelated upstream CLI commands
-are not included in this package.
-
-```sh
-snix store virtiofs \
-  --closure-root "$root" \
-  --dax-backing-dir /var/cache/snix/dax \
-  --metadata-index /run/user/1000/supervm-v2/metadata.v1.index \
-  --tag snix \
-  /run/snix-store.sock
-```
-
-`$root` must be an ingested, host-authorized `/nix/store/…` path. The
-virtio-fs command requires at least one closure root and cannot expose the
-whole store by omission.
-
-`SNIX_METADATA_INDEX` supplies the same value without repeating the flag for
-each daemon. Publish a fresh immutable index rather than modifying a file used
-by a running worker.
-
-`--tag` advertises the virtio-fs tag
-that crosvm should mount.
-
-## Declaring per-inode DAX
-
-Each line in `nix-support/fsmeta` has this form:
-
-```text
-name[=base64value] <path, to end of line>
-```
-
-For example:
+A package selects its DAX files in `$out/nix-support/fsmeta`:
 
 ```text
 snix.dax bin/example
 user.example=bWV0YWRhdGE= share/example.data
 ```
 
-`snix.dax` marks a file for DAX. `user.*` entries are served as extended
-attributes; other `snix.*` names are reserved for Snix policy. Blank lines and
-`#` comments are ignored, and an empty path refers to the tree root.
+Each line is `name[=base64value] path`, with the path relative to the package
+root. `user.*` entries set extended attributes; other `snix.*` names are
+reserved. The file is part of the NAR, so the NAR hash and signatures cover it.
+An invalid declaration selects nothing.
 
-See [patches/README.md](patches/README.md) for patch ordering, transport details,
-the metadata design, and the patch-development workflow.
+The guest's mount mode and the worker's options decide which files are mapped:
 
-To inspect a Linux package derivation without a Linux builder, use the
-evaluation-only source-system override from the repository root:
+| Guest mount  | Worker option          | Files mapped                            |
+| ------------ | ---------------------- | --------------------------------------- |
+| `dax=always` | `--dax-allow-unmarked` | Every regular file                      |
+| `dax=inode`  | none                   | Declared files and those policy selects |
+| `dax=never`  | `--no-dax`             | None; all files use ordinary reads      |
+
+Operator policy selects or excludes files by digest, without rebuilding their
+packages: `--dax-allow-digest`, `--dax-deny-digest` and `--dax-policy-file`. A
+denial wins in every mode. `snix store dax-policy-explain` shows the decision
+for one digest.
+
+Writable mappings are rejected. Choosing files and cache domains controls what
+is shared; it does not remove cache side channels from the files that are.
+
+## DAX backing cache
+
+Workers write verified file contents, named by digest, to
+`/dev/shm/supervm-UID/domain-default`. Workers using one cache map the same
+files, which is what shares their pages between guests.
+`--dax-cache-domain NAME` selects a separate cache, and `--dax-backing-dir DIR`
+moves it.
+
+The cache is tmpfs, so it uses RAM or swap, and has no cap by default.
+`--dax-cache-max-bytes` sets one; give every worker in a domain the same value.
+Entries live in four generation directories. New entries, and old ones that are
+requested again, join the newest. Once it holds a quarter of the cap, the oldest
+generation is deleted, so files in use stay and the rest age out.
+
+The cap limits what is kept for sharing, not memory:
+
+- Reaching it never fails a request.
+- Eviction removes a file's name, not its contents. A VMM that mapped the file
+  keeps those pages, and the next guest to want it loads a second copy. A cap
+  below what your guests read therefore costs memory.
+- A file larger than the cap is served alone in the cache, with a warning.
+- A file that cannot be added to the cache is served unshared.
+
+`--dax-max-blob-bytes` keeps larger files out of the cache; under `dax=inode`
+they use ordinary reads. `--dax-window-size` sets the guest's mapping window.
+See [open cache work](../docs/development.md#dax-cache).
+
+To inspect or empty a cache:
 
 ```sh
-nix eval --raw --impure --expr '
-  let
-    f = builtins.getFlake ("path:" + toString ./.);
-    target = "x86_64-linux";
-    build = f.lib.supervm.snixBuild;
-    depot = build.depotForSourceSystem builtins.currentSystem target;
-  in (build.cliFor depot f.inputs.nixpkgs.legacyPackages.${target}).drvPath'
+snix store dax-cache-prune "$cache"                    # count entries
+snix store dax-cache-prune "$cache" --all-vms-stopped  # delete them
 ```
 
-This applies the patches on the evaluation host. The resulting package
-still targets Linux and requires a Linux builder; evaluation does not
-validate the Linux Rust code or runtime behavior.
+Both refuse to run while a worker has the cache open. Stop the VMMs too before
+deleting, because a VMM keeps its mappings after its worker exits. The Snix
+store is not touched.
+
+## Metadata indexes
+
+`snix store index PATH` writes an immutable index of the store's inode metadata.
+Workers given it with `--metadata-index PATH` or `SNIX_METADATA_INDEX` map one
+shared copy instead of each building their own. A worker serving a closure
+exposes only that closure from the index, and serves paths the index lacks from
+the store.
+
+Write a new file for each generation; never edit or truncate one in use. An
+index is limited to 256 MiB.
+
+## Source
+
+- [`cli-supervm/`](cli-supervm/): the executable and the metadata command.
+- [`supervm-fs/`](supervm-fs/): the DAX cache, policy loading and index
+  building.
+- [`patches/`](patches/README.md): the changes to Snix itself, and how to
+  regenerate them.
+
+The root flake checks `snix-castore-fs`, `snix-store-cli` and `snix-supervm-fs`;
+the package build runs the application crate's tests. See
+[tests](../tests/README.md) for end-to-end validation.

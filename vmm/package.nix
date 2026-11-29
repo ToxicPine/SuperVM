@@ -26,6 +26,14 @@ pkgs.crosvm.overrideAttrs (old: {
   cargoBuildFeatures = features;
   cargoCheckNoDefaultFeatures = true;
   cargoCheckFeatures = features;
+  # The root package's tests do not reach the guest memory code the seal
+  # patches change, so name that crate as well.
+  cargoTestFlags = [
+    "--package"
+    "crosvm"
+    "--package"
+    "vm_memory"
+  ];
   patches = (old.patches or [ ]) ++ supervmPatches;
   passthru = (old.passthru or { }) // {
     inherit supervmPatches;

@@ -37,16 +37,15 @@ if [[ -n $expected_dax ]]; then
   fi
 fi
 [[ $system == /nix/store/* && -f "$lower/${system##*/}/init" ]]
-grep -Eq '(^| )supervm.metadata_port=[1-9][0-9]*( |$)' /proc/cmdline
 [[ -S /lower-store/socket ]]
 
-# Use the scoped listener directly, not the guest overlay daemon or cache.
+# Ask the host listener directly, not the guest overlay daemon or its cache.
 nix path-info --store "$remote" "$system"
 alias="${system%%-*}-supervm-smoke-alias"
 if nix path-info --store "$remote" "$alias"; then
-  echo "scope check failed: listener accepted a same-digest alias" >&2
+  echo "listener accepted a same-digest alias" >&2
   exit 1
 fi
-# Ensure the endpoint still answers authorized requests after the denial.
+# The endpoint still answers after the denial.
 nix path-info --store "$remote" "$system"
-printf 'PASS: guest lower store and authenticated metadata read\n'
+printf 'PASS: guest lower store files and metadata\n'

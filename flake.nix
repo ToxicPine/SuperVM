@@ -49,15 +49,7 @@
       };
     in
     {
-      packages = forLinux (
-        system:
-        components.${system}
-        // {
-          guest-boot-artifacts = integration.lib.mkBootArtifacts {
-            configuration = integration.lib.exampleGuestFor system;
-          };
-        }
-      );
+      packages = components;
 
       apps = forLinux (
         system:
@@ -69,10 +61,14 @@
 
       checks = lib.genAttrs (linuxSystems ++ [ "aarch64-darwin" ]) (
         system:
+        let
+          snixChecks = snixBuild.checksFor (snixBuild.depotFor system) nixpkgs.legacyPackages.${system};
+        in
         (components.${system} or { })
         // {
-          snix-castore-fs =
-            (snixBuild.checksFor (snixBuild.depotFor system) nixpkgs.legacyPackages.${system}).castore-fs;
+          snix-castore-fs = snixChecks.castore-fs;
+          snix-store-cli = snixChecks.store-cli;
+          snix-supervm-fs = snixChecks.supervm-fs;
         }
       );
 

@@ -1,91 +1,8 @@
-diff --git a/devices/device_virtio_vsock/src/sys/linux.rs b/devices/device_virtio_vsock/src/sys/linux.rs
-index 214555b59..8f0b6d7df 100644
---- a/devices/device_virtio_vsock/src/sys/linux.rs
-+++ b/devices/device_virtio_vsock/src/sys/linux.rs
-@@ -5,6 +5,7 @@
- use std::path::Path;
- use std::path::PathBuf;
- 
-+use base::{AsRawDescriptor, RawDescriptor};
- use devices::virtio::VirtioDevice;
- use devices::VirtioDeviceArgs;
- use devices::VirtioDeviceModule;
-@@ -49,11 +50,22 @@ impl VsockConfig {
- #[derive(Serialize, Deserialize)]
- pub struct VirtioVsockModule {
-     config: VsockConfig,
-+    #[serde(skip)]
-+    reserved: Option<vhost::Vsock>,
- }
- 
- impl VirtioVsockModule {
-     pub fn new(config: VsockConfig) -> Self {
--        Self { config }
-+        Self { config, reserved: None }
-+    }
-+
-+    pub fn reserve_cid(&mut self) -> anyhow::Result<(u32, RawDescriptor)> {
-+        let cid = u32::try_from(self.config.cid)?;
-+        let handle = crate::vhost::Vsock::open_handle(&self.config)?;
-+        handle.set_cid(cid.into())?;
-+        let fd = handle.as_raw_descriptor();
-+        self.reserved = Some(handle);
-+        Ok((cid, fd))
-     }
- }
- 
-@@ -64,7 +76,10 @@ impl VirtioDeviceModule for VirtioVsockModule {
- 
-     fn create(&self, args: &mut VirtioDeviceArgs<'_>) -> anyhow::Result<Box<dyn VirtioDevice>> {
-         let features = devices::virtio::base_features(args.protection_type);
--        let dev = crate::vhost::Vsock::new(features, &self.config)?;
-+        let dev = match &self.reserved {
-+            Some(handle) => crate::vhost::Vsock::with_handle(features, &self.config, handle.try_clone()?)?,
-+            None => crate::vhost::Vsock::new(features, &self.config)?,
-+        };
-         Ok(Box::new(dev))
-     }
- 
-diff --git a/devices/device_virtio_vsock/src/vhost.rs b/devices/device_virtio_vsock/src/vhost.rs
-index e20692c84..96c6448fe 100644
---- a/devices/device_virtio_vsock/src/vhost.rs
-+++ b/devices/device_virtio_vsock/src/vhost.rs
-@@ -68,8 +68,7 @@ struct VsockSnapshot {
- }
- 
- impl Vsock {
--    /// Create a new virtio-vsock device with the given VM cid.
--    pub fn new(base_features: u64, vsock_config: &VsockConfig) -> anyhow::Result<Vsock> {
-+    pub(crate) fn open_handle(vsock_config: &VsockConfig) -> anyhow::Result<VhostVsockHandle> {
-         let device_file = open_file_or_duplicate(
-             &vsock_config.vhost_device,
-             OpenOptions::new()
-@@ -84,8 +83,19 @@ impl Vsock {
-             )
-         })?;
- 
--        let handle = VhostVsockHandle::new(device_file);
-+        Ok(VhostVsockHandle::new(device_file))
-+    }
-+
-+    /// Create a new virtio-vsock device with the given VM cid.
-+    pub fn new(base_features: u64, vsock_config: &VsockConfig) -> anyhow::Result<Vsock> {
-+        Self::with_handle(base_features, vsock_config, Self::open_handle(vsock_config)?)
-+    }
- 
-+    pub(crate) fn with_handle(
-+        base_features: u64,
-+        vsock_config: &VsockConfig,
-+        handle: VhostVsockHandle,
-+    ) -> anyhow::Result<Vsock> {
-         let avail_features = base_features;
- 
-         let (worker_client_tube, worker_server_tube) = Tube::pair().map_err(Error::CreateTube)?;
 diff --git a/devices/src/bus.rs b/devices/src/bus.rs
-index d6d24beb1..ae9dc2cf5 100644
+index d6d24beb1..60a868f11 100644
 --- a/devices/src/bus.rs
 +++ b/devices/src/bus.rs
-@@ -486,6 +486,17 @@ impl Bus {
+@@ -486,6 +486,18 @@ impl Bus {
          result
      }
  
@@ -93,8 +10,9 @@ index d6d24beb1..ae9dc2cf5 100644
 +        for entry in self.unique_devices() {
 +            if let BusDeviceEntry::OuterSync(device) = entry {
 +                let mut device = device.lock();
-+                device.activate_boot_queues()
-+                    .with_context(|| format!("start deferred queues on {}", device.debug_label()))?;
++                device.activate_boot_queues().with_context(|| {
++                    format!("start deferred queues on {}", device.debug_label())
++                })?;
 +            }
 +        }
 +        Ok(())
@@ -104,10 +22,10 @@ index d6d24beb1..ae9dc2cf5 100644
          for device_entry in self.unique_devices() {
              match device_entry {
 diff --git a/devices/src/lib.rs b/devices/src/lib.rs
-index fbd204df1..5c72fae3e 100644
+index fbd204df1..f7e791d4e 100644
 --- a/devices/src/lib.rs
 +++ b/devices/src/lib.rs
-@@ -325,6 +325,14 @@ async fn handle_command_tube(
+@@ -325,6 +325,16 @@ async fn handle_command_tube(
          match command_tube.next().await {
              Ok(command) => {
                  match command {
@@ -116,7 +34,9 @@ index fbd204df1..5c72fae3e 100644
 +                            Ok(()) => VmResponse::Ok,
 +                            Err(e) => VmResponse::ErrString(format!("{e:#}")),
 +                        };
-+                        command_tube.send(response).await
++                        command_tube
++                            .send(response)
++                            .await
 +                            .context("failed to reply to boot queue activation")?;
 +                    }
                      DeviceControlCommand::SleepDevices => {
@@ -153,19 +73,6 @@ index 7bb2af462..8abbae6bc 100644
      /// Save the device state in an image that can be restored.
      fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
          Err(anyhow!(
-diff --git a/devices/src/virtio/media.rs b/devices/src/virtio/media.rs
-index cd70abd17..c99518208 100644
---- a/devices/src/virtio/media.rs
-+++ b/devices/src/virtio/media.rs
-@@ -258,7 +258,7 @@ impl GuestMemoryMapping {
-                 .context("SG entry mapping length overflow")?;
-             // TODO: find the offset from the region, this assumes a single
-             // region starting at address 0.
--            let fd = mem.offset_region(region_first_page)?;
-+            let fd = mem.backing_descriptor_at_offset(region_first_page)?;
-             // Always map whole pages
-             arena.add_fd_offset(pos, len, fd, region_first_page)?;
- 
 diff --git a/devices/src/virtio/queue.rs b/devices/src/virtio/queue.rs
 index b6e4999aa..d28f3e01b 100644
 --- a/devices/src/virtio/queue.rs
@@ -180,7 +87,7 @@ index b6e4999aa..d28f3e01b 100644
              "virtio queue {} is not in guest memory: start:0x{:08x} size:0x{:08x}",
              name,
 diff --git a/devices/src/virtio/vhost_user_frontend/mod.rs b/devices/src/virtio/vhost_user_frontend/mod.rs
-index e80d75510..abc34e1b4 100644
+index e80d75510..f17bc3e4a 100644
 --- a/devices/src/virtio/vhost_user_frontend/mod.rs
 +++ b/devices/src/virtio/vhost_user_frontend/mod.rs
 @@ -17,6 +17,7 @@ use std::io::Write;
@@ -191,7 +98,7 @@ index e80d75510..abc34e1b4 100644
  use base::trace;
  use base::AsRawDescriptor;
  #[cfg(windows)]
-@@ -94,6 +95,15 @@ fn power_of_two_le(val: u16) -> Option<u16> {
+@@ -94,6 +95,17 @@ fn power_of_two_le(val: u16) -> Option<u16> {
  }
  
  impl VhostUserFrontend {
@@ -201,13 +108,15 @@ index e80d75510..abc34e1b4 100644
 +            VhostUserProtocolFeatures::SHMEM
 +                | VhostUserProtocolFeatures::BACKEND_REQ
 +                | VhostUserProtocolFeatures::REPLY_ACK,
-+        ) && self.get_shared_memory_region().is_some_and(|region| region.length > 0)
++        ) && self
++            .get_shared_memory_region()
++            .is_some_and(|region| region.length > 0)
 +    }
 +
      /// Create a new VirtioDevice for a vhost-user device frontend.
      ///
      /// # Arguments
-@@ -238,17 +248,31 @@ impl VhostUserFrontend {
+@@ -238,17 +250,31 @@ impl VhostUserFrontend {
      }
  
      fn set_mem_table(&mut self, mem: &GuestMemory) -> Result<()> {
@@ -222,13 +131,13 @@ index e80d75510..abc34e1b4 100644
 -                mmap_handle: region.shm.as_raw_descriptor(),
 +            .filter_map(|region| {
 +                region
-+                    .backing
++                    .shm
 +                    .descriptor()
 +                    .map(|descriptor| VhostUserMemoryRegionInfo {
 +                        guest_phys_addr: region.guest_addr.0,
 +                        memory_size: region.size as u64,
 +                        userspace_addr: region.host_addr as u64,
-+                        mmap_offset: region.backing_offset,
++                        mmap_offset: region.shm_offset,
 +                        mmap_handle: descriptor.as_raw_descriptor(),
 +                    })
              })
@@ -245,21 +154,8 @@ index e80d75510..abc34e1b4 100644
          self.backend_client
              .set_mem_table(regions.as_slice())
              .map_err(Error::SetMemTable)?;
-diff --git a/devices/src/virtio/video/resource.rs b/devices/src/virtio/video/resource.rs
-index 26fce39ef..d6ed6bad5 100644
---- a/devices/src/virtio/video/resource.rs
-+++ b/devices/src/virtio/video/resource.rs
-@@ -224,7 +224,7 @@ impl GuestResource {
-             Some(entry) => {
-                 let addr: u64 = entry.addr.into();
- 
--                mem.shm_region(GuestAddress(addr))
-+                mem.backing_descriptor(GuestAddress(addr))
-                     .map_err(GuestMemResourceCreationError::CantGetShmRegion)?
-             }
-         };
 diff --git a/devices/src/virtio/virtio_pci_device.rs b/devices/src/virtio/virtio_pci_device.rs
-index 5d4950301..e08aaae46 100644
+index 5d4950301..a79bbad0d 100644
 --- a/devices/src/virtio/virtio_pci_device.rs
 +++ b/devices/src/virtio/virtio_pci_device.rs
 @@ -626,6 +626,11 @@ impl VirtioPciDevice {
@@ -274,7 +170,7 @@ index 5d4950301..e08aaae46 100644
          let interrupt = Interrupt::new(
              self.interrupt_evt
                  .as_ref()
-@@ -1247,6 +1252,16 @@ impl SimpleAllocator {
+@@ -1247,6 +1252,18 @@ impl SimpleAllocator {
  }
  
  impl Suspendable for VirtioPciDevice {
@@ -283,10 +179,12 @@ index 5d4950301..e08aaae46 100644
 +            return Ok(());
 +        }
 +        self.activate()?;
-+        anyhow::ensure!(self.device_activated, "guest virtio queues failed to activate");
++        anyhow::ensure!(
++            self.device_activated,
++            "guest virtio queues failed to activate"
++        );
 +        Ok(())
 +    }
-+
 +
      fn sleep(&mut self) -> anyhow::Result<()> {
          // If the device is already asleep, we should not request it to sleep again.
@@ -335,22 +233,23 @@ index 7543077d9..3825c22cb 100644
      Ok(VirtioDeviceStub {
          dev: Box::new(dev),
 diff --git a/vhost/src/lib.rs b/vhost/src/lib.rs
-index 644d1eee9..81da6e31c 100644
+index 644d1eee9..fbd4d0d39 100644
 --- a/vhost/src/lib.rs
 +++ b/vhost/src/lib.rs
-@@ -142,7 +142,10 @@ pub trait Vhost: AsRawDescriptor + std::marker::Sized {
+@@ -142,7 +142,11 @@ pub trait Vhost: AsRawDescriptor + std::marker::Sized {
              ALIGN_OF_MEMORY >= std::mem::align_of::<virtio_sys::vhost::vhost_memory_region>()
          );
  
 -        let num_regions = mem.num_regions() as usize;
-+        let regions: Vec<_> = mem.regions()
-+            .filter(|region| region.backing.descriptor().is_some())
++        let regions: Vec<_> = mem
++            .regions()
++            .filter(|region| region.shm.descriptor().is_some())
 +            .collect();
 +        let num_regions = regions.len();
          let size = SIZE_OF_MEMORY + num_regions * SIZE_OF_REGION;
          let layout = Layout::from_size_align(size, ALIGN_OF_MEMORY).expect("impossible layout");
          let mut allocation = LayoutAllocation::zeroed(layout);
-@@ -158,8 +161,8 @@ pub trait Vhost: AsRawDescriptor + std::marker::Sized {
+@@ -158,8 +162,8 @@ pub trait Vhost: AsRawDescriptor + std::marker::Sized {
          // we correctly specify the size to match the amount of backing memory.
          let vhost_regions = unsafe { vhost_memory.regions.as_mut_slice(num_regions) };
  
@@ -361,19 +260,3 @@ index 644d1eee9..81da6e31c 100644
                  guest_phys_addr: region.guest_addr.offset(),
                  memory_size: region.size as u64,
                  userspace_addr: region.host_addr as u64,
-diff --git a/vhost/src/vsock.rs b/vhost/src/vsock.rs
-index fdf924eb0..f1869258a 100644
---- a/vhost/src/vsock.rs
-+++ b/vhost/src/vsock.rs
-@@ -27,6 +27,11 @@ impl Vsock {
-         }
-     }
- 
-+    /// Keep this kernel vsock instance alive through a separate descriptor.
-+    pub fn try_clone(&self) -> std::io::Result<Self> {
-+        Ok(Self::new(self.descriptor.try_clone()?))
-+    }
-+
-     /// Set the CID for the guest.  This number is used for routing all data destined for
-     /// programs
-     /// running in the guest.

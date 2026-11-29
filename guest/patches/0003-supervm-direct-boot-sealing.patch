@@ -1,3 +1,18 @@
+From: SuperVM contributors <supervm@localhost>
+Subject: [PATCH] init: report finished core text to the SuperVM VMM
+
+Add CONFIG_SUPERVM_BOOT_SEAL. At the end of kernel_init(), after init memory
+is freed and the kernel is marked read-only, the guest reports the pages of
+its core text to the VMM. The VMM makes them read-only in the host and may
+then merge them with identical pages of other guests.
+
+Sealed text must never be patched again. The option therefore keeps jump
+labels, inline static calls and arm64 static calls from being selected, and
+skips the conversion to uniprocessor alternatives. It refuses to build with
+ftrace, kprobes, the BPF JIT, KGDB or call thunks. x86 static-call
+trampolines stay writable and are left out of the report.
+
+---
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
 index 10c6947..553081c 100644
 --- a/arch/arm64/Kconfig
@@ -52,7 +67,7 @@ index f3f7cb0..f8963af 100644
  	select HAVE_RSEQ
  	select HAVE_RUST			if X86_64
 diff --git a/arch/x86/kernel/alternative.c b/arch/x86/kernel/alternative.c
-index 62936a3..c24d160 100644
+index 62936a3..9979691 100644
 --- a/arch/x86/kernel/alternative.c
 +++ b/arch/x86/kernel/alternative.c
 @@ -1073,8 +1073,10 @@ void __init_or_module noinline apply_returns(s32 *start, s32 *end)
@@ -66,11 +81,12 @@ index 62936a3..c24d160 100644
  
  	for (s = start; s < end; s++) {
  		void *dest = NULL, *addr = (void *)s + *s;
-@@ -2442,7 +2444,8 @@ void __init alternative_instructions(void)
+@@ -2442,7 +2444,9 @@ void __init alternative_instructions(void)
  
  #ifdef CONFIG_SMP
  	/* Patch to UP if other cpus not imminent. */
 -	if (!noreplace_smp && (num_present_cpus() == 1 || setup_max_cpus <= 1)) {
++	/* Not with a boot seal: a CPU coming up later would patch sealed text back. */
 +	if (!IS_ENABLED(CONFIG_SUPERVM_BOOT_SEAL) && !noreplace_smp &&
 +	    (num_present_cpus() == 1 || setup_max_cpus <= 1)) {
  		uniproc_patched = true;
@@ -94,31 +110,75 @@ index 826a7d7..39cda5e 100644
  config CC_VERSION_TEXT
  	string
  	default "$(CC_VERSION_TEXT)"
+diff --git a/init/Makefile b/init/Makefile
+index d6f75d8..2f5837d 100644
+--- a/init/Makefile
++++ b/init/Makefile
+@@ -13,6 +13,7 @@ obj-$(CONFIG_BLK_DEV_INITRD)   += initramfs.o
+ endif
+ obj-$(CONFIG_GENERIC_CALIBRATE_DELAY) += calibrate.o
+ obj-$(CONFIG_INITRAMFS_TEST)   += initramfs_test.o
++obj-$(CONFIG_SUPERVM_BOOT_SEAL) += supervm_seal.o
+ 
+ obj-y                          += init_task.o
+ 
 diff --git a/init/main.c b/init/main.c
-index 96f93bb..f96f748 100644
+index 96f93bb..05e0cdb 100644
 --- a/init/main.c
 +++ b/init/main.c
-@@ -25,6 +25,15 @@
- #include <linux/ctype.h>
- #include <linux/delay.h>
- #include <linux/ioport.h>
-+#ifdef CONFIG_SUPERVM_BOOT_SEAL
-+#include <linux/io.h>
-+#include <linux/ktime.h>
-+#include <asm/page.h>
-+#ifdef CONFIG_ARM64
-+#include <asm/memory.h>
-+#endif
-+#include <asm/sections.h>
-+#endif
- #include <linux/init.h>
- #include <linux/initrd.h>
- #include <linux/memblock.h>
-@@ -1553,6 +1562,165 @@ static int __init set_debug_rodata(char *str)
- early_param("rodata", set_debug_rodata);
- #endif
+@@ -119,6 +119,8 @@
  
-+#ifdef CONFIG_SUPERVM_BOOT_SEAL
+ #include <kunit/test.h>
+ 
++#include "supervm_seal.h"
++
+ static int kernel_init(void *);
+ 
+ /*
+@@ -1607,6 +1609,7 @@ static int __ref kernel_init(void *unused)
+ 	 * to finalize PTI.
+ 	 */
+ 	pti_finalize();
++	supervm_seal_boot_memory();
+ 
+ 	system_state = SYSTEM_RUNNING;
+ 	numa_default_policy();
+diff --git a/init/supervm_seal.c b/init/supervm_seal.c
+new file mode 100644
+index 0000000..0821e63
+--- /dev/null
++++ b/init/supervm_seal.c
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SuperVM boot seal: report the kernel's finished core text to the VMM.
++ *
++ * The VMM makes the reported pages read-only in the host and in KVM, and may
++ * then let the host merge them with identical pages of other guests. The
++ * transition is one-way and happens once, just before userspace starts. A
++ * guest write to sealed text afterwards ends the VM, so the configuration
++ * checked below leaves nothing in the kernel that patches core text at
++ * runtime.
++ *
++ * The protocol is a status register and a report register, both 32 bits
++ * wide. STATUS must read READY. The report is then written to REPORT one
++ * word at a time: a version, the number of ranges, and for each range its
++ * guest physical address and its length, each as two words with the low word
++ * first. Writing REQUEST to STATUS starts the seal; STATUS reads PENDING
++ * until it reads DONE.
++ */
++
++#include <linux/cache.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/mm.h>
++#include <linux/processor.h>
++#include <asm/sections.h>
++
++#include "supervm_seal.h"
++
 +#if defined(CONFIG_JUMP_LABEL) || defined(CONFIG_FTRACE) || \
 +    defined(CONFIG_KPROBES) || defined(CONFIG_BPF_JIT) || \
 +    defined(CONFIG_KGDB) || defined(CONFIG_CALL_THUNKS) || \
@@ -128,20 +188,29 @@ index 96f93bb..f96f748 100644
 +#endif
 +
 +enum {
++	/* Register offsets. */
 +	SUPERVM_SEAL_STATUS = 0,
 +	SUPERVM_SEAL_REPORT = 4,
++
++	/* Values of the status register. */
 +	SUPERVM_SEAL_READY = 0x53564d10,
 +	SUPERVM_SEAL_REQUEST = 0x53564d11,
 +	SUPERVM_SEAL_DONE = 0x53564d02,
 +	SUPERVM_SEAL_PENDING = 0x53564d03,
++
++	SUPERVM_SEAL_VERSION = 1,
++	SUPERVM_SEAL_TIMEOUT_MS = 5000,
 +};
 +
++/* Whole pages of kernel text, as virtual addresses: [first, last). */
 +struct supervm_text_range {
 +	unsigned long first, last;
 +};
 +
 +#ifdef CONFIG_X86_64
++/* x86 reaches the registers through I/O ports, and asks with "supervm_seal". */
 +#define SUPERVM_SEAL_PORT 0x5050
++
 +extern char __static_call_text_start[], __static_call_text_end[];
 +static bool supervm_seal_requested __ro_after_init;
 +
@@ -151,6 +220,16 @@ index 96f93bb..f96f748 100644
 +	return 1;
 +}
 +__setup("supervm_seal", supervm_seal_setup);
++
++static bool supervm_seal_wanted(void)
++{
++	return supervm_seal_requested;
++}
++
++static void __iomem *supervm_seal_map(void)
++{
++	return NULL;
++}
 +
 +static u32 supervm_read_status(void __iomem *regs)
 +{
@@ -162,6 +241,10 @@ index 96f93bb..f96f748 100644
 +	outl(value, SUPERVM_SEAL_PORT + offset);
 +}
 +
++/*
++ * Static-call trampolines are rewritten whenever a call is retargeted, so
++ * their section stays writable. Report the text on either side of it.
++ */
 +static unsigned int supervm_text_ranges(struct supervm_text_range *ranges)
 +{
 +	unsigned long first = PAGE_ALIGN((unsigned long)_text);
@@ -177,6 +260,7 @@ index 96f93bb..f96f748 100644
 +	return count;
 +}
 +#else
++/* ARM64 is told where the registers are with "supervm_seal_mmio=<address>". */
 +static phys_addr_t supervm_seal_mmio __ro_after_init;
 +
 +static int __init supervm_seal_mmio_setup(char *arg)
@@ -189,6 +273,20 @@ index 96f93bb..f96f748 100644
 +	return 1;
 +}
 +__setup("supervm_seal_mmio=", supervm_seal_mmio_setup);
++
++static bool supervm_seal_wanted(void)
++{
++	return supervm_seal_mmio;
++}
++
++static void __iomem *supervm_seal_map(void)
++{
++	void __iomem *regs = ioremap(supervm_seal_mmio, PAGE_SIZE);
++
++	if (!regs)
++		panic("SuperVM boot memory sealing protocol unavailable");
++	return regs;
++}
 +
 +static u32 supervm_read_status(void __iomem *regs)
 +{
@@ -209,7 +307,7 @@ index 96f93bb..f96f748 100644
 +#endif
 +
 +static void supervm_report_range(void __iomem *regs,
-+				       const struct supervm_text_range *range)
++				 const struct supervm_text_range *range)
 +{
 +	u64 addr = __pa_symbol(range->first);
 +	u64 length = range->last - range->first;
@@ -220,37 +318,37 @@ index 96f93bb..f96f748 100644
 +	supervm_write(regs, SUPERVM_SEAL_REPORT, upper_32_bits(length));
 +}
 +
-+/* kernel_init calls this after freeing the init sections. */
-+static void supervm_seal_boot_memory(void)
++/*
++ * Called by kernel_init() once the init sections are freed and the kernel is
++ * marked read-only, which are the last boot-time changes to core text. Not
++ * __init, because init text is gone by then. A boot that asked for the seal
++ * and cannot have it must not continue, so every failure panics.
++ */
++void supervm_seal_boot_memory(void)
 +{
 +	struct supervm_text_range ranges[2];
-+	void __iomem *regs = NULL;
++	void __iomem *regs;
 +	unsigned int count, i;
 +	ktime_t deadline;
 +
-+#ifdef CONFIG_X86_64
-+	if (!supervm_seal_requested)
++	if (!supervm_seal_wanted())
 +		return;
-+#else
-+	if (!supervm_seal_mmio)
-+		return;
-+	regs = ioremap(supervm_seal_mmio, PAGE_SIZE);
-+	if (!regs)
-+		panic("SuperVM boot memory sealing protocol unavailable");
-+#endif
 +	if (!rodata_enabled)
 +		panic("SuperVM sealing requires kernel read-only protections");
++	regs = supervm_seal_map();
 +	if (supervm_read_status(regs) != SUPERVM_SEAL_READY)
 +		panic("SuperVM boot memory sealing protocol unavailable");
 +
 +	count = supervm_text_ranges(ranges);
 +	if (!count)
 +		panic("SuperVM has no immutable text pages to seal");
-+	supervm_write(regs, SUPERVM_SEAL_REPORT, 1);
++	supervm_write(regs, SUPERVM_SEAL_REPORT, SUPERVM_SEAL_VERSION);
 +	supervm_write(regs, SUPERVM_SEAL_REPORT, count);
 +	for (i = 0; i < count; i++)
 +		supervm_report_range(regs, &ranges[i]);
-+	deadline = ktime_add_ms(ktime_get(), 5000);
++
++	/* The VMM may finish the seal after the request returns; wait for it. */
++	deadline = ktime_add_ms(ktime_get(), SUPERVM_SEAL_TIMEOUT_MS);
 +	supervm_write(regs, SUPERVM_SEAL_STATUS, SUPERVM_SEAL_REQUEST);
 +	for (;;) {
 +		u32 status = supervm_read_status(regs);
@@ -265,6 +363,7 @@ index 96f93bb..f96f748 100644
 +	}
 +	if (regs)
 +		iounmap(regs);
++
 +	for (i = 0; i < count; i++) {
 +		phys_addr_t start = __pa_symbol(ranges[i].first);
 +		phys_addr_t end = start + ranges[i].last - ranges[i].first;
@@ -273,18 +372,20 @@ index 96f93bb..f96f748 100644
 +	}
 +	pr_info("SuperVM core text sealed by VMM\n");
 +}
+diff --git a/init/supervm_seal.h b/init/supervm_seal.h
+new file mode 100644
+index 0000000..bf49e46
+--- /dev/null
++++ b/init/supervm_seal.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _INIT_SUPERVM_SEAL_H
++#define _INIT_SUPERVM_SEAL_H
++
++#ifdef CONFIG_SUPERVM_BOOT_SEAL
++void supervm_seal_boot_memory(void);
 +#else
 +static inline void supervm_seal_boot_memory(void) { }
 +#endif
 +
- static void mark_readonly(void)
- {
- 	if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) && rodata_enabled) {
-@@ -1607,6 +1775,7 @@ static int __ref kernel_init(void *unused)
- 	 * to finalize PTI.
- 	 */
- 	pti_finalize();
-+	supervm_seal_boot_memory();
- 
- 	system_state = SYSTEM_RUNNING;
- 	numa_default_policy();
++#endif /* _INIT_SUPERVM_SEAL_H */

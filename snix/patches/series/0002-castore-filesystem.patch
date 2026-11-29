@@ -1,4 +1,4 @@
-Subject: [PATCH] Implement scoped castore filesystem, DAX and immutable indexes
+Subject: [PATCH] Add Castore filesystem DAX hooks and shared index readers
 
 diff --git a/snix/castore/Cargo.toml b/snix/castore/Cargo.toml
 index 29a4cefa4..5b0034224 100644
@@ -14,10 +14,10 @@ index 29a4cefa4..5b0034224 100644
  tokio-tar.workspace = true
 diff --git a/snix/castore/src/attrs.rs b/snix/castore/src/attrs.rs
 new file mode 100644
-index 000000000..d395bb414
+index 000000000..9ab68005d
 --- /dev/null
 +++ b/snix/castore/src/attrs.rs
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,647 @@
 +//! Filesystem attributes declared by a tree, about itself.
 +//!
 +//! A castore [Node](crate::Node) describes what a NAR describes: the shape of a
@@ -420,6 +420,76 @@ index 000000000..d395bb414
 +    InteriorNul,
 +}
 +
++/// Reads the declaration at a path relative to a Castore root.
++pub async fn read_declaration<BE, DS>(
++    blob_engine: &BE,
++    directory_service: &DS,
++    root_node: &crate::Node,
++    fsmeta_path: &crate::Path,
++) -> std::io::Result<Option<Arc<AttrTree>>>
++where
++    BE: crate::blob_engine::BlobEngine + ?Sized,
++    DS: crate::directoryservice::DirectoryService + ?Sized,
++{
++    use std::io;
++    use tokio::io::AsyncReadExt;
++
++    let crate::Node::Directory { digest, .. } = root_node else {
++        // A root which is a single file or symlink has nowhere to put one.
++        return Ok(None);
++    };
++
++    let mut digest = *digest;
++    let mut components = fsmeta_path.components().peekable();
++
++    let file = loop {
++        let Some(name) = components.next() else {
++            return Ok(None);
++        };
++
++        let Some(directory) = directory_service
++            .get(&digest)
++            .await
++            .map_err(io::Error::other)?
++        else {
++            return Ok(None);
++        };
++
++        let Some((_, node)) = directory.nodes().find(|(n, _)| **n == name) else {
++            return Ok(None);
++        };
++
++        match (node, components.peek()) {
++            (crate::Node::Directory { digest: child, .. }, Some(_)) => digest = *child,
++            (node @ crate::Node::File { .. }, None) => break node.clone(),
++            _ => return Ok(None),
++        }
++    };
++
++    let crate::Node::File { digest, size, .. } = &file else {
++        return Ok(None);
++    };
++
++    if *size > MAX_SIZE as u64 {
++        return Err(io::Error::other(format!(
++            "declaration is {size} bytes, larger than the limit"
++        )));
++    }
++
++    let reader = blob_engine
++        .open_read(digest, Some(*size))
++        .await
++        .map_err(io::Error::other)?
++        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found"))?;
++    // Do not trust a service to return exactly the recorded size; read at most
++    // one byte past the parser's limit, enough for it to reject the input.
++    let mut reader = reader.take((MAX_SIZE + 1) as u64);
++    let mut buf = Vec::with_capacity(*size as usize);
++    reader.read_to_end(&mut buf).await?;
++
++    AttrTree::parse(&buf).map(Some).map_err(io::Error::other)
++}
++
 +#[cfg(test)]
 +mod tests {
 +    use super::{ATTR_DAX, AttrError, AttrTree, NodeAttrs, XattrName};
@@ -597,10 +667,10 @@ index 000000000..d395bb414
 +}
 diff --git a/snix/castore/src/fs/attrs_tests.rs b/snix/castore/src/fs/attrs_tests.rs
 new file mode 100644
-index 000000000..8cd82bad5
+index 000000000..d692b2edc
 --- /dev/null
 +++ b/snix/castore/src/fs/attrs_tests.rs
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,195 @@
 +//! Serving filesystem attributes declared by a tree.
 +
 +use std::{collections::BTreeMap, ffi::CString, io::Cursor, sync::Arc};
@@ -674,16 +744,17 @@ index 000000000..8cd82bad5
 +        },
 +    )]);
 +
-+    Arc::new(SnixStoreFs::new(
++    let fs = SnixStoreFs::new(
 +        blob_engine,
 +        directory_service,
 +        Arc::new(root_nodes),
-+        FSSettings {
-+            fsmeta_path: declaration.map(|_| "nix-support/fsmeta".parse().unwrap()),
-+            ..Default::default()
-+        },
++        FSSettings::default(),
 +        tokio::runtime::Handle::current(),
-+    ))
++    );
++    Arc::new(match declaration {
++        Some(_) => fs.with_fsmeta_path("nix-support/fsmeta".parse().unwrap()),
++        None => fs,
++    })
 +}
 +
 +async fn data_inode(fs: &Arc<Fs>) -> u64 {
@@ -797,51 +868,39 @@ index 000000000..8cd82bad5
 +}
 diff --git a/snix/castore/src/fs/dax.rs b/snix/castore/src/fs/dax.rs
 new file mode 100644
-index 000000000..c8cf9b4ce
+index 000000000..acb0574ea
 --- /dev/null
 +++ b/snix/castore/src/fs/dax.rs
-@@ -0,0 +1,1083 @@
-+//! Materialization cache backing virtio-fs DAX mappings.
-+//!
-+//! Regular files in a castore are blobs, and [SnixStoreFs](super::SnixStoreFs)
-+//! serves their contents lazily: `read` streams bytes out of a [BlobReader],
-+//! which may be assembled from chunks and may be backed by remote storage.
-+//!
-+//! DAX cannot be served that way. Setting up a mapping means handing the VMM a
-+//! file descriptor to `mmap` into its DAX window, so the content has to exist
-+//! as a real file on the host with a stable offset. This module provides that
-+//! backing by materializing blobs into a directory, one file per blob, named by
-+//! the blob's digest.
-+//!
-+//! Entries are content-addressed, which is what makes the cache useful beyond a
-+//! single guest: when several virtio-fs frontends share one cache directory, a
-+//! blob mapped by more than one guest resolves to the same host file, and hence
-+//! to the same host page cache pages. Sharing is a property of the addressing
-+//! scheme rather than of any deduplication pass.
-+//!
-+//! Entries are immutable once published and are never evicted while a mapping
-+//! could reference them.
+@@ -0,0 +1,110 @@
++//! DAX backing and policy at the filesystem boundary.
 +
-+use std::{
-+    fs, io,
-+    os::unix::fs::OpenOptionsExt,
-+    path::{Path, PathBuf},
-+    sync::Arc,
-+    time::{Duration, Instant},
-+};
++use std::{fs::File, io, sync::Arc};
 +
-+use data_encoding::HEXLOWER;
-+use tokio::io::{AsyncReadExt, AsyncWriteExt};
-+use tracing::{debug, instrument, warn};
++use crate::B3Digest;
 +
-+use crate::{B3Digest, blob_engine::BlobEngine};
++/// Opens stable read-only files for authorized DAX requests.
++///
++/// The filesystem validates the inode, policy, and ranges before calling
++/// this provider. Implementations must return the exact requested file
++/// contents and keep them immutable while a mapping can reference them.
++pub trait DaxBacking<BE: ?Sized>: Send + Sync {
++    fn admits_blob_size(&self, size: u64) -> bool;
++
++    fn open_blob(
++        &self,
++        digest: &B3Digest,
++        size: u64,
++        engine: &BE,
++        runtime: &tokio::runtime::Handle,
++    ) -> io::Result<Arc<File>>;
++}
 +
 +/// Check the guest-provided window range before touching backing storage.
 +pub fn valid_window_range(offset: u64, len: u64, page_size: u64, window: u64) -> bool {
 +    page_size != 0
 +        && len != 0
-+        && offset % page_size == 0
-+        && len % page_size == 0
++        && offset.is_multiple_of(page_size)
++        && len.is_multiple_of(page_size)
 +        && offset.checked_add(len).is_some_and(|end| end <= window)
 +}
 +
@@ -923,973 +982,12 @@ index 000000000..c8cf9b4ce
 +        assert!(!reason.permits());
 +    }
 +}
-+
-+/// A directory of blob contents materialized as files, keyed by blob digest.
-+///
-+/// Cloning is cheap; clones share the underlying cache. Multiple processes may
-+/// share one directory concurrently.
-+#[derive(Clone)]
-+pub struct DaxCache {
-+    handle: Arc<CacheHandle>,
-+    blob_limit: Option<std::num::NonZeroU64>,
-+    cache_limit: Option<std::num::NonZeroU64>,
-+}
-+
-+struct CacheHandle {
-+    dir: PathBuf,
-+    _worker_lease: fs::File,
-+}
-+
-+/// Published files counted by offline maintenance, not allocated disk blocks.
-+#[derive(Debug, Default, PartialEq, Eq)]
-+pub struct CachePruneStats {
-+    pub entries: u64,
-+    pub logical_bytes: u64,
-+    pub staging_entries: u64,
-+    pub staging_logical_bytes: u64,
-+}
-+
-+impl DaxCache {
-+    /// Resolve a cache domain beneath a trusted, operator-owned cache root.
-+    pub fn domain_dir(root: &Path, domain: &str) -> io::Result<PathBuf> {
-+        if domain.is_empty()
-+            || domain.len() > 64
-+            || !domain
-+                .bytes()
-+                .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
-+        {
-+            return Err(io::Error::new(
-+                io::ErrorKind::InvalidInput,
-+                "invalid DAX cache domain",
-+            ));
-+        }
-+        let dir = root.join(format!("domain-{domain}"));
-+        match fs::symlink_metadata(&dir) {
-+            Ok(metadata) if !metadata.is_dir() => Err(io::Error::new(
-+                io::ErrorKind::InvalidInput,
-+                "DAX cache domain is not a real directory",
-+            )),
-+            Ok(_) => Ok(dir),
-+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(dir),
-+            Err(err) => Err(err),
-+        }
-+    }
-+
-+    /// Opens (creating if necessary) a cache in `dir`.
-+    pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
-+        let dir = dir.into();
-+        fs::create_dir_all(dir.join(".locks"))?;
-+
-+        let worker_lease = lifecycle_lock(&dir, false)?;
-+        Ok(Self {
-+            handle: Arc::new(CacheHandle {
-+                dir,
-+                _worker_lease: worker_lease,
-+            }),
-+            blob_limit: None,
-+            cache_limit: None,
-+        })
-+    }
-+
-+    /// Set a per-worker admission cap without affecting the shared cache lock.
-+    pub fn with_blob_limit(mut self, limit: std::num::NonZeroU64) -> Self {
-+        self.blob_limit = Some(limit);
-+        self
-+    }
-+
-+    pub fn admits_blob_size(&self, size: u64) -> bool {
-+        self.blob_limit.is_none_or(|limit| size <= limit.get())
-+    }
-+
-+    /// Cap published logical bytes. All writers to this directory must
-+    /// use the same cap. Cache hits need neither a scan nor a budget lock.
-+    pub fn with_cache_limit(mut self, limit: std::num::NonZeroU64) -> Self {
-+        self.cache_limit = Some(limit);
-+        self
-+    }
-+
-+    fn reserve_publish(&self, size: u64) -> io::Result<Option<fs::File>> {
-+        let Some(limit) = self.cache_limit else {
-+            return Ok(None);
-+        };
-+        let lock = open_cache_lock(&self.dir().join(".locks/budget"))?;
-+        lock_stripe(&lock, Duration::from_secs(2))?;
-+        let full = || {
-+            io::Error::new(
-+                io::ErrorKind::StorageFull,
-+                "DAX cache logical byte budget exhausted",
-+            )
-+        };
-+        let mut remaining = limit.get().checked_sub(size).ok_or_else(full)?;
-+        for entry in fs::read_dir(self.dir())? {
-+            let entry = entry?;
-+            if is_digest_filename(&entry.file_name()) {
-+                let metadata = fs::symlink_metadata(entry.path())?;
-+                if metadata.is_file() {
-+                    remaining = remaining.checked_sub(metadata.len()).ok_or_else(full)?;
-+                }
-+            }
-+        }
-+        Ok(Some(lock))
-+    }
-+
-+    /// Scan or remove published files and abandoned staging while excluding workers.
-+    /// The caller must stop all VMMs using the cache before deleting files:
-+    /// the VMM may retain mappings after its worker exits. Deletion is not
-+    /// transactional; if an I/O error occurs, retry against the remaining files.
-+    pub fn prune_offline(dir: &Path, delete: bool) -> io::Result<CachePruneStats> {
-+        let _maintenance = lifecycle_lock(dir, true)?;
-+        let mut stats = CachePruneStats::default();
-+        for entry in fs::read_dir(dir)? {
-+            let entry = entry?;
-+            if !is_digest_filename(&entry.file_name()) {
-+                continue;
-+            }
-+            let metadata = fs::symlink_metadata(entry.path())?;
-+            if !metadata.is_file() {
-+                continue;
-+            }
-+            let logical_bytes = stats
-+                .logical_bytes
-+                .checked_add(metadata.len())
-+                .ok_or_else(|| io::Error::other("DAX cache size overflow"))?;
-+            if delete {
-+                fs::remove_file(entry.path())?;
-+            }
-+            stats.entries += 1;
-+            stats.logical_bytes = logical_bytes;
-+        }
-+        // A crash can leave a staging file even if its stripe is never used again.
-+        // Enumerate exact staging names; never unlink stripe locks or lifecycle.
-+        for stripe in 0..16 {
-+            let path = dir.join(".locks").join(format!("{stripe:x}.tmp"));
-+            let metadata = match fs::symlink_metadata(&path) {
-+                Ok(metadata) if metadata.is_file() => metadata,
-+                Ok(_) => continue,
-+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-+                Err(err) => return Err(err),
-+            };
-+            stats.staging_logical_bytes =
-+                stats
-+                    .staging_logical_bytes
-+                    .checked_add(metadata.len())
-+                    .ok_or_else(|| io::Error::other("DAX staging size overflow"))?;
-+            if delete {
-+                fs::remove_file(path)?;
-+            }
-+            stats.staging_entries += 1;
-+        }
-+        Ok(stats)
-+    }
-+
-+    /// The directory backing this cache.
-+    pub fn dir(&self) -> &Path {
-+        self.handle.dir.as_path()
-+    }
-+
-+    /// The path at which `digest` is (or would be) materialized.
-+    ///
-+    /// Digests are hex-encoded here rather than rendered with [B3Digest]'s
-+    /// [std::fmt::Display], which uses standard base64 and can contain `/`.
-+    fn entry_path(&self, digest: &B3Digest) -> PathBuf {
-+        self.dir().join(HEXLOWER.encode(digest.as_ref()))
-+    }
-+
-+    fn open_entry(path: &Path) -> io::Result<fs::File> {
-+        fs::OpenOptions::new()
-+            .read(true)
-+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-+            .open(path)
-+    }
-+
-+    /// Returns an open file holding the contents of `digest`, materializing it
-+    /// from `blob_engine` if it is not present yet. `expected_size` is the
-+    /// castore file size; staging never writes beyond it.
-+    ///
-+    /// Safe to call concurrently for the same digest, both across threads and
-+    /// across processes sharing the directory.
-+    #[instrument(skip_all, fields(blob.digest = %digest), err)]
-+    pub fn open_blob<BE>(
-+        &self,
-+        digest: &B3Digest,
-+        expected_size: u64,
-+        blob_engine: &BE,
-+        tokio_handle: &tokio::runtime::Handle,
-+    ) -> io::Result<Arc<fs::File>>
-+    where
-+        BE: BlobEngine + ?Sized,
-+    {
-+        if !self.admits_blob_size(expected_size) {
-+            return Err(io::Error::new(
-+                io::ErrorKind::FileTooLarge,
-+                "blob exceeds DAX admission limit",
-+            ));
-+        }
-+        let path = self.entry_path(digest);
-+
-+        // Another process (or a previous run) may already have published this
-+        // entry, so try opening before doing any work.
-+        let file = match Self::open_entry(&path) {
-+            Ok(file) => file,
-+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-+                // A fixed set of lock files caps concurrent materialization
-+                // across processes and makes requests for one digest share work.
-+                let stripe = digest.as_ref()[0] & 0x0f;
-+                let stripe_path = self.dir().join(".locks").join(format!("{stripe:x}"));
-+                let lock = open_cache_lock(&stripe_path)?;
-+                lock_stripe(&lock, Duration::from_secs(2))?;
-+                match Self::open_entry(&path) {
-+                    Ok(file) => file,
-+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-+                        let _budget = self.reserve_publish(expected_size)?;
-+                        self.materialize(
-+                            digest,
-+                            expected_size,
-+                            &path,
-+                            &stripe_path.with_extension("tmp"),
-+                            blob_engine,
-+                            tokio_handle,
-+                            std::time::Duration::from_secs(60),
-+                        )?;
-+                        Self::open_entry(&path)?
-+                    }
-+                    Err(e) => return Err(e),
-+                }
-+            }
-+            Err(e) => return Err(e),
-+        };
-+
-+        let metadata = file.metadata()?;
-+        if !metadata.is_file() || metadata.len() != expected_size {
-+            return Err(io::Error::new(
-+                io::ErrorKind::InvalidData,
-+                "invalid DAX cache entry",
-+            ));
-+        }
-+
-+        Ok(Arc::new(file))
-+    }
-+
-+    /// Writes the contents of `digest` to `path`.
-+    ///
-+    /// The content is staged in a temporary file and hard-linked into place, so
-+    /// a reader either sees no entry or sees a complete one. Linking without
-+    /// replacement is important: if several daemons race to materialize the
-+    /// same blob, they all open the one inode that was published first.
-+    fn materialize<BE>(
-+        &self,
-+        digest: &B3Digest,
-+        expected_size: u64,
-+        path: &Path,
-+        temp: &Path,
-+        blob_engine: &BE,
-+        tokio_handle: &tokio::runtime::Handle,
-+        deadline: std::time::Duration,
-+    ) -> io::Result<()>
-+    where
-+        BE: BlobEngine + ?Sized,
-+    {
-+        // The stripe lock outlives this call, so any existing staging file
-+        // on this stripe belongs to an interrupted materialization.
-+        match fs::remove_file(temp) {
-+            Ok(()) => {}
-+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-+            Err(err) => return Err(err),
-+        }
-+        let out = fs::OpenOptions::new()
-+            .write(true)
-+            .create_new(true)
-+            .mode(0o400)
-+            .open(temp)?;
-+
-+        let result = tokio_handle.block_on(async {
-+            tokio::time::timeout(deadline, async {
-+                let mut reader = blob_engine
-+                    .open_read(digest, Some(expected_size))
-+                    .await
-+                    .map_err(io::Error::other)?
-+                    .ok_or_else(|| {
-+                        io::Error::new(io::ErrorKind::NotFound, "blob not found in blob engine")
-+                    })?;
-+
-+                let mut out = tokio::fs::File::from_std(out);
-+                let mut size = 0u64;
-+                let mut hasher = blake3::Hasher::new();
-+                let mut buffer = vec![0; 64 * 1024];
-+                loop {
-+                    let count = reader.read(&mut buffer).await?;
-+                    if count == 0 {
-+                        break;
-+                    }
-+                    size = size.checked_add(count as u64).ok_or_else(|| {
-+                        io::Error::new(io::ErrorKind::InvalidData, "DAX blob size overflow")
-+                    })?;
-+                    if size > expected_size {
-+                        return Err(io::Error::new(
-+                            io::ErrorKind::InvalidData,
-+                            "DAX blob exceeds declared size",
-+                        ));
-+                    }
-+                    hasher.update(&buffer[..count]);
-+                    out.write_all(&buffer[..count]).await?;
-+                }
-+                if size != expected_size {
-+                    return Err(io::Error::new(
-+                        io::ErrorKind::InvalidData,
-+                        "DAX blob size mismatch",
-+                    ));
-+                }
-+                if B3Digest::from(hasher.finalize()) != *digest {
-+                    return Err(io::Error::new(
-+                        io::ErrorKind::InvalidData,
-+                        "DAX blob digest mismatch",
-+                    ));
-+                }
-+
-+                // The descriptor is handed to a VMM which maps it directly, so the
-+                // complete contents must be visible before we publish the entry.
-+                out.sync_all().await?;
-+
-+                Ok::<_, io::Error>(size)
-+            })
-+            .await
-+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DAX materialization timed out"))?
-+        });
-+
-+        match result {
-+            Ok(size) => {
-+                match fs::hard_link(temp, path) {
-+                    Ok(()) => {}
-+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-+                        // Another materializer won the race. Its entry has the
-+                        // same digest, so use it rather than replacing its
-+                        // inode underneath callers which already opened it.
-+                    }
-+                    Err(e) => {
-+                        self.remove_temp(temp);
-+                        return Err(e);
-+                    }
-+                }
-+                self.remove_temp(temp);
-+                debug!(blob.size = size, "materialized blob for DAX");
-+                Ok(())
-+            }
-+            Err(e) => {
-+                self.remove_temp(temp);
-+                Err(e)
-+            }
-+        }
-+    }
-+
-+    /// Best-effort removal for an inert staging file.
-+    fn remove_temp(&self, temp: &Path) {
-+        if let Err(e) = fs::remove_file(temp)
-+            && e.kind() != io::ErrorKind::NotFound
-+        {
-+            warn!(%e, "failed to remove temporary DAX cache file");
-+        }
-+    }
-+}
-+
-+fn is_digest_filename(name: &std::ffi::OsStr) -> bool {
-+    let name = name.as_encoded_bytes();
-+    name.len() == 64 && name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-+}
-+
-+fn open_cache_lock(path: &Path) -> io::Result<fs::File> {
-+    let file = fs::OpenOptions::new()
-+        .read(true)
-+        .write(true)
-+        .create(true)
-+        .truncate(false)
-+        .mode(0o600)
-+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-+        .open(path)?;
-+    if !file.metadata()?.is_file() {
-+        return Err(io::Error::new(
-+            io::ErrorKind::InvalidData,
-+            "DAX cache lock is not a regular file",
-+        ));
-+    }
-+    Ok(file)
-+}
-+
-+fn lifecycle_lock(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
-+    let file = open_cache_lock(&dir.join(".locks/lifecycle"))?;
-+    match if exclusive {
-+        file.try_lock()
-+    } else {
-+        file.try_lock_shared()
-+    } {
-+        Ok(()) => Ok(file),
-+        Err(fs::TryLockError::Error(err)) => Err(err),
-+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
-+            io::ErrorKind::WouldBlock,
-+            "DAX cache is in use by a worker or maintenance process",
-+        )),
-+    }
-+}
-+
-+fn lock_stripe(lock: &fs::File, wait: Duration) -> io::Result<()> {
-+    let deadline = Instant::now() + wait;
-+    loop {
-+        match lock.try_lock() {
-+            Ok(()) => return Ok(()),
-+            Err(fs::TryLockError::Error(err)) => return Err(err),
-+            Err(fs::TryLockError::WouldBlock) => {
-+                let remaining = deadline.saturating_duration_since(Instant::now());
-+                if remaining.is_zero() {
-+                    return Err(io::Error::new(
-+                        io::ErrorKind::WouldBlock,
-+                        "DAX cache stripe busy",
-+                    ));
-+                }
-+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-+            }
-+        }
-+    }
-+}
-+
-+#[test]
-+fn busy_stripe_has_bounded_wait_and_can_be_reused() {
-+    let temp = tempfile::NamedTempFile::new().unwrap();
-+    let first = temp.reopen().unwrap();
-+    let second = temp.reopen().unwrap();
-+    first.lock().unwrap();
-+    let err = lock_stripe(&second, Duration::from_millis(10)).unwrap_err();
-+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-+    drop(first);
-+    lock_stripe(&second, Duration::ZERO).unwrap();
-+}
-+
-+impl std::fmt::Debug for DaxCache {
-+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+        f.debug_struct("DaxCache")
-+            .field("dir", &self.dir())
-+            .finish()
-+    }
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use std::{io::Read, os::unix::fs::MetadataExt, sync::Arc};
-+
-+    use tempfile::TempDir;
-+
-+    use super::DaxCache;
-+    use crate::{
-+        blob_engine::BlobEngine,
-+        fixtures::{HELLOWORLD_BLOB_CONTENTS, HELLOWORLD_BLOB_DIGEST},
-+        utils::gen_test_blob_engine,
-+    };
-+
-+    #[test]
-+    fn cache_entry_does_not_follow_symlinks() {
-+        let dir = TempDir::new().unwrap();
-+        let target = dir.path().join("target");
-+        let entry = dir.path().join("entry");
-+        std::fs::write(&target, b"not cache data").unwrap();
-+        std::os::unix::fs::symlink(target, &entry).unwrap();
-+        assert_eq!(
-+            DaxCache::open_entry(&entry).unwrap_err().raw_os_error(),
-+            Some(libc::ELOOP)
-+        );
-+    }
-+
-+    #[test]
-+    fn cache_budget_counts_published_files_and_serializes_admission() {
-+        let dir = TempDir::new().unwrap();
-+        let cache = DaxCache::new(dir.path())
-+            .unwrap()
-+            .with_cache_limit(8u64.try_into().unwrap());
-+        std::fs::write(dir.path().join("ab".repeat(32)), b"data").unwrap();
-+        std::fs::write(dir.path().join("unrelated"), b"not a cache entry").unwrap();
-+        let lock = cache.reserve_publish(4).unwrap().unwrap();
-+        let peer = super::open_cache_lock(&dir.path().join(".locks/budget")).unwrap();
-+        assert_eq!(
-+            super::lock_stripe(&peer, std::time::Duration::ZERO)
-+                .unwrap_err()
-+                .kind(),
-+            std::io::ErrorKind::WouldBlock
-+        );
-+        drop(lock);
-+        assert_eq!(
-+            cache.reserve_publish(5).unwrap_err().kind(),
-+            std::io::ErrorKind::StorageFull
-+        );
-+    }
-+
-+    #[tokio::test]
-+    async fn full_cache_keeps_shared_hits_and_rejects_new_publications() {
-+        let root = TempDir::new().unwrap();
-+        let bytes = HELLOWORLD_BLOB_CONTENTS.len() as u64;
-+        let limit = bytes.try_into().unwrap();
-+        let writer = DaxCache::new(root.path()).unwrap().with_cache_limit(limit);
-+        let peer = DaxCache::new(root.path()).unwrap().with_cache_limit(limit);
-+        let engine = blob_engine_with_helloworld().await;
-+        let handle = tokio::runtime::Handle::current();
-+        tokio::task::spawn_blocking(move || {
-+            let digest = &HELLOWORLD_BLOB_DIGEST;
-+            let first = writer
-+                .open_blob(digest, bytes, engine.as_ref(), &handle)
-+                .unwrap();
-+            let shared = peer
-+                .open_blob(digest, bytes, engine.as_ref(), &handle)
-+                .unwrap();
-+            let first = first.metadata().unwrap();
-+            let shared = shared.metadata().unwrap();
-+            assert_eq!((first.dev(), first.ino()), (shared.dev(), shared.ino()));
-+
-+            let next = crate::B3Digest::EMPTY;
-+            assert_eq!(
-+                peer.open_blob(&next, 1, engine.as_ref(), &handle)
-+                    .unwrap_err()
-+                    .kind(),
-+                std::io::ErrorKind::StorageFull
-+            );
-+            assert!(!peer.entry_path(&next).exists());
-+            assert!(
-+                peer.open_blob(digest, bytes, engine.as_ref(), &handle)
-+                    .is_ok()
-+            );
-+        })
-+        .await
-+        .unwrap();
-+    }
-+
-+    #[tokio::test]
-+    async fn blob_budget_rejects_before_materialization_and_allows_exact_size() {
-+        let dir = TempDir::new().unwrap();
-+        let size = HELLOWORLD_BLOB_CONTENTS.len() as u64;
-+        let cache = DaxCache::new(dir.path())
-+            .unwrap()
-+            .with_blob_limit(size.try_into().unwrap());
-+        let engine = blob_engine_with_helloworld().await;
-+        let handle = tokio::runtime::Handle::current();
-+        tokio::task::spawn_blocking(move || {
-+            let digest = &HELLOWORLD_BLOB_DIGEST;
-+            let error = cache
-+                .open_blob(digest, size + 1, engine.as_ref(), &handle)
-+                .unwrap_err();
-+            assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
-+            assert!(!cache.entry_path(digest).exists());
-+            assert!(
-+                cache
-+                    .open_blob(digest, size, engine.as_ref(), &handle)
-+                    .is_ok()
-+            );
-+        })
-+        .await
-+        .unwrap();
-+    }
-+
-+    #[test]
-+    fn domain_cache_paths_cannot_traverse_or_alias() {
-+        let root = TempDir::new().unwrap();
-+        let a = DaxCache::domain_dir(root.path(), "a").unwrap();
-+        let b = DaxCache::domain_dir(root.path(), "b").unwrap();
-+        assert_ne!(a, b);
-+        let _worker = DaxCache::new(&a).unwrap();
-+        let worker = DaxCache::new(&b).unwrap();
-+        drop(worker);
-+        assert!(DaxCache::prune_offline(&a, false).is_err());
-+        assert!(DaxCache::prune_offline(&b, false).is_ok());
-+        for invalid in ["", ".", "..", "a/b", "A"] {
-+            assert!(DaxCache::domain_dir(root.path(), invalid).is_err());
-+        }
-+        std::os::unix::fs::symlink(a, root.path().join("domain-alias")).unwrap();
-+        assert!(DaxCache::domain_dir(root.path(), "alias").is_err());
-+    }
-+
-+    #[test]
-+    fn cache_locks_do_not_follow_symlinks_or_accept_directories() {
-+        let dir = TempDir::new().unwrap();
-+        let target = dir.path().join("target");
-+        let link = dir.path().join("lock");
-+        std::fs::write(&target, b"keep").unwrap();
-+        std::os::unix::fs::symlink(&target, &link).unwrap();
-+        assert_eq!(
-+            super::open_cache_lock(&link).unwrap_err().raw_os_error(),
-+            Some(libc::ELOOP)
-+        );
-+        assert!(super::open_cache_lock(dir.path()).is_err());
-+        assert_eq!(std::fs::read(target).unwrap(), b"keep");
-+    }
-+
-+    #[test]
-+    fn offline_prune_excludes_workers_and_preserves_unrelated_files() {
-+        let dir = TempDir::new().unwrap();
-+        let cache = DaxCache::new(dir.path()).unwrap();
-+        let peer = DaxCache::new(dir.path()).unwrap();
-+        let clone = cache.clone();
-+        drop((cache, peer));
-+        assert_eq!(
-+            DaxCache::prune_offline(dir.path(), true)
-+                .unwrap_err()
-+                .kind(),
-+            std::io::ErrorKind::WouldBlock
-+        );
-+        drop(clone);
-+        let maintenance = super::lifecycle_lock(dir.path(), true).unwrap();
-+        assert_eq!(
-+            DaxCache::new(dir.path()).unwrap_err().kind(),
-+            std::io::ErrorKind::WouldBlock
-+        );
-+        drop(maintenance);
-+
-+        let entry = dir.path().join("ab".repeat(32));
-+        let unrelated = dir.path().join("keep");
-+        let symlink = dir.path().join("cd".repeat(32));
-+        let directory = dir.path().join("ef".repeat(32));
-+        std::fs::write(&entry, b"data").unwrap();
-+        std::fs::write(&unrelated, b"keep").unwrap();
-+        std::os::unix::fs::symlink(&unrelated, &symlink).unwrap();
-+        std::fs::create_dir(&directory).unwrap();
-+        let staging = dir.path().join(".locks/0.tmp");
-+        std::fs::hard_link(&entry, &staging).unwrap();
-+        let stripe_lock = dir.path().join(".locks/0");
-+        std::fs::write(&stripe_lock, b"").unwrap();
-+        let expected = super::CachePruneStats {
-+            entries: 1,
-+            logical_bytes: 4,
-+            staging_entries: 1,
-+            staging_logical_bytes: 4,
-+        };
-+        assert_eq!(
-+            DaxCache::prune_offline(dir.path(), false).unwrap(),
-+            expected
-+        );
-+        assert!(entry.exists());
-+        assert_eq!(DaxCache::prune_offline(dir.path(), true).unwrap(), expected);
-+        assert!(!entry.exists() && !staging.exists() && stripe_lock.exists());
-+        assert!(unrelated.is_file() && symlink.is_symlink() && directory.is_dir());
-+        assert!(DaxCache::new(dir.path()).is_ok());
-+    }
-+
-+    async fn blob_engine_with_helloworld() -> Arc<dyn BlobEngine> {
-+        let blob_engine = Arc::new(gen_test_blob_engine()) as Arc<dyn BlobEngine>;
-+        let mut w = blob_engine.open_write().await;
-+        let mut contents = HELLOWORLD_BLOB_CONTENTS;
-+        tokio::io::copy(&mut contents, &mut w).await.unwrap();
-+        w.close().await.unwrap();
-+        drop(w);
-+        blob_engine
-+    }
-+
-+    fn read_all(file: &std::fs::File) -> Vec<u8> {
-+        let mut buf = Vec::new();
-+        file.try_clone().unwrap().read_to_end(&mut buf).unwrap();
-+        buf
-+    }
-+
-+    #[tokio::test]
-+    async fn materializes_blob_contents() {
-+        let dir = TempDir::new().unwrap();
-+        let blob_engine = blob_engine_with_helloworld().await;
-+        let cache = DaxCache::new(dir.path()).unwrap();
-+        let stripe = HELLOWORLD_BLOB_DIGEST.as_ref()[0] & 0x0f;
-+        let staging = dir.path().join(".locks").join(format!("{stripe:x}.tmp"));
-+        std::fs::write(&staging, "partial contents from a crashed process").unwrap();
-+
-+        let file = tokio::task::spawn_blocking({
-+            let cache = cache.clone();
-+            let blob_engine = blob_engine.clone();
-+            let handle = tokio::runtime::Handle::current();
-+            move || {
-+                cache
-+                    .open_blob(
-+                        &HELLOWORLD_BLOB_DIGEST,
-+                        HELLOWORLD_BLOB_CONTENTS.len() as u64,
-+                        blob_engine.as_ref(),
-+                        &handle,
-+                    )
-+                    .unwrap()
-+            }
-+        })
-+        .await
-+        .unwrap();
-+
-+        assert_eq!(read_all(&file), HELLOWORLD_BLOB_CONTENTS.to_vec());
-+        assert!(!staging.exists());
-+    }
-+
-+    /// Opening the same blob twice must yield descriptors for the same inode,
-+    /// since that is what makes guests share host pages.
-+    #[tokio::test]
-+    async fn repeated_open_is_the_same_file() {
-+        let dir = TempDir::new().unwrap();
-+        let blob_engine = blob_engine_with_helloworld().await;
-+        let cache = DaxCache::new(dir.path()).unwrap();
-+
-+        let (a, b) = tokio::task::spawn_blocking({
-+            let cache = cache.clone();
-+            let blob_engine = blob_engine.clone();
-+            let handle = tokio::runtime::Handle::current();
-+            move || {
-+                let a = cache
-+                    .open_blob(
-+                        &HELLOWORLD_BLOB_DIGEST,
-+                        HELLOWORLD_BLOB_CONTENTS.len() as u64,
-+                        blob_engine.as_ref(),
-+                        &handle,
-+                    )
-+                    .unwrap();
-+                let b = cache
-+                    .open_blob(
-+                        &HELLOWORLD_BLOB_DIGEST,
-+                        HELLOWORLD_BLOB_CONTENTS.len() as u64,
-+                        blob_engine.as_ref(),
-+                        &handle,
-+                    )
-+                    .unwrap();
-+                (a, b)
-+            }
-+        })
-+        .await
-+        .unwrap();
-+
-+        let (ma, mb) = (a.metadata().unwrap(), b.metadata().unwrap());
-+        assert_eq!((ma.dev(), ma.ino()), (mb.dev(), mb.ino()));
-+    }
-+
-+    /// A second cache over the same directory must reuse the entry written by
-+    /// the first, rather than materializing its own copy. This is the property
-+    /// that lets separate frontends share pages.
-+    #[tokio::test]
-+    async fn separate_caches_share_one_entry() {
-+        let dir = TempDir::new().unwrap();
-+        let blob_engine = blob_engine_with_helloworld().await;
-+
-+        let (a, b) = tokio::task::spawn_blocking({
-+            let dir = dir.path().to_path_buf();
-+            let blob_engine = blob_engine.clone();
-+            let handle = tokio::runtime::Handle::current();
-+            move || {
-+                let a = DaxCache::new(&dir)
-+                    .unwrap()
-+                    .open_blob(
-+                        &HELLOWORLD_BLOB_DIGEST,
-+                        HELLOWORLD_BLOB_CONTENTS.len() as u64,
-+                        blob_engine.as_ref(),
-+                        &handle,
-+                    )
-+                    .unwrap();
-+                let b = DaxCache::new(&dir)
-+                    .unwrap()
-+                    .open_blob(
-+                        &HELLOWORLD_BLOB_DIGEST,
-+                        HELLOWORLD_BLOB_CONTENTS.len() as u64,
-+                        blob_engine.as_ref(),
-+                        &handle,
-+                    )
-+                    .unwrap();
-+                (a, b)
-+            }
-+        })
-+        .await
-+        .unwrap();
-+
-+        let (ma, mb) = (a.metadata().unwrap(), b.metadata().unwrap());
-+        assert_eq!(
-+            (ma.dev(), ma.ino()),
-+            (mb.dev(), mb.ino()),
-+            "expected both caches to resolve to one host file"
-+        );
-+    }
-+
-+    /// Concurrent materializers must converge on the first inode published,
-+    /// rather than replacing the cache path underneath one another.
-+    #[tokio::test(flavor = "multi_thread")]
-+    async fn concurrent_caches_share_one_entry() {
-+        const NUM_MATERIALIZERS: usize = 8;
-+
-+        let dir = TempDir::new().unwrap();
-+        let mut engine = crate::blob_engine::MockBlobEngine::new();
-+        engine.expect_open_read().once().returning(|_, _| {
-+            Ok(Some(Box::new(std::io::Cursor::new(
-+                HELLOWORLD_BLOB_CONTENTS.to_vec(),
-+            ))))
-+        });
-+        let blob_engine = Arc::new(engine);
-+        let barrier = Arc::new(std::sync::Barrier::new(NUM_MATERIALIZERS));
-+
-+        let tasks = (0..NUM_MATERIALIZERS)
-+            .map(|_| {
-+                let dir = dir.path().to_path_buf();
-+                let blob_engine = blob_engine.clone();
-+                let barrier = barrier.clone();
-+                let handle = tokio::runtime::Handle::current();
-+                tokio::task::spawn_blocking(move || {
-+                    barrier.wait();
-+                    DaxCache::new(dir)
-+                        .unwrap()
-+                        .open_blob(
-+                            &HELLOWORLD_BLOB_DIGEST,
-+                            HELLOWORLD_BLOB_CONTENTS.len() as u64,
-+                            blob_engine.as_ref(),
-+                            &handle,
-+                        )
-+                        .unwrap()
-+                })
-+            })
-+            .collect::<Vec<_>>();
-+
-+        let mut inode = None;
-+        for task in tasks {
-+            let metadata = task.await.unwrap().metadata().unwrap();
-+            let current = (metadata.dev(), metadata.ino());
-+            assert_eq!(*inode.get_or_insert(current), current);
-+        }
-+    }
-+
-+    impl crate::blobstore::Reader for std::io::Cursor<Vec<u8>> {}
-+
-+    #[tokio::test]
-+    async fn corrupt_blob_does_not_publish_a_cache_entry() {
-+        let dir = TempDir::new().unwrap();
-+        let cache = DaxCache::new(dir.path()).unwrap();
-+        let mut engine = crate::blob_engine::MockBlobEngine::new();
-+        engine.expect_open_read().once().returning(|_, _| {
-+            let mut bytes = HELLOWORLD_BLOB_CONTENTS.to_vec();
-+            bytes[0] ^= 1;
-+            Ok(Some(Box::new(std::io::Cursor::new(bytes))))
-+        });
-+        let handle = tokio::runtime::Handle::current();
-+        let err = tokio::task::spawn_blocking(move || {
-+            cache.open_blob(
-+                &HELLOWORLD_BLOB_DIGEST,
-+                HELLOWORLD_BLOB_CONTENTS.len() as u64,
-+                &engine,
-+                &handle,
-+            )
-+        })
-+        .await
-+        .unwrap()
-+        .unwrap_err();
-+
-+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-+        let entries: Vec<_> = std::fs::read_dir(dir.path())
-+            .unwrap()
-+            .map(|e| e.unwrap().file_name())
-+            .collect();
-+        assert_eq!(entries, [".locks"]);
-+    }
-+
-+    #[tokio::test]
-+    async fn oversized_blob_does_not_publish_a_cache_entry() {
-+        let dir = TempDir::new().unwrap();
-+        let cache = DaxCache::new(dir.path()).unwrap();
-+        let entry = cache.entry_path(&HELLOWORLD_BLOB_DIGEST);
-+        let stripe = HELLOWORLD_BLOB_DIGEST.as_ref()[0] & 0x0f;
-+        let staging = dir.path().join(".locks").join(format!("{stripe:x}.tmp"));
-+        let expected_size = HELLOWORLD_BLOB_CONTENTS.len() as u64 - 1;
-+        let mut engine = crate::blob_engine::MockBlobEngine::new();
-+        engine.expect_open_read().once().returning(move |_, size| {
-+            assert_eq!(size, Some(expected_size));
-+            Ok(Some(Box::new(std::io::Cursor::new(
-+                HELLOWORLD_BLOB_CONTENTS.to_vec(),
-+            ))))
-+        });
-+        let handle = tokio::runtime::Handle::current();
-+        let err = tokio::task::spawn_blocking(move || {
-+            cache.open_blob(&HELLOWORLD_BLOB_DIGEST, expected_size, &engine, &handle)
-+        })
-+        .await
-+        .unwrap()
-+        .unwrap_err();
-+
-+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-+        assert!(!entry.exists());
-+        assert!(!staging.exists());
-+    }
-+
-+    #[tokio::test]
-+    async fn missing_blob_is_an_error() {
-+        let dir = TempDir::new().unwrap();
-+        let blob_engine = Arc::new(gen_test_blob_engine()) as Arc<dyn BlobEngine>;
-+        let cache = DaxCache::new(dir.path()).unwrap();
-+
-+        let err = tokio::task::spawn_blocking({
-+            let handle = tokio::runtime::Handle::current();
-+            move || {
-+                cache.open_blob(
-+                    &HELLOWORLD_BLOB_DIGEST,
-+                    HELLOWORLD_BLOB_CONTENTS.len() as u64,
-+                    blob_engine.as_ref(),
-+                    &handle,
-+                )
-+            }
-+        })
-+        .await
-+        .unwrap()
-+        .expect_err("expected a missing blob to fail");
-+
-+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-+
-+        // A failed materialization must not leave anything behind.
-+        let entries: Vec<_> = std::fs::read_dir(dir.path())
-+            .unwrap()
-+            .map(|e| e.unwrap().file_name())
-+            .collect();
-+        assert_eq!(entries, [".locks"], "leftover files: {entries:?}");
-+    }
-+}
-+
-+#[tokio::test]
-+async fn stalled_materialization_cleans_staging_without_publishing() {
-+    use crate::blob_engine::Error;
-+    use crate::fixtures::HELLOWORLD_BLOB_DIGEST;
-+    use std::time::Duration;
-+
-+    struct Stalled;
-+    #[tonic::async_trait]
-+    impl BlobEngine for Stalled {
-+        async fn has(&self, _: &B3Digest) -> Result<bool, Error> {
-+            Ok(true)
-+        }
-+        async fn open_read(
-+            &self,
-+            _: &B3Digest,
-+            _: Option<u64>,
-+        ) -> Result<Option<Box<dyn crate::blobstore::Reader>>, Error> {
-+            std::future::pending().await
-+        }
-+        async fn open_write<'a>(&'a self) -> Box<dyn crate::blobstore::Writer + 'a> {
-+            unreachable!()
-+        }
-+    }
-+
-+    let dir = tempfile::TempDir::new().unwrap();
-+    let cache = DaxCache::new(dir.path()).unwrap();
-+    let path = cache.entry_path(&HELLOWORLD_BLOB_DIGEST);
-+    let temp = dir.path().join(".locks/fixture.tmp");
-+    let handle = tokio::runtime::Handle::current();
-+    let err = tokio::task::spawn_blocking(move || {
-+        let err = cache
-+            .materialize(
-+                &HELLOWORLD_BLOB_DIGEST,
-+                1,
-+                &path,
-+                &temp,
-+                &Stalled,
-+                &handle,
-+                Duration::from_millis(10),
-+            )
-+            .unwrap_err();
-+        assert!(!path.exists());
-+        assert!(!temp.exists());
-+        err
-+    })
-+    .await
-+    .unwrap();
-+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-+}
 diff --git a/snix/castore/src/fs/dax_tests.rs b/snix/castore/src/fs/dax_tests.rs
 new file mode 100644
-index 000000000..9f8f49786
+index 000000000..7474b56e3
 --- /dev/null
 +++ b/snix/castore/src/fs/dax_tests.rs
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,305 @@
 +//! Per-inode DAX negotiation and marking.
 +//!
 +//! These drive the [FileSystem] trait directly rather than through a mount:
@@ -1904,7 +1002,6 @@ index 000000000..9f8f49786
 +    abi::fuse_abi::{FUSE_ATTR_DAX, KERNEL_MINOR_VERSION},
 +    api::filesystem::{Context, FileSystem, FsOptions, ROOT_ID},
 +};
-+use tempfile::TempDir;
 +
 +use crate::{
 +    Directory, Node, PathComponent,
@@ -1912,9 +1009,27 @@ index 000000000..9f8f49786
 +    blob_engine::{BlobEngine, MockBlobEngine},
 +    directoryservice::DirectoryService,
 +    fixtures,
-+    fs::{FSSettings, SnixStoreFs, dax::DaxCache},
++    fs::{FSSettings, SnixStoreFs, dax::DaxBacking},
 +    utils::gen_test_blob_engine,
 +};
++
++struct TestBacking;
++
++impl DaxBacking<dyn BlobEngine> for TestBacking {
++    fn admits_blob_size(&self, _: u64) -> bool {
++        true
++    }
++
++    fn open_blob(
++        &self,
++        _: &crate::B3Digest,
++        _: u64,
++        _: &(dyn BlobEngine + 'static),
++        _: &tokio::runtime::Handle,
++    ) -> std::io::Result<Arc<std::fs::File>> {
++        panic!("inode negotiation must not open a backing file");
++    }
++}
 +
 +const ROOT: &str = "00000000000000000000000000000000-test";
 +
@@ -1925,7 +1040,7 @@ index 000000000..9f8f49786
 +///
 +/// Both files are the same blob, so the only thing that can distinguish them
 +/// is what the tree declares.
-+async fn mk_fs(declaration: &str, dax_cache: Option<DaxCache>) -> Arc<Fs> {
++async fn mk_fs(declaration: &str, dax_backing: Option<TestBacking>) -> Arc<Fs> {
 +    let blob_engine = Arc::new(gen_test_blob_engine()) as Arc<dyn BlobEngine>;
 +    let directory_service =
 +        Arc::new(crate::utils::gen_test_directory_service()) as Arc<dyn DirectoryService>;
@@ -1989,15 +1104,13 @@ index 000000000..9f8f49786
 +        blob_engine,
 +        directory_service,
 +        Arc::new(root_nodes),
-+        FSSettings {
-+            fsmeta_path: Some("nix-support/fsmeta".parse().unwrap()),
-+            ..Default::default()
-+        },
++        FSSettings::default(),
 +        tokio::runtime::Handle::current(),
-+    );
++    )
++    .with_fsmeta_path("nix-support/fsmeta".parse().unwrap());
 +
-+    Arc::new(match dax_cache {
-+        Some(cache) => fs.with_dax_cache(cache),
++    Arc::new(match dax_backing {
++        Some(cache) => fs.with_dax_backing(cache),
 +        None => fs,
 +    })
 +}
@@ -2032,13 +1145,14 @@ index 000000000..9f8f49786
 +/// materialize blobs, exactly the file the tree named is marked.
 +#[tokio::test]
 +async fn marks_only_what_the_tree_declares() {
-+    let dir = TempDir::new().unwrap();
-+    let fs = mk_fs(&declaring_hello(), Some(DaxCache::new(dir.path()).unwrap())).await;
++    let fs = mk_fs(&declaring_hello(), Some(TestBacking)).await;
 +
-+    assert!(
-+        KERNEL_MINOR_VERSION >= 36,
-+        "per-inode DAX was introduced in FUSE 7.36"
-+    );
++    const {
++        assert!(
++            KERNEL_MINOR_VERSION >= 36,
++            "per-inode DAX was introduced in FUSE 7.36"
++        )
++    };
 +
 +    let opts = fs
 +        .init(FsOptions::INIT_EXT | FsOptions::PERFILE_DAX)
@@ -2063,8 +1177,7 @@ index 000000000..9f8f49786
 +/// Looking the unmarked one up first must not change the answer for either.
 +#[tokio::test]
 +async fn marking_does_not_depend_on_lookup_order() {
-+    let dir = TempDir::new().unwrap();
-+    let fs = mk_fs(&declaring_hello(), Some(DaxCache::new(dir.path()).unwrap())).await;
++    let fs = mk_fs(&declaring_hello(), Some(TestBacking)).await;
 +    fs.init(FsOptions::PERFILE_DAX).unwrap();
 +
 +    assert_eq!(
@@ -2085,8 +1198,7 @@ index 000000000..9f8f49786
 +/// including sharing one inode between two names for one blob.
 +#[tokio::test]
 +async fn a_tree_declaring_nothing_is_unaffected() {
-+    let dir = TempDir::new().unwrap();
-+    let fs = mk_fs("# nothing\n", Some(DaxCache::new(dir.path()).unwrap())).await;
++    let fs = mk_fs("# nothing\n", Some(TestBacking)).await;
 +    fs.init(FsOptions::PERFILE_DAX).unwrap();
 +
 +    let hello = lookup(&fs, &[ROOT, "bin", "hello"]).await;
@@ -2103,8 +1215,7 @@ index 000000000..9f8f49786
 +/// A guest that never offered to decide per inode gets no marks.
 +#[tokio::test]
 +async fn without_guest_support_nothing_is_marked() {
-+    let dir = TempDir::new().unwrap();
-+    let fs = mk_fs(&declaring_hello(), Some(DaxCache::new(dir.path()).unwrap())).await;
++    let fs = mk_fs(&declaring_hello(), Some(TestBacking)).await;
 +
 +    assert!(
 +        !fs.init(FsOptions::empty())
@@ -2136,7 +1247,7 @@ index 000000000..9f8f49786
 +
 +/// Opening and releasing a regular file without issuing an ordinary `read`
 +/// must not call `BlobEngine::open_read` (DAX files are materialized via
-+/// `DaxCache` instead).
++/// the DAX backing instead).
 +#[tokio::test]
 +async fn open_and_release_does_not_open_blob_reader() {
 +    let mut blob_engine = MockBlobEngine::new();
@@ -2146,7 +1257,7 @@ index 000000000..9f8f49786
 +    let root_nodes = BTreeMap::from([(
 +        ROOT.try_into().unwrap(),
 +        Node::File {
-+            digest: crate::fixtures::HELLOWORLD_BLOB_DIGEST,
++            digest: *crate::fixtures::HELLOWORLD_BLOB_DIGEST,
 +            size: crate::fixtures::HELLOWORLD_BLOB_CONTENTS.len() as u64,
 +            executable: false,
 +        },
@@ -2182,527 +1293,12 @@ index 000000000..9f8f49786
 +    .await
 +    .unwrap();
 +}
-diff --git a/snix/castore/src/fs/fuse/tests.rs b/snix/castore/src/fs/fuse/tests.rs
-index 9c1ed3dd2..b9b3c9478 100644
---- a/snix/castore/src/fs/fuse/tests.rs
-+++ b/snix/castore/src/fs/fuse/tests.rs
-@@ -308,6 +308,7 @@ async fn root_with_listing() {
-             list_root: true, /* allow listing */
-             uid_gid_override: None,
-             show_xattr: false,
-+            fsmeta_path: None,
-         },
-     )
-     .expect("must succeed");
-@@ -602,6 +603,7 @@ async fn uid_gid_override() {
-             list_root: false,
-             uid_gid_override: Some((1000, 100)),
-             show_xattr: false,
-+            fsmeta_path: None,
-         },
-     )
-     .expect("must succeed");
-@@ -645,6 +647,7 @@ async fn xattr() {
-             list_root: false,
-             uid_gid_override: None,
-             show_xattr: true, /* support xattr */
-+            fsmeta_path: None,
-         },
-     )
-     .expect("must succeed");
-diff --git a/snix/castore/src/fs/index/builder.rs b/snix/castore/src/fs/index/builder.rs
-new file mode 100644
-index 000000000..0fa6240f5
---- /dev/null
-+++ b/snix/castore/src/fs/index/builder.rs
-@@ -0,0 +1,481 @@
-+//! Building an index by walking a set of roots through the directory service.
-+//!
-+//! This is the offline half of the shared index: it resolves the whole closure
-+//! of the given roots once — every directory fetched, every declaration
-+//! evaluated — assigns each distinct identity a dense inode number, and hands
-+//! the result to [format::write]. Assigning inodes here, at build time, is what
-+//! frees a serving daemon from ever fetching a directory or replicating this
-+//! metadata on its heap.
-+
-+use std::{collections::HashMap, sync::Arc};
-+
-+use crate::{B3Digest, Node, attrs::AttrTree, directoryservice::DirectoryService};
-+
-+use super::format::{
-+    self, DIRENT_SIZE, HEADER_SIZE, INODE_BASE, RECORD_SIZE, RecordAttrs, RecordSpec,
-+};
-+
-+/// A root to index: its basename, its node, and what the tree declares about
-+/// itself (the attribute subtree applying at and below it).
-+pub type Root = (crate::path::PathComponent, Node, Arc<AttrTree>);
-+
-+#[derive(Debug, thiserror::Error)]
-+pub enum BuildError {
-+    #[error("resolving directory {digest}: {source}")]
-+    DirectoryService {
-+        digest: B3Digest,
-+        #[source]
-+        source: crate::directoryservice::Error,
-+    },
-+    #[error("directory {0} is referenced but not in the store; the index would be incomplete")]
-+    Incomplete(B3Digest),
-+    #[error("the index would hold {0} inodes, more than can be addressed")]
-+    TooManyInodes(usize),
-+    #[error("metadata index exceeds 256 MiB")]
-+    IndexTooLarge,
-+}
-+
-+/// What distinguishes one inode from another: exactly the keys the inode tracker
-+/// uses, so the index and a live tracker agree on which nodes share an inode.
-+#[derive(PartialEq, Eq, Hash)]
-+enum Identity {
-+    /// digest, executable, declared-subtree identity
-+    File(B3Digest, bool, B3Digest),
-+    /// digest, declared-subtree identity
-+    Directory(B3Digest, B3Digest),
-+    /// target
-+    Symlink(bytes::Bytes),
-+}
-+
-+/// Resolves the given attributes at a node into what the format stores: the DAX
-+/// hint and the served extended attributes, sorted by name.
-+fn record_attrs(attrs: &AttrTree) -> RecordAttrs {
-+    let na = attrs.attrs();
-+    RecordAttrs {
-+        dax: na.dax,
-+        xattrs: na
-+            .xattrs
-+            .iter()
-+            .map(|(name, value)| (name.as_bytes().to_vec(), value.to_vec()))
-+            .collect(),
-+    }
-+}
-+
-+/// A directory awaiting expansion: the record it will populate, and the digest
-+/// and declared subtree to expand it with.
-+struct Pending {
-+    record: usize,
-+    digest: B3Digest,
-+    attrs: Arc<AttrTree>,
-+}
-+
-+/// Lower bound on the serialized size. Charge before retaining traversal state.
-+struct FixedBudget(usize);
-+
-+impl FixedBudget {
-+    fn new() -> Self {
-+        Self(super::MAX_PUBLISHED_BYTES - HEADER_SIZE)
-+    }
-+
-+    fn charge(&mut self, bytes: usize) -> Result<(), BuildError> {
-+        self.0 = self.0.checked_sub(bytes).ok_or(BuildError::IndexTooLarge)?;
-+        Ok(())
-+    }
-+}
-+
-+#[derive(Default)]
-+struct Builder {
-+    records: Vec<RecordSpec>,
-+    identities: HashMap<Identity, usize>,
-+    queue: std::collections::VecDeque<Pending>,
-+}
-+
-+impl Builder {
-+    /// Assigns `node` its inode, allocating a fresh one the first time an
-+    /// identity is seen and returning the existing one otherwise. A newly
-+    /// allocated directory is queued for expansion.
-+    fn intern(
-+        &mut self,
-+        node: &Node,
-+        attrs: Arc<AttrTree>,
-+        budget: &mut FixedBudget,
-+    ) -> Result<u64, BuildError> {
-+        let identity = match node {
-+            Node::File {
-+                digest, executable, ..
-+            } => Identity::File(*digest, *executable, *attrs.id()),
-+            Node::Directory { digest, .. } => Identity::Directory(*digest, *attrs.id()),
-+            Node::Symlink { target } => Identity::Symlink(target.clone().into()),
-+        };
-+
-+        if let Some(&record) = self.identities.get(&identity) {
-+            return Ok(INODE_BASE + record as u64);
-+        }
-+
-+        budget.charge(RECORD_SIZE)?;
-+        let record = self.records.len();
-+        let spec = match node {
-+            Node::File {
-+                digest,
-+                size,
-+                executable,
-+            } => RecordSpec::File {
-+                digest: *digest,
-+                size: *size,
-+                executable: *executable,
-+                attrs: record_attrs(&attrs),
-+            },
-+            Node::Directory { digest, size } => {
-+                self.queue.push_back(Pending {
-+                    record,
-+                    digest: *digest,
-+                    attrs: attrs.clone(),
-+                });
-+                RecordSpec::Directory {
-+                    digest: *digest,
-+                    size: *size,
-+                    attrs: record_attrs(&attrs),
-+                    children: Vec::new(),
-+                }
-+            }
-+            Node::Symlink { target } => RecordSpec::Symlink {
-+                target: target.as_ref().to_vec(),
-+            },
-+        };
-+
-+        self.records.push(spec);
-+        self.identities.insert(identity, record);
-+        Ok(INODE_BASE + record as u64)
-+    }
-+}
-+
-+/// Builds an index over `roots`, resolving their whole closure through
-+/// `directory_service`, and returns the serialized bytes.
-+///
-+/// Roots are indexed in basename order and each directory's children in their
-+/// stored (sorted) order, so the walk — and therefore the output — is a
-+/// deterministic function of the store's contents.
-+pub async fn build_from_roots<DS>(
-+    directory_service: &DS,
-+    roots: impl IntoIterator<Item = Root>,
-+) -> Result<Vec<u8>, BuildError>
-+where
-+    DS: DirectoryService + ?Sized,
-+{
-+    let mut budget = FixedBudget::new();
-+    let mut sorted_roots = Vec::new();
-+    for root in roots {
-+        budget.charge(DIRENT_SIZE)?;
-+        sorted_roots.push(root);
-+    }
-+    sorted_roots.sort_by(|a, b| a.0.cmp(&b.0));
-+
-+    let mut builder = Builder::default();
-+    let mut root_entries = Vec::new();
-+    for (name, node, attrs) in sorted_roots {
-+        let ino = builder.intern(&node, attrs, &mut budget)?;
-+        root_entries.push((name.as_ref().to_vec(), ino));
-+    }
-+
-+    // Expand queued directories in first-encounter (FIFO) order.
-+    while let Some(pending) = builder.queue.pop_front() {
-+        let directory = directory_service
-+            .get(&pending.digest)
-+            .await
-+            .map_err(|source| BuildError::DirectoryService {
-+                digest: pending.digest,
-+                source,
-+            })?
-+            .ok_or(BuildError::Incomplete(pending.digest))?;
-+
-+        let mut children = Vec::new();
-+        for (name, node) in directory.into_nodes() {
-+            budget.charge(DIRENT_SIZE)?;
-+            let child_attrs = pending.attrs.child(&name);
-+            let ino = builder.intern(&node, child_attrs, &mut budget)?;
-+            children.push((name.as_ref().to_vec(), ino));
-+        }
-+
-+        if let RecordSpec::Directory { children: slot, .. } = &mut builder.records[pending.record] {
-+            *slot = children;
-+        }
-+    }
-+
-+    if u32::try_from(builder.records.len()).is_err() {
-+        return Err(BuildError::TooManyInodes(builder.records.len()));
-+    }
-+
-+    format::write_bounded(&builder.records, &root_entries, super::MAX_PUBLISHED_BYTES)
-+        .ok_or(BuildError::IndexTooLarge)
-+}
-+
-+/// Builds an index over `roots`, resolving what each root declares about itself
-+/// from the file named by `fsmeta_path` inside it, exactly as the serving
-+/// filesystem would.
-+///
-+/// This is the convenience the index builders reach for: the caller supplies the
-+/// roots (from a `PathInfoService`, or the children of a directory) and the
-+/// declaration convention, and this reads and evaluates each declaration through
-+/// the blob and directory services before walking. A declaration that is
-+/// missing, unreadable or malformed yields the empty declaration, just as it
-+/// does when serving.
-+pub async fn build_from_root_nodes<BE, DS>(
-+    blob_engine: &BE,
-+    directory_service: &DS,
-+    roots: impl IntoIterator<Item = (crate::path::PathComponent, Node)>,
-+    fsmeta_path: Option<&crate::Path>,
-+) -> Result<Vec<u8>, BuildError>
-+where
-+    BE: crate::blob_engine::BlobEngine + ?Sized,
-+    DS: DirectoryService + ?Sized,
-+{
-+    let mut resolved = Vec::new();
-+    let mut budget = FixedBudget::new();
-+    for (name, node) in roots {
-+        budget.charge(DIRENT_SIZE)?;
-+        let attrs = resolve_declaration(blob_engine, directory_service, &node, fsmeta_path).await;
-+        resolved.push((name, node, attrs));
-+    }
-+    build_from_roots(directory_service, resolved).await
-+}
-+
-+/// Reads what `root_node` declares about itself, from `fsmeta_path` inside it.
-+///
-+/// Everything about it is a hint, so every failure — no path configured, no such
-+/// file, unreadable, oversized, unparseable — yields the empty declaration.
-+async fn resolve_declaration<BE, DS>(
-+    blob_engine: &BE,
-+    directory_service: &DS,
-+    root_node: &Node,
-+    fsmeta_path: Option<&crate::Path>,
-+) -> Arc<AttrTree>
-+where
-+    BE: crate::blob_engine::BlobEngine + ?Sized,
-+    DS: DirectoryService + ?Sized,
-+{
-+    let Some(fsmeta_path) = fsmeta_path else {
-+        return AttrTree::empty();
-+    };
-+    match read_declaration(blob_engine, directory_service, root_node, fsmeta_path).await {
-+        Ok(Some(tree)) => tree,
-+        Ok(None) => AttrTree::empty(),
-+        Err(err) => {
-+            tracing::debug!(%err, "ignoring filesystem attribute declaration");
-+            AttrTree::empty()
-+        }
-+    }
-+}
-+
-+async fn read_declaration<BE, DS>(
-+    blob_engine: &BE,
-+    directory_service: &DS,
-+    root_node: &Node,
-+    fsmeta_path: &crate::Path,
-+) -> std::io::Result<Option<Arc<AttrTree>>>
-+where
-+    BE: crate::blob_engine::BlobEngine + ?Sized,
-+    DS: DirectoryService + ?Sized,
-+{
-+    use std::io;
-+    use tokio::io::AsyncReadExt;
-+
-+    let Node::Directory { digest, .. } = root_node else {
-+        // A root which is a single file or symlink has nowhere to put one.
-+        return Ok(None);
-+    };
-+
-+    let mut digest = *digest;
-+    let mut components = fsmeta_path.components().peekable();
-+
-+    let file = loop {
-+        let Some(name) = components.next() else {
-+            return Ok(None);
-+        };
-+
-+        let Some(directory) = directory_service
-+            .get(&digest)
-+            .await
-+            .map_err(io::Error::other)?
-+        else {
-+            return Ok(None);
-+        };
-+
-+        let Some((_, node)) = directory.nodes().find(|(n, _)| **n == name) else {
-+            return Ok(None);
-+        };
-+
-+        match (node, components.peek()) {
-+            (Node::Directory { digest: child, .. }, Some(_)) => digest = *child,
-+            (node @ Node::File { .. }, None) => break node.clone(),
-+            _ => return Ok(None),
-+        }
-+    };
-+
-+    let Node::File { digest, size, .. } = &file else {
-+        return Ok(None);
-+    };
-+
-+    if *size > crate::attrs::MAX_SIZE as u64 {
-+        return Err(io::Error::other(format!(
-+            "declaration is {size} bytes, larger than the limit"
-+        )));
-+    }
-+
-+    let reader = blob_engine
-+        .open_read(digest, Some(*size))
-+        .await
-+        .map_err(io::Error::other)?
-+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found"))?;
-+    // Do not trust a service to return exactly the recorded size; read at most
-+    // one byte past the parser's limit, enough for it to reject the input.
-+    let mut reader = reader.take((crate::attrs::MAX_SIZE + 1) as u64);
-+    let mut buf = Vec::with_capacity(*size as usize);
-+    reader.read_to_end(&mut buf).await?;
-+
-+    AttrTree::parse(&buf).map(Some).map_err(io::Error::other)
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    use crate::fs::index::{Record, SharedIndex};
-+    use crate::{Directory, Node, attrs::ATTR_DAX, path::PathComponent};
-+
-+    fn blob(n: u8) -> B3Digest {
-+        B3Digest::try_from(&[n; 32][..]).unwrap()
-+    }
-+
-+    fn file(digest: B3Digest, executable: bool) -> Node {
-+        Node::File {
-+            digest,
-+            size: 1,
-+            executable,
-+        }
-+    }
-+
-+    fn dir_node(d: &Directory) -> Node {
-+        Node::Directory {
-+            digest: d.digest(),
-+            size: d.size(),
-+        }
-+    }
-+
-+    fn pc(s: &str) -> PathComponent {
-+        s.try_into().unwrap()
-+    }
-+
-+    async fn service_with(dirs: Vec<Directory>) -> impl DirectoryService {
-+        let ds = crate::utils::gen_test_directory_service();
-+        for d in dirs {
-+            ds.put(d).await.unwrap();
-+        }
-+        ds
-+    }
-+
-+    #[tokio::test]
-+    async fn walks_a_tree_and_dedups_by_identity() {
-+        // sub/ holds a symlink; root holds a file and sub. The same blob appears
-+        // as root/f and sub/f, so the two must share one inode.
-+        let sub = Directory::try_from_iter([
-+            (
-+                pc("s"),
-+                Node::Symlink {
-+                    target: "elsewhere".try_into().unwrap(),
-+                },
-+            ),
-+            (pc("f"), file(blob(7), false)),
-+        ])
-+        .unwrap();
-+        let root = Directory::try_from_iter([
-+            (pc("f"), file(blob(7), false)),
-+            (pc("sub"), dir_node(&sub)),
-+        ])
-+        .unwrap();
-+
-+        let ds = service_with(vec![sub.clone(), root.clone()]).await;
-+        let roots = vec![(pc("r"), dir_node(&root), AttrTree::empty())];
-+        let bytes = build_from_roots(&ds, roots).await.expect("build");
-+        let idx = SharedIndex::from_bytes(bytes).expect("valid");
-+
-+        let r = idx.lookup_root(b"r").expect("root present");
-+        let f = idx.lookup_child(r, b"f").expect("root/f");
-+        let sub_ino = idx.lookup_child(r, b"sub").expect("root/sub");
-+        let f2 = idx.lookup_child(sub_ino, b"f").expect("sub/f");
-+        assert_eq!(f, f2, "identical files must share an inode");
-+
-+        assert!(matches!(idx.record(f), Some(Record::File { .. })));
-+        let s = idx.lookup_child(sub_ino, b"s").expect("sub/s");
-+        assert!(matches!(
-+            idx.record(s),
-+            Some(Record::Symlink { target }) if target == b"elsewhere",
-+        ));
-+    }
-+
-+    #[tokio::test]
-+    async fn the_same_store_builds_byte_identically() {
-+        let d = Directory::try_from_iter([(pc("a"), file(blob(1), false))]).unwrap();
-+        let roots = || vec![(pc("p"), dir_node(&d), AttrTree::empty())];
-+
-+        let ds = service_with(vec![d.clone()]).await;
-+        let a = build_from_roots(&ds, roots()).await.unwrap();
-+        let b = build_from_roots(&ds, roots()).await.unwrap();
-+        assert_eq!(a, b, "the same store must produce the same bytes");
-+    }
-+
-+    #[tokio::test]
-+    async fn declared_attributes_split_an_inode() {
-+        // Two directories a/ and b/ both hold the same blob as `f`, but the
-+        // declaration marks only a/f for DAX. They must not share an inode.
-+        let a = Directory::try_from_iter([(pc("f"), file(blob(3), false))]).unwrap();
-+        let b = Directory::try_from_iter([(pc("f"), file(blob(3), false))]).unwrap();
-+        let root =
-+            Directory::try_from_iter([(pc("a"), dir_node(&a)), (pc("b"), dir_node(&b))]).unwrap();
-+
-+        let ds = service_with(vec![a.clone(), b.clone(), root.clone()]).await;
-+        let declared = AttrTree::parse(format!("{ATTR_DAX} a/f\n").as_bytes()).unwrap();
-+        let roots = vec![(pc("r"), dir_node(&root), declared)];
-+        let idx = SharedIndex::from_bytes(build_from_roots(&ds, roots).await.unwrap()).unwrap();
-+
-+        let r = idx.lookup_root(b"r").unwrap();
-+        let a_ino = idx.lookup_child(r, b"a").unwrap();
-+        let b_ino = idx.lookup_child(r, b"b").unwrap();
-+        let a_f = idx.lookup_child(a_ino, b"f").unwrap();
-+        let b_f = idx.lookup_child(b_ino, b"f").unwrap();
-+
-+        assert_ne!(a_f, b_f, "different declarations must not share an inode");
-+        assert!(matches!(
-+            idx.record(a_f),
-+            Some(Record::File { dax: true, .. })
-+        ));
-+        assert!(matches!(
-+            idx.record(b_f),
-+            Some(Record::File { dax: false, .. })
-+        ));
-+    }
-+
-+    #[tokio::test]
-+    async fn a_missing_directory_is_an_error() {
-+        // A root pointing at a directory that was never persisted.
-+        let ds = crate::utils::gen_test_directory_service();
-+        let roots = vec![(
-+            pc("r"),
-+            Node::Directory {
-+                digest: blob(9),
-+                size: 1,
-+            },
-+            AttrTree::empty(),
-+        )];
-+        assert!(matches!(
-+            build_from_roots(&ds, roots).await,
-+            Err(BuildError::Incomplete(_)),
-+        ));
-+    }
-+}
-+
-+#[test]
-+fn fixed_budget_accepts_exact_fit_then_refuses_more_work() {
-+    let mut budget = FixedBudget(RECORD_SIZE + DIRENT_SIZE);
-+    budget.charge(RECORD_SIZE).unwrap();
-+    budget.charge(DIRENT_SIZE).unwrap();
-+    assert!(matches!(budget.charge(1), Err(BuildError::IndexTooLarge)));
-+}
 diff --git a/snix/castore/src/fs/index/format.rs b/snix/castore/src/fs/index/format.rs
 new file mode 100644
-index 000000000..ef70cb9d2
+index 000000000..8629a6edd
 --- /dev/null
 +++ b/snix/castore/src/fs/index/format.rs
-@@ -0,0 +1,1170 @@
+@@ -0,0 +1,1171 @@
 +//! The on-disk layout of a shared metadata index, and the code that writes and
 +//! reads it.
 +//!
@@ -2874,7 +1470,8 @@ index 000000000..ef70cb9d2
 +    write_bounded(records, roots, usize::MAX).expect("addressable index")
 +}
 +
-+pub(super) fn write_bounded(
++/// Serializes an index if its complete encoded size fits within `limit`.
++pub fn write_bounded(
 +    records: &[RecordSpec],
 +    roots: &[(Vec<u8>, u64)],
 +    limit: usize,
@@ -3027,7 +1624,7 @@ index 000000000..ef70cb9d2
 +}
 +
 +fn align(out: &mut Vec<u8>) {
-+    while out.len() % 8 != 0 {
++    while !out.len().is_multiple_of(8) {
 +        out.push(0);
 +    }
 +}
@@ -3233,7 +1830,7 @@ index 000000000..ef70cb9d2
 +                .checked_mul(size as u64)
 +                .ok_or(IndexError::BadSection(name))?;
 +            let end = off.checked_add(bytes).ok_or(IndexError::BadSection(name))?;
-+            if off % 8 != 0 || end > file_len {
++            if !off.is_multiple_of(8) || end > file_len {
 +                return Err(IndexError::BadSection(name));
 +            }
 +            Ok(())
@@ -3991,10 +2588,10 @@ index 000000000..6c6fb6e2f
 +}
 diff --git a/snix/castore/src/fs/index/mod.rs b/snix/castore/src/fs/index/mod.rs
 new file mode 100644
-index 000000000..e6cf73270
+index 000000000..cf6a0209a
 --- /dev/null
 +++ b/snix/castore/src/fs/index/mod.rs
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,157 @@
 +//! A shared, mmapable, read-only metadata index for the castore filesystem.
 +//!
 +//! Serving a store over virtio-fs, snix-castore assigns an inode to every
@@ -4011,7 +2608,7 @@ index 000000000..e6cf73270
 +//!
 +//! # Identity and determinism
 +//!
-+//! Inode numbers are assigned once, when the index is [built][build_from_roots]:
++//! Inode numbers are assigned once, when the index is built:
 +//! the builder walks the roots through the directory service exactly as the
 +//! filesystem would, evaluating the same attribute declarations, and gives every
 +//! distinct identity — the same [FileKey]/[DirKey]/symlink-target the inode
@@ -4024,14 +2621,12 @@ index 000000000..e6cf73270
 +//! [FileKey]: super::inode_tracker
 +//! [DirKey]: super::inode_tracker
 +
-+mod builder;
 +mod format;
 +mod mmap;
 +
-+pub use builder::{BuildError, build_from_root_nodes, build_from_roots};
 +pub use format::{
 +    DIRENT_SIZE, HEADER_SIZE, INODE_BASE, Index, IndexError, Kind, RECORD_SIZE, Record,
-+    RecordAttrs, RecordSpec, VERSION, write,
++    RecordAttrs, RecordSpec, VERSION, write, write_bounded,
 +};
 +
 +use std::{fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::Path};
@@ -4153,424 +2748,6 @@ index 000000000..e6cf73270
 +            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 +        }
 +    }
-+}
-diff --git a/snix/castore/src/fs/index_tests.rs b/snix/castore/src/fs/index_tests.rs
-new file mode 100644
-index 000000000..418bbb74b
---- /dev/null
-+++ b/snix/castore/src/fs/index_tests.rs
-@@ -0,0 +1,412 @@
-+//! Serving a filesystem from a shared metadata index.
-+//!
-+//! These drive the [FileSystem] trait directly, as the FUSE and virtio-fs
-+//! daemons do, over a filesystem whose inodes come from an index built offline.
-+//! The directory service handed to the serving filesystem is a mock that must
-+//! never be called: proving the index answers metadata on its own is the whole
-+//! point.
-+
-+use std::{collections::BTreeMap, ffi::CString, io::Cursor, sync::Arc};
-+
-+use fuse_backend_rs::api::filesystem::{Context, FileSystem, ROOT_ID};
-+
-+use crate::{
-+    Directory, Node, PathComponent,
-+    attrs::AttrTree,
-+    blob_engine::BlobEngine,
-+    directoryservice::{DirectoryService, MockDirectoryService},
-+    fs::{
-+        FSSettings, SnixStoreFs,
-+        index::{SharedIndex, build_from_roots},
-+    },
-+    utils::gen_test_blob_engine,
-+};
-+
-+const ROOT: &str = "00000000000000000000000000000000-root";
-+
-+type Fs =
-+    SnixStoreFs<dyn BlobEngine, Arc<dyn DirectoryService>, Arc<BTreeMap<PathComponent, Node>>>;
-+
-+fn pc(s: &str) -> PathComponent {
-+    s.try_into().unwrap()
-+}
-+
-+/// Builds a tree — `bin/hello`, `share/doc` (both one blob) and a symlink — with
-+/// the given declaration applying to it, and returns the serialized index plus
-+/// the blob service backing the file contents.
-+async fn sample_index(declaration: &str) -> (Vec<u8>, Arc<dyn BlobEngine>) {
-+    let blob_engine = Arc::new(gen_test_blob_engine()) as Arc<dyn BlobEngine>;
-+    let directory_service = crate::utils::gen_test_directory_service();
-+
-+    let mut w = blob_engine.open_write().await;
-+    tokio::io::copy(&mut Cursor::new(crate::fixtures::BLOB_A.to_vec()), &mut w)
-+        .await
-+        .unwrap();
-+    w.close().await.unwrap();
-+
-+    let blob_a = Node::File {
-+        digest: *crate::fixtures::BLOB_A_DIGEST,
-+        size: crate::fixtures::BLOB_A.len() as u64,
-+        executable: false,
-+    };
-+
-+    let mk_dir = async |name: &str, node: Node| -> Node {
-+        let d = Directory::try_from_iter([(pc(name), node)]).unwrap();
-+        directory_service.put(d.clone()).await.unwrap();
-+        Node::Directory {
-+            digest: d.digest(),
-+            size: d.size(),
-+        }
-+    };
-+
-+    let bin = mk_dir("hello", blob_a.clone()).await;
-+    let share = mk_dir("doc", blob_a).await;
-+
-+    let root = Directory::try_from_iter([
-+        (pc("bin"), bin),
-+        (
-+            pc("link"),
-+            Node::Symlink {
-+                target: "somewhere".try_into().unwrap(),
-+            },
-+        ),
-+        (pc("share"), share),
-+    ])
-+    .unwrap();
-+    directory_service.put(root.clone()).await.unwrap();
-+
-+    let root_node = Node::Directory {
-+        digest: root.digest(),
-+        size: root.size(),
-+    };
-+    let declared = AttrTree::parse(declaration.as_bytes()).unwrap();
-+    let bytes = build_from_roots(&directory_service, [(pc(ROOT), root_node, declared)])
-+        .await
-+        .expect("build index");
-+
-+    (bytes, blob_engine)
-+}
-+
-+/// A serving filesystem over `bytes`, whose directory service must never be
-+/// consulted: everything the index covers is answered from the mapping.
-+fn indexed_fs(bytes: Vec<u8>, blob_engine: Arc<dyn BlobEngine>) -> Arc<Fs> {
-+    let mut directory_service = MockDirectoryService::new();
-+    directory_service.expect_get().times(0);
-+
-+    let fs = SnixStoreFs::new(
-+        blob_engine,
-+        Arc::new(directory_service) as Arc<dyn DirectoryService>,
-+        Arc::new(BTreeMap::new()),
-+        FSSettings {
-+            list_root: true,
-+            show_xattr: true,
-+            ..Default::default()
-+        },
-+        tokio::runtime::Handle::current(),
-+    )
-+    .with_index(SharedIndex::from_bytes(bytes).expect("valid index"));
-+
-+    Arc::new(fs)
-+}
-+
-+/// Filesystem calls block on the tokio handle, so they must run off the runtime
-+/// thread, exactly as the daemons run them.
-+async fn on_fs<T: Send + 'static>(fs: &Arc<Fs>, f: impl FnOnce(&Fs) -> T + Send + 'static) -> T {
-+    let fs = fs.clone();
-+    tokio::task::spawn_blocking(move || f(&fs)).await.unwrap()
-+}
-+
-+async fn lookup_path(fs: &Arc<Fs>, path: &[&str]) -> fuse_backend_rs::api::filesystem::Entry {
-+    let path: Vec<CString> = path.iter().map(|p| CString::new(*p).unwrap()).collect();
-+    on_fs(fs, move |fs| {
-+        let mut ino = ROOT_ID;
-+        let mut entry = None;
-+        for name in &path {
-+            let e = fs.lookup(&Context::default(), ino, name).expect("lookup");
-+            ino = e.inode;
-+            entry = Some(e);
-+        }
-+        entry.expect("at least one component")
-+    })
-+    .await
-+}
-+
-+/// The point of a *shared* index: two filesystems over the same file report the
-+/// same inode for the same path, with no coordination beyond the artifact.
-+#[tokio::test]
-+async fn two_filesystems_agree_on_every_inode() {
-+    let (bytes, blobs) = sample_index("# nothing\n").await;
-+    let a = indexed_fs(bytes.clone(), blobs.clone());
-+    let b = indexed_fs(bytes, blobs);
-+
-+    for path in [
-+        &[ROOT][..],
-+        &[ROOT, "bin"],
-+        &[ROOT, "bin", "hello"],
-+        &[ROOT, "share", "doc"],
-+        &[ROOT, "link"],
-+    ] {
-+        assert_eq!(
-+            lookup_path(&a, path).await.inode,
-+            lookup_path(&b, path).await.inode,
-+            "path {path:?} must resolve to the same inode",
-+        );
-+    }
-+}
-+
-+/// Metadata for indexed content is answered entirely from the index: lookup,
-+/// getattr, readdir, readlink and xattr all succeed against a directory service
-+/// that panics if touched.
-+#[tokio::test]
-+async fn indexed_metadata_needs_no_directory_service() {
-+    let (bytes, blobs) = sample_index("# nothing\n").await;
-+    let fs = indexed_fs(bytes, blobs);
-+
-+    let root = lookup_path(&fs, &[ROOT]).await.inode;
-+    let bin = lookup_path(&fs, &[ROOT, "bin"]).await.inode;
-+    let hello = lookup_path(&fs, &[ROOT, "bin", "hello"]).await.inode;
-+    let link = lookup_path(&fs, &[ROOT, "link"]).await.inode;
-+
-+    on_fs(&fs, move |fs| {
-+        let ctx = Context::default();
-+
-+        // getattr on each kind.
-+        for ino in [root, bin, hello, link] {
-+            fs.getattr(&ctx, ino, None).expect("getattr");
-+        }
-+
-+        // readdir of the mount root and of an indexed directory.
-+        let mut names = Vec::new();
-+        fs.readdir(&ctx, ROOT_ID, 0, 4096, 0, &mut |e| {
-+            names.push(String::from_utf8_lossy(e.name).into_owned());
-+            Ok(1)
-+        })
-+        .expect("readdir root");
-+        assert_eq!(names, vec![ROOT.to_string()]);
-+
-+        let mut names = Vec::new();
-+        fs.readdir(&ctx, bin, 0, 4096, 0, &mut |e| {
-+            names.push(String::from_utf8_lossy(e.name).into_owned());
-+            Ok(1)
-+        })
-+        .expect("readdir bin");
-+        assert_eq!(names, vec!["hello".to_string()]);
-+
-+        // readlink of the symlink.
-+        assert_eq!(fs.readlink(&ctx, link).expect("readlink"), b"somewhere");
-+    })
-+    .await;
-+}
-+
-+/// Declared attributes — a served `user.` xattr — resolved into the index are
-+/// answered from it and match what the tree declared.
-+#[tokio::test]
-+async fn declared_xattrs_are_served_from_the_index() {
-+    let (bytes, blobs) = sample_index("user.mime=dGV4dC9wbGFpbg== bin/hello\n").await;
-+    let fs = indexed_fs(bytes, blobs);
-+
-+    let hello = lookup_path(&fs, &[ROOT, "bin", "hello"]).await.inode;
-+    let doc = lookup_path(&fs, &[ROOT, "share", "doc"]).await.inode;
-+
-+    on_fs(&fs, move |fs| {
-+        use fuse_backend_rs::api::filesystem::GetxattrReply;
-+        let ctx = Context::default();
-+        let name = CString::new("user.mime").unwrap();
-+
-+        assert!(matches!(
-+            fs.getxattr(&ctx, hello, &name, 64).unwrap(),
-+            GetxattrReply::Value(v) if v == b"text/plain",
-+        ));
-+        // share/doc is the same blob but carries no declaration, so it must be a
-+        // different inode and must not answer the attribute.
-+        assert_ne!(hello, doc);
-+        assert_eq!(
-+            fs.getxattr(&ctx, doc, &name, 64)
-+                .err()
-+                .unwrap()
-+                .raw_os_error(),
-+            Some(libc::ENODATA),
-+        );
-+    })
-+    .await;
-+}
-+
-+/// A FORGET for an indexed inode is a no-op: its metadata is shared and
-+/// immutable, so it stays resolvable however many times it is forgotten.
-+#[tokio::test]
-+async fn forgetting_an_indexed_inode_is_a_noop() {
-+    let (bytes, blobs) = sample_index("# nothing\n").await;
-+    let fs = indexed_fs(bytes, blobs);
-+
-+    let hello = lookup_path(&fs, &[ROOT, "bin", "hello"]).await.inode;
-+
-+    on_fs(&fs, move |fs| {
-+        let ctx = Context::default();
-+        fs.forget(&ctx, hello, u64::MAX);
-+        fs.batch_forget(&ctx, vec![(hello, u64::MAX)]);
-+        fs.getattr(&ctx, hello, None)
-+            .expect("an indexed inode survives being forgotten");
-+    })
-+    .await;
-+}
-+
-+/// A root the index does not cover falls back to the tracker, is allocated an
-+/// inode strictly above the index's range, and is evicted by a FORGET as
-+/// before — while an indexed root in the same filesystem is not.
-+#[tokio::test]
-+async fn a_non_indexed_root_uses_the_overlay_and_still_evicts() {
-+    let (bytes, blobs) = sample_index("# nothing\n").await;
-+    let overlay_base = SharedIndex::from_bytes(bytes.clone())
-+        .unwrap()
-+        .overlay_base();
-+
-+    // A real directory service, since the overlay path resolves through it, plus
-+    // a provider carrying one extra root the index does not cover.
-+    let directory_service =
-+        Arc::new(crate::utils::gen_test_directory_service()) as Arc<dyn DirectoryService>;
-+    let other = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-other";
-+    let provider: BTreeMap<PathComponent, Node> = BTreeMap::from([(
-+        pc(other),
-+        Node::File {
-+            digest: *crate::fixtures::BLOB_B_DIGEST,
-+            size: crate::fixtures::BLOB_B.len() as u64,
-+            executable: false,
-+        },
-+    )]);
-+
-+    let fs = Arc::new(
-+        SnixStoreFs::new(
-+            blobs,
-+            directory_service,
-+            Arc::new(provider),
-+            FSSettings {
-+                list_root: true,
-+                show_xattr: true,
-+                ..Default::default()
-+            },
-+            tokio::runtime::Handle::current(),
-+        )
-+        .with_index(SharedIndex::from_bytes(bytes).unwrap()),
-+    );
-+
-+    let indexed_root = lookup_path(&fs, &[ROOT]).await.inode;
-+    let overlay_root = lookup_path(&fs, &[other]).await.inode;
-+
-+    assert!(
-+        indexed_root < overlay_base,
-+        "the indexed root is in the index range"
-+    );
-+    assert!(
-+        overlay_root >= overlay_base,
-+        "an overlay inode must be allocated above the index range",
-+    );
-+
-+    on_fs(&fs, move |fs| {
-+        let ctx = Context::default();
-+
-+        // Forgetting the overlay inode evicts it, as without an index.
-+        fs.forget(&ctx, overlay_root, 1);
-+        assert_eq!(
-+            fs.getattr(&ctx, overlay_root, None)
-+                .err()
-+                .unwrap()
-+                .raw_os_error(),
-+            Some(libc::ESTALE),
-+            "a forgotten overlay inode is stale",
-+        );
-+
-+        // Forgetting the indexed root does nothing.
-+        fs.forget(&ctx, indexed_root, u64::MAX);
-+        fs.getattr(&ctx, indexed_root, None)
-+            .expect("the indexed root survives being forgotten");
-+    })
-+    .await;
-+}
-+
-+/// The per-inode DAX hint the tree declares is resolved into the index and
-+/// answered from it: exactly the marked file is flagged, and a guest deciding
-+/// per inode sees the mark in the lookup reply.
-+#[cfg(feature = "virtiofs")]
-+#[tokio::test]
-+async fn declared_dax_is_served_from_the_index() {
-+    use fuse_backend_rs::{abi::fuse_abi::FUSE_ATTR_DAX, api::filesystem::FsOptions};
-+
-+    let (bytes, blobs) = sample_index(&format!("{} bin/hello\n", crate::attrs::ATTR_DAX)).await;
-+
-+    let dir = tempfile::TempDir::new().unwrap();
-+    let mut directory_service = MockDirectoryService::new();
-+    directory_service.expect_get().times(0);
-+    let fs = Arc::new(
-+        SnixStoreFs::new(
-+            blobs,
-+            Arc::new(directory_service) as Arc<dyn DirectoryService>,
-+            Arc::new(BTreeMap::new()),
-+            FSSettings {
-+                list_root: true,
-+                show_xattr: true,
-+                ..Default::default()
-+            },
-+            tokio::runtime::Handle::current(),
-+        )
-+        .with_index(SharedIndex::from_bytes(bytes).unwrap())
-+        .with_dax_cache(crate::fs::dax::DaxCache::new(dir.path()).unwrap()),
-+    );
-+
-+    on_fs(&fs, |fs| {
-+        assert!(
-+            fs.init(FsOptions::INIT_EXT | FsOptions::PERFILE_DAX)
-+                .unwrap()
-+                .contains(FsOptions::PERFILE_DAX)
-+        );
-+    })
-+    .await;
-+
-+    let hello = lookup_path(&fs, &[ROOT, "bin", "hello"]).await;
-+    let doc = lookup_path(&fs, &[ROOT, "share", "doc"]).await;
-+
-+    assert_eq!(
-+        FUSE_ATTR_DAX,
-+        hello.attr_flags & FUSE_ATTR_DAX,
-+        "bin/hello is marked"
-+    );
-+    assert_eq!(0, doc.attr_flags & FUSE_ATTR_DAX, "share/doc is not");
-+    assert_ne!(
-+        hello.inode, doc.inode,
-+        "the same blob, split by its declaration"
-+    );
-+}
-+
-+/// Readdir on an indexed directory must emit POSIX `DT_*` entry types
-+/// (not `S_IF*` mode bits), matching upstream `node_to_dirent_type`.
-+#[tokio::test]
-+async fn indexed_readdir_emits_dt_dirent_types() {
-+    let (bytes, blob_engine) = sample_index("").await;
-+    let fs = indexed_fs(bytes, blob_engine);
-+    let root_entry = lookup(&fs, &[ROOT]).await;
-+
-+    let mut types = BTreeMap::new();
-+    tokio::task::spawn_blocking({
-+        let fs = fs.clone();
-+        move || {
-+            fs.readdir(
-+                &Context::default(),
-+                root_entry.inode,
-+                0,
-+                4096,
-+                0,
-+                &mut |entry| {
-+                    types.insert(entry.name.to_vec(), entry.type_);
-+                    Ok(1)
-+                },
-+            )
-+            .unwrap();
-+            types
-+        }
-+    })
-+    .await
-+    .map(|types| {
-+        assert_eq!(types.get(b"bin".as_slice()), Some(&(libc::DT_DIR as u32)));
-+        assert_eq!(types.get(b"share".as_slice()), Some(&(libc::DT_DIR as u32)));
-+    })
-+    .unwrap();
 +}
 diff --git a/snix/castore/src/fs/inode_tracker.rs b/snix/castore/src/fs/inode_tracker.rs
 index e0c072d33..350742ddc 100644
@@ -5386,10 +3563,10 @@ index 84049b5be..6845214c4 100644
 +    }
  }
 diff --git a/snix/castore/src/fs/mod.rs b/snix/castore/src/fs/mod.rs
-index ce55a3f09..463e1eeae 100644
+index ce55a3f09..cf3183da7 100644
 --- a/snix/castore/src/fs/mod.rs
 +++ b/snix/castore/src/fs/mod.rs
-@@ -1,22 +1,37 @@
+@@ -1,22 +1,33 @@
  mod file_attr;
 +pub mod index;
  mod inode_tracker;
@@ -5399,13 +3576,9 @@ index ce55a3f09..463e1eeae 100644
 +#[cfg(all(test, target_os = "linux"))]
 +mod attrs_tests;
 +
-+#[cfg(all(test, target_os = "linux"))]
-+mod index_tests;
-+
  #[cfg(feature = "fuse")]
  pub mod fuse;
  
-+#[cfg(any(feature = "fuse", feature = "virtiofs", test))]
 +pub mod dax;
 +
 +#[cfg(all(test, feature = "virtiofs", target_os = "linux"))]
@@ -5427,7 +3600,7 @@ index ce55a3f09..463e1eeae 100644
      blob_engine::BlobEngine,
      blobstore::{self, LimitBlobReader},
      chunkstore::ChunkStore,
-@@ -33,7 +48,6 @@ use fuse_backend_rs::{
+@@ -33,7 +44,6 @@ use fuse_backend_rs::{
  };
  use futures::{StreamExt, stream::BoxStream};
  use parking_lot::RwLock;
@@ -5435,7 +3608,7 @@ index ce55a3f09..463e1eeae 100644
  use std::sync::Mutex;
  use std::{
      any::Any,
-@@ -43,9 +57,20 @@ use std::{
+@@ -43,8 +53,18 @@ use std::{
      sync::{Arc, atomic::Ordering},
      time::Duration,
  };
@@ -5444,7 +3617,7 @@ index ce55a3f09..463e1eeae 100644
  use tracing::{Span, debug, instrument, warn};
  
 +/// Per-handle reader state. Opening a file does not eagerly contact the
-+/// [BlobEngine], because DAX-mapped files read via [DaxCache] instead.
++/// [BlobEngine], because DAX-mapped files read via [dax::DaxBacking] instead.
 +enum FileHandleState {
 +    Lazy { digest: B3Digest, size: u64 },
 +    Exact(blobstore::BlobReader<Arc<dyn ChunkStore + 'static>>),
@@ -5452,11 +3625,9 @@ index ce55a3f09..463e1eeae 100644
 +}
 +
  /// This implements a read-only [FileSystem] for a snix-castore
-+
  /// with the passed [BlobEngine], [DirectoryService] and [RootNodes].
  ///
- /// Linux uses inodes in filesystems. When implementing the trait, most calls
-@@ -65,12 +90,14 @@ use tracing::{Span, debug, instrument, warn};
+@@ -65,12 +85,14 @@ use tracing::{Span, debug, instrument, warn};
  ///    deeper.
  ///  - Processing a `readdir` request
  ///
@@ -5475,7 +3646,7 @@ index ce55a3f09..463e1eeae 100644
  ///
  /// Due to the above being valid across the whole store, and considering the
  /// merkle structure is a DAG, not a tree, this also means we can't do "bucketed
-@@ -86,6 +113,17 @@ pub struct SnixStoreFs<BE: ?Sized, DS, RN: RootNodes> {
+@@ -86,6 +108,21 @@ pub struct SnixStoreFs<BE: ?Sized, DS, RN: RootNodes> {
      /// This maps a given basename in the root to the inode we allocated for the node.
      root_nodes: RwLock<HashMap<PathComponent, u64>>,
  
@@ -5490,10 +3661,14 @@ index ce55a3f09..463e1eeae 100644
 +    /// inode spaces never collide.
 +    index: Option<SharedIndex>,
 +
++    /// Where each root node declares its filesystem attributes, if anywhere.
++    /// See [Self::with_fsmeta_path].
++    fsmeta_path: Option<crate::PathBuf>,
++
      /// This keeps track of inodes and data alongside them.
      inode_tracker: RwLock<InodeTracker>,
  
-@@ -111,12 +149,31 @@ pub struct SnixStoreFs<BE: ?Sized, DS, RN: RootNodes> {
+@@ -111,12 +148,31 @@ pub struct SnixStoreFs<BE: ?Sized, DS, RN: RootNodes> {
      /// This holds all open file handles.
      /// For each open file handle we store the span this relates to and a [blobstore::BlobReader].
      #[allow(clippy::type_complexity)]
@@ -5510,7 +3685,7 @@ index ce55a3f09..463e1eeae 100644
 +    /// Without one, `setupmapping` reports `ENOSYS` and guests fall back to
 +    /// ordinary reads.
 +    #[cfg(feature = "virtiofs")]
-+    dax_cache: Option<dax::DaxCache>,
++    dax_backing: Option<Box<dyn dax::DaxBacking<BE>>>,
 +    #[cfg(feature = "virtiofs")]
 +    dax_window_size: Option<u64>,
 +
@@ -5527,37 +3702,18 @@ index ce55a3f09..463e1eeae 100644
  }
  
  /// Configures some filesystem settings
-@@ -130,6 +187,18 @@ pub struct FSSettings {
- 
-     /// Whether to expose blob and directory digests as extended attributes.
-     pub show_xattr: bool,
-+
-+    /// Where, inside each root node, to look for a file declaring filesystem
-+    /// attributes for that tree.
-+    ///
-+    /// A tree cannot describe itself in the castore model without changing its
-+    /// own digests, so it describes itself in its contents instead. This is the
-+    /// relative path of that file; the convention it follows belongs to
-+    /// whoever mounts the tree, not here.
-+    ///
-+    /// [None] disables the lookup entirely, which is the behaviour of a
-+    /// filesystem that knows nothing about declared attributes.
-+    pub fsmeta_path: Option<crate::PathBuf>,
- }
- 
- impl<BE: ?Sized, DS, RN> SnixStoreFs<BE, DS, RN>
-@@ -138,6 +207,51 @@ where
+@@ -138,6 +194,63 @@ where
      DS: DirectoryService,
      RN: RootNodes,
  {
-+    /// Serve DAX mappings for regular files, backed by `dax_cache`.
++    /// Serve DAX mappings for regular files, backed by `dax_backing`.
 +    ///
 +    /// Blobs are materialized into the cache on demand. Point several
 +    /// filesystems at one cache directory to have them share host pages for
 +    /// blobs they both map.
 +    #[cfg(feature = "virtiofs")]
-+    pub fn with_dax_cache(mut self, dax_cache: dax::DaxCache) -> Self {
-+        self.dax_cache = Some(dax_cache);
++    pub fn with_dax_backing(mut self, dax_backing: impl dax::DaxBacking<BE> + 'static) -> Self {
++        self.dax_backing = Some(Box::new(dax_backing));
 +        self
 +    }
 +
@@ -5581,6 +3737,18 @@ index ce55a3f09..463e1eeae 100644
 +        self
 +    }
 +
++    /// Read the filesystem attributes each root node declares for itself from
++    /// the file at this relative path inside it.
++    ///
++    /// A tree cannot describe itself in the castore model without changing its
++    /// own digests, so it describes itself in its contents instead. Which file
++    /// carries the declaration is a convention of whoever mounts the tree.
++    /// Without one, the filesystem knows nothing about declared attributes.
++    pub fn with_fsmeta_path(mut self, path: crate::PathBuf) -> Self {
++        self.fsmeta_path = Some(path);
++        self
++    }
++
 +    /// Serve the inodes covered by `index` straight from it.
 +    ///
 +    /// The index owns a fixed, dense inode range starting at
@@ -5598,21 +3766,22 @@ index ce55a3f09..463e1eeae 100644
      pub fn new(
          blob_engine: impl Into<Arc<BE>>,
          directory_service: DS,
-@@ -154,6 +268,7 @@ where
+@@ -154,6 +267,8 @@ where
              settings,
  
              root_nodes: RwLock::new(HashMap::default()),
 +            index: None,
++            fsmeta_path: None,
              inode_tracker: RwLock::new(Default::default()),
  
              dir_handles: RwLock::new(Default::default()),
-@@ -162,13 +277,129 @@ where
+@@ -162,13 +277,60 @@ where
              file_handles: RwLock::new(Default::default()),
              next_file_handle: AtomicU64::new(1),
              tokio_handle,
 +
 +            #[cfg(feature = "virtiofs")]
-+            dax_cache: None,
++            dax_backing: None,
 +            #[cfg(feature = "virtiofs")]
 +            dax_window_size: None,
 +            #[cfg(feature = "virtiofs")]
@@ -5626,7 +3795,7 @@ index ce55a3f09..463e1eeae 100644
 +    }
 +
 +    /// Reads what `root_node` declares about itself, from the file named by
-+    /// [FSSettings::fsmeta_path] inside it.
++    /// [Self::with_fsmeta_path] inside it.
 +    ///
 +    /// A tree only ever declares things about itself, so this is resolved once
 +    /// per root node and then descended alongside it. Everything about it is a
@@ -5635,11 +3804,16 @@ index ce55a3f09..463e1eeae 100644
 +    /// though the tree said nothing.
 +    #[instrument(skip_all, fields(fsmeta.path), ret(level = tracing::Level::TRACE))]
 +    fn declared_attrs(&self, root_node: &Node) -> Arc<AttrTree> {
-+        let Some(fsmeta_path) = &self.settings.fsmeta_path else {
++        let Some(fsmeta_path) = &self.fsmeta_path else {
 +            return AttrTree::empty();
 +        };
 +
-+        match self.read_declaration(root_node, fsmeta_path) {
++        match self.tokio_handle.block_on(crate::attrs::read_declaration(
++            self.blob_engine.as_ref(),
++            &self.directory_service,
++            root_node,
++            fsmeta_path,
++        )) {
 +            Ok(Some(tree)) => tree,
 +            Ok(None) => AttrTree::empty(),
 +            Err(err) => {
@@ -5651,80 +3825,6 @@ index ce55a3f09..463e1eeae 100644
  
 -    /// Retrieves the inode for a given root node basename, if present.
 -    /// This obtains a read lock on self.root_nodes.
-+    /// Resolves and parses the declaration file, if the tree has one.
-+    fn read_declaration(
-+        &self,
-+        root_node: &Node,
-+        fsmeta_path: &crate::Path,
-+    ) -> io::Result<Option<Arc<AttrTree>>> {
-+        let Node::Directory { digest, .. } = root_node else {
-+            // A root which is a single file or symlink has nowhere to put a
-+            // declaration.
-+            return Ok(None);
-+        };
-+
-+        let mut digest = *digest;
-+        let mut components = fsmeta_path.components().peekable();
-+
-+        let file = loop {
-+            let Some(name) = components.next() else {
-+                return Ok(None);
-+            };
-+
-+            let directory = self
-+                .tokio_handle
-+                .block_on(async { self.directory_service.get(&digest).await })
-+                .map_err(io::Error::other)?;
-+
-+            let Some(directory) = directory else {
-+                return Ok(None);
-+            };
-+
-+            let Some((_, node)) = directory.nodes().find(|(n, _)| **n == name) else {
-+                return Ok(None);
-+            };
-+
-+            match (node, components.peek()) {
-+                (Node::Directory { digest: child, .. }, Some(_)) => digest = *child,
-+                (node @ Node::File { .. }, None) => break node.clone(),
-+                // Anything else means the path does not name a file.
-+                _ => return Ok(None),
-+            }
-+        };
-+
-+        let Node::File { digest, size, .. } = &file else {
-+            return Ok(None);
-+        };
-+
-+        if *size > crate::attrs::MAX_SIZE as u64 {
-+            return Err(io::Error::other(format!(
-+                "declaration is {size} bytes, larger than the limit"
-+            )));
-+        }
-+
-+        let buf = self.tokio_handle.block_on(async {
-+            let reader = self
-+                .blob_engine
-+                .open_read(digest, Some(*size))
-+                .await
-+                .map_err(io::Error::other)?
-+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found"))?;
-+
-+            // Do not trust a service implementation to return exactly the
-+            // size recorded by the node. Read at most one byte beyond the
-+            // parser's limit, which is enough for it to reject the input
-+            // without allowing an inconsistent blob to grow this buffer
-+            // without bound.
-+            let mut reader =
-+                tokio::io::AsyncReadExt::take(reader, (crate::attrs::MAX_SIZE + 1) as u64);
-+            let mut buf = Vec::with_capacity(*size as usize);
-+            tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut buf).await?;
-+            Ok::<_, io::Error>(buf)
-+        })?;
-+
-+        AttrTree::parse(&buf).map(Some).map_err(io::Error::other)
-+    }
-+
 +    /// Retrieves the inode for a given root node basename, if we still hold it.
 +    ///
 +    /// A name we allocated an inode for once may since have been evicted by a
@@ -5739,7 +3839,7 @@ index ce55a3f09..463e1eeae 100644
      }
  
      /// For a given inode, look up the given directory behind it (from
-@@ -184,15 +415,46 @@ where
+@@ -184,15 +346,46 @@ where
          &self,
          ino: u64,
      ) -> io::Result<(B3Digest, Vec<(u64, PathComponent, Node)>)> {
@@ -5789,7 +3889,7 @@ index ce55a3f09..463e1eeae 100644
                  let directory = self
                      .tokio_handle
                      .block_on(async { self.directory_service.get(&parent_digest).await })
-@@ -215,7 +477,12 @@ where
+@@ -215,7 +408,12 @@ where
                      let children: Vec<(u64, PathComponent, Node)> = directory
                          .into_nodes()
                          .map(|(child_name, child_node)| {
@@ -5803,7 +3903,7 @@ index ce55a3f09..463e1eeae 100644
  
                              let child_ino = inode_tracker.put(inode_data);
                              (child_ino, child_name, child_node)
-@@ -227,6 +494,7 @@ where
+@@ -227,6 +425,7 @@ where
                          ino,
                          Arc::new(InodeData::Directory(DirectoryInodeData::Populated(
                              parent_digest,
@@ -5811,7 +3911,7 @@ index ce55a3f09..463e1eeae 100644
                              children.clone(),
                          ))),
                      );
-@@ -254,21 +522,17 @@ where
+@@ -254,21 +453,17 @@ where
          &self,
          name: &PathComponent,
      ) -> io::Result<(u64, Arc<InodeData>)> {
@@ -5829,10 +3929,10 @@ index ce55a3f09..463e1eeae 100644
 -            ));
 +        // Fast path: we already allocated an inode for this root node and its
 +        // data is still resident (it has not been evicted by a FORGET).
-+        if let Some(ino) = self.root_nodes.read().get(name).cloned() {
-+            if let Some(data) = self.inode_tracker.read().get(ino) {
-+                return Ok((ino, data));
-+            }
++        if let Some(ino) = self.root_nodes.read().get(name).cloned()
++            && let Some(data) = self.inode_tracker.read().get(ino)
++        {
++            return Ok((ino, data));
          }
  
 -        // We don't have it yet, look it up in [self.root_nodes].
@@ -5842,7 +3942,7 @@ index ce55a3f09..463e1eeae 100644
          match self
              .tokio_handle
              .block_on(async { self.root_nodes_provider.get_by_basename(name).await })
-@@ -279,23 +543,24 @@ where
+@@ -279,23 +474,24 @@ where
              Ok(None) => Err(io::Error::from_raw_os_error(libc::ENOENT)),
              // The root node does exist
              Ok(Some(root_node)) => {
@@ -5865,10 +3965,10 @@ index ce55a3f09..463e1eeae 100644
  
 +                // Re-check under the write lock: another thread may have won the
 +                // race and (re-)registered a still-resident inode for this name.
-+                if let Some(ino) = root_nodes.get(name).cloned() {
-+                    if let Some(data) = inode_tracker.get(ino) {
-+                        return Ok((ino, data));
-+                    }
++                if let Some(ino) = root_nodes.get(name).cloned()
++                    && let Some(data) = inode_tracker.get(ino)
++                {
++                    return Ok((ino, data));
 +                }
 +
                  // insert the (sparse) inode data and register in
@@ -5879,7 +3979,7 @@ index ce55a3f09..463e1eeae 100644
                  let ino = inode_tracker.put(inode_data.clone());
                  root_nodes.insert(name.to_owned(), ino);
  
-@@ -308,27 +573,35 @@ where
+@@ -308,27 +504,35 @@ where
      /// applying uid/gid override if configured.
      fn inode_data_to_attr(&self, inode_data: &InodeData, ino: u64) -> Attr {
          let mode = match inode_data {
@@ -5925,7 +4025,7 @@ index ce55a3f09..463e1eeae 100644
              mode,
              nlink: 1, // 0 would prevent lndir from recursing into directories.
              mtime: 1, // Everything in /nix/store must have timestamp "1".
-@@ -342,6 +615,218 @@ where
+@@ -342,6 +546,219 @@ where
  
          attr
      }
@@ -5983,12 +4083,12 @@ index ce55a3f09..463e1eeae 100644
 +        use std::sync::atomic::Ordering;
 +
 +        self.perfile_dax.load(Ordering::Relaxed)
-+            && self.dax_cache.is_some()
++            && self.dax_backing.is_some()
 +            && match self.index().and_then(|i| i.record(ino)) {
 +                Some(Record::File {
 +                    digest, size, dax, ..
 +                }) => {
-+                    self.dax_cache
++                    self.dax_backing
 +                        .as_ref()
 +                        .is_some_and(|cache| cache.admits_blob_size(size))
 +                        && self.dax_policy.decide(&digest, dax, false).permits()
@@ -6095,6 +4195,7 @@ index ce55a3f09..463e1eeae 100644
 +    /// communicated here, which is why this exists rather than callers reaching
 +    /// for [attr_to_fuse_entry] directly.
 +    fn inode_data_to_fuse_entry(&self, inode_data: &InodeData, ino: u64) -> Entry {
++        #[cfg_attr(not(all(feature = "virtiofs", target_os = "linux")), allow(unused_mut))]
 +        let mut entry = attr_to_fuse_entry(self.inode_data_to_attr(inode_data, ino));
 +
 +        #[cfg(all(feature = "virtiofs", target_os = "linux"))]
@@ -6127,10 +4228,10 @@ index ce55a3f09..463e1eeae 100644
 +        use std::sync::atomic::Ordering;
 +
 +        self.perfile_dax.load(Ordering::Relaxed)
-+            && self.dax_cache.is_some()
++            && self.dax_backing.is_some()
 +            && match inode_data {
 +                InodeData::Regular(digest, size, ..) => {
-+                    self.dax_cache
++                    self.dax_backing
 +                        .as_ref()
 +                        .is_some_and(|cache| cache.admits_blob_size(*size))
 +                        && self
@@ -6144,7 +4245,7 @@ index ce55a3f09..463e1eeae 100644
  }
  fn attr_to_fuse_entry(attr: Attr) -> Entry {
      Entry {
-@@ -387,7 +872,7 @@ where
+@@ -387,7 +804,7 @@ where
      type Handle = u64;
      type Inode = u64;
  
@@ -6153,7 +4254,7 @@ index ce55a3f09..463e1eeae 100644
          let mut opts = FsOptions::empty();
  
          // allow more than one pending read request per file-handle at any time
-@@ -406,9 +891,54 @@ where
+@@ -406,9 +823,54 @@ where
          }
          // TODO: figure out what dawrin options make sense.
  
@@ -6161,7 +4262,7 @@ index ce55a3f09..463e1eeae 100644
 +        // offers to and we can actually answer a mapping. Guests which do not
 +        // offer it keep whatever their mount options said, and read normally.
 +        #[cfg(all(feature = "virtiofs", target_os = "linux"))]
-+        if capable.contains(FsOptions::PERFILE_DAX) && self.dax_cache.is_some() {
++        if capable.contains(FsOptions::PERFILE_DAX) && self.dax_backing.is_some() {
 +            // PERFILE_DAX lives in flags2. INIT_EXT tells the kernel that the
 +            // flags2 word in our reply is valid; without echoing it the kernel
 +            // silently ignores the negotiated capability and every inode
@@ -6208,7 +4309,7 @@ index ce55a3f09..463e1eeae 100644
      #[tracing::instrument(skip_all, fields(rq.inode = inode))]
      fn getattr(
          &self,
-@@ -418,12 +948,14 @@ where
+@@ -418,12 +880,14 @@ where
      ) -> io::Result<(stat64, Duration)> {
          let attr = if inode == ROOT_ID {
              ROOT_FILE_ATTR
@@ -6224,7 +4325,7 @@ index ce55a3f09..463e1eeae 100644
                      .as_ref(),
                  inode,
              )
-@@ -445,10 +977,35 @@ where
+@@ -445,10 +909,35 @@ where
          // If it can't be converted, we definitely don't have anything here.
          let name: PathComponent = name.try_into().map_err(|_| std::io::ErrorKind::NotFound)?;
  
@@ -6262,7 +4363,7 @@ index ce55a3f09..463e1eeae 100644
          } else {
              // else the parent must be a directory, otherwise we would never come up with this request.
              // Lookup the parent in [self.inode_tracker] (which must be a [InodeData::Directory]), and find the child with that name.
-@@ -464,23 +1021,26 @@ where
+@@ -464,23 +953,26 @@ where
                      io::Error::from_raw_os_error(libc::ENOENT)
                  })?;
  
@@ -6302,7 +4403,7 @@ index ce55a3f09..463e1eeae 100644
      }
  
      #[tracing::instrument(skip_all, fields(rq.inode = inode))]
-@@ -493,14 +1053,22 @@ where
+@@ -493,14 +985,22 @@ where
          // In case opendir on the root is called, we provide the handle, as re-entering that listing is expensive.
          // For all other directory inodes we just let readdir take care of it.
          if inode == ROOT_ID {
@@ -6329,7 +4430,7 @@ index ce55a3f09..463e1eeae 100644
  
              // Put the stream into [self.dir_handles].
              // TODO: this will overflow after 2**64 operations,
-@@ -540,6 +1108,25 @@ where
+@@ -540,6 +1040,25 @@ where
          debug!("readdir");
  
          if inode == ROOT_ID {
@@ -6355,7 +4456,7 @@ index ce55a3f09..463e1eeae 100644
              if !self.settings.list_root {
                  return Err(io::Error::from_raw_os_error(libc::EPERM)); // same error code as ipfs/kubo
              }
-@@ -565,7 +1152,11 @@ where
+@@ -565,7 +1084,11 @@ where
                  let ino = self.get_inode_for_root_name(&name).unwrap_or_else(|| {
                      // insert the (sparse) inode data and register in
                      // self.root_nodes.
@@ -6368,7 +4469,7 @@ index ce55a3f09..463e1eeae 100644
                      self.root_nodes.write().insert(name.clone(), ino);
                      ino
                  });
-@@ -584,6 +1175,22 @@ where
+@@ -584,6 +1107,22 @@ where
              return Ok(());
          }
  
@@ -6391,7 +4492,7 @@ index ce55a3f09..463e1eeae 100644
          // Non root-node case: lookup the children, or return an error if it's not a directory.
          let (parent_digest, children) = self.get_directory_children(inode)?;
          Span::current().record("directory.digest", parent_digest.to_string());
-@@ -623,6 +1230,30 @@ where
+@@ -623,6 +1162,30 @@ where
          debug!("readdirplus");
  
          if inode == ROOT_ID {
@@ -6422,7 +4523,7 @@ index ce55a3f09..463e1eeae 100644
              if !self.settings.list_root {
                  return Err(io::Error::from_raw_os_error(libc::EPERM)); // same error code as ipfs/kubo
              }
-@@ -644,17 +1275,28 @@ where
+@@ -644,17 +1207,28 @@ where
                      io::Error::from_raw_os_error(libc::EPERM)
                  })?;
  
@@ -6455,7 +4556,7 @@ index ce55a3f09..463e1eeae 100644
                  let written = add_entry(
                      fuse_backend_rs::api::filesystem::DirEntry {
                          ino,
-@@ -662,12 +1304,38 @@ where
+@@ -662,12 +1236,38 @@ where
                          type_: node_to_dirent_type(&node),
                          name: name.as_ref(),
                      },
@@ -6495,7 +4596,7 @@ index ce55a3f09..463e1eeae 100644
              }
              return Ok(());
          }
-@@ -677,7 +1345,14 @@ where
+@@ -677,7 +1277,14 @@ where
          Span::current().record("directory.digest", parent_digest.to_string());
  
          for (i, (ino, name, child_node)) in children.into_iter().skip(offset as usize).enumerate() {
@@ -6511,7 +4612,7 @@ index ce55a3f09..463e1eeae 100644
  
              // the second parameter will become the "offset" parameter on the next call.
              let written = add_entry(
-@@ -687,12 +1362,15 @@ where
+@@ -687,12 +1294,15 @@ where
                      type_: node_to_dirent_type(&child_node),
                      name: name.as_ref(),
                  },
@@ -6528,7 +4629,7 @@ index ce55a3f09..463e1eeae 100644
          }
  
          Ok(())
-@@ -731,63 +1409,68 @@ where
+@@ -731,63 +1341,68 @@ where
              return Err(io::Error::from_raw_os_error(libc::ENOSYS));
          }
  
@@ -6646,7 +4747,7 @@ index ce55a3f09..463e1eeae 100644
      fn release(
          &self,
          _ctx: &Context,
-@@ -798,7 +1481,7 @@ where
+@@ -798,7 +1413,7 @@ where
          _flock_release: bool,
          _lock_owner: Option<u64>,
      ) -> io::Result<()> {
@@ -6655,7 +4756,7 @@ index ce55a3f09..463e1eeae 100644
              // Drop the sender, which causes the task serving reads to exit,
              // closing the blob reader.
              Some(read_tx) => drop(read_tx),
-@@ -811,7 +1494,7 @@ where
+@@ -811,7 +1426,7 @@ where
          Ok(())
      }
  
@@ -6664,7 +4765,7 @@ index ce55a3f09..463e1eeae 100644
      fn read(
          &self,
          _ctx: &Context,
-@@ -825,37 +1508,245 @@ where
+@@ -825,37 +1440,245 @@ where
      ) -> io::Result<usize> {
          debug!("read");
  
@@ -6704,7 +4805,9 @@ index ce55a3f09..463e1eeae 100644
 +                        return Err(io::Error::from_raw_os_error(libc::EIO));
 +                    }
 +                };
-+
+ 
+-            // size is u32
+-            Ok(bytes_written as usize)
 +                *state = if (&*blob_reader as &dyn Any)
 +                    .is::<blobstore::BlobReader<Arc<dyn ChunkStore + 'static>>>()
 +                {
@@ -6717,9 +4820,7 @@ index ce55a3f09..463e1eeae 100644
 +                    FileHandleState::Generic(blob_reader)
 +                };
 +            }
- 
--            // size is u32
--            Ok(bytes_written as usize)
++
 +            match &mut *state {
 +                FileHandleState::Exact(blob_reader) => {
 +                    let bytes_written = blob_reader.copy_limited(offset, size as u64, w).await?;
@@ -6753,7 +4854,7 @@ index ce55a3f09..463e1eeae 100644
 +    /// Sets up a DAX mapping for a regular file.
 +    ///
 +    /// Blob contents are streamed and have no descriptor of their own, so the
-+    /// blob is materialized into the configured [dax::DaxCache] and the
++    /// blob is materialized into the configured [dax::DaxBacking] and the
 +    /// resulting descriptor is handed to the VMM. Guests sharing a cache
 +    /// directory therefore map the same host file for the same blob.
 +    ///
@@ -6782,7 +4883,7 @@ index ce55a3f09..463e1eeae 100644
 +        use fuse_backend_rs::abi::virtio_fs::SetupmappingFlags;
 +        use std::os::fd::AsRawFd;
 +
-+        let Some(dax_cache) = self.dax_cache.as_ref() else {
++        let Some(dax_backing) = self.dax_backing.as_ref() else {
 +            return Err(io::Error::from_raw_os_error(libc::ENOSYS));
 +        };
 +
@@ -6833,7 +4934,7 @@ index ce55a3f09..463e1eeae 100644
 +        let page_size = page_size as u64;
 +        if foffset >= blob_size
 +            || foffset.checked_add(len).is_none()
-+            || foffset % page_size != 0
++            || !foffset.is_multiple_of(page_size)
 +            || !dax::valid_window_range(
 +                moffset,
 +                len,
@@ -6844,7 +4945,7 @@ index ce55a3f09..463e1eeae 100644
 +            return Err(io::Error::from_raw_os_error(libc::EINVAL));
 +        }
 +
-+        let file = dax_cache.open_blob(
++        let file = dax_backing.open_blob(
 +            &blob_digest,
 +            blob_size,
 +            self.blob_engine.as_ref(),
@@ -6869,7 +4970,7 @@ index ce55a3f09..463e1eeae 100644
 +        requests: Vec<fuse_backend_rs::abi::virtio_fs::RemovemappingOne>,
 +        vu_req: &mut dyn fuse_backend_rs::transport::FsCacheReqHandler,
 +    ) -> io::Result<()> {
-+        if self.dax_cache.is_none() {
++        if self.dax_backing.is_none() {
 +            return Err(io::Error::from_raw_os_error(libc::ENOSYS));
 +        }
 +
@@ -6919,7 +5020,7 @@ index ce55a3f09..463e1eeae 100644
              InodeData::Directory(..) | InodeData::Regular(..) => {
                  Err(io::Error::from_raw_os_error(libc::EINVAL))
              }
-@@ -871,24 +1762,55 @@ where
+@@ -871,24 +1694,55 @@ where
          name: &CStr,
          size: u32,
      ) -> io::Result<GetxattrReply> {
@@ -6936,7 +5037,7 @@ index ce55a3f09..463e1eeae 100644
 +            return self.index_getxattr(inode, name, size);
 +        }
 +
-+        if !self.settings.show_xattr && self.settings.fsmeta_path.is_none() {
++        if !self.settings.show_xattr && self.fsmeta_path.is_none() {
              return Err(io::Error::from_raw_os_error(libc::ENOSYS));
          }
  
@@ -6983,7 +5084,7 @@ index ce55a3f09..463e1eeae 100644
                  digest.to_string()
              }
              _ => {
-@@ -896,13 +1818,7 @@ where
+@@ -896,13 +1750,7 @@ where
              }
          };
  
@@ -6998,7 +5099,7 @@ index ce55a3f09..463e1eeae 100644
      }
  
      #[tracing::instrument(skip_all, fields(rq.inode = inode))]
-@@ -912,25 +1828,48 @@ where
+@@ -912,25 +1760,48 @@ where
          inode: Self::Inode,
          size: u32,
      ) -> io::Result<ListxattrReply> {
@@ -7008,7 +5109,7 @@ index ce55a3f09..463e1eeae 100644
 +            return self.index_listxattr(inode, size);
 +        }
 +
-+        if !self.settings.show_xattr && self.settings.fsmeta_path.is_none() {
++        if !self.settings.show_xattr && self.fsmeta_path.is_none() {
              return Err(io::Error::from_raw_os_error(libc::ENOSYS));
          }
  
@@ -7050,19 +5151,41 @@ index ce55a3f09..463e1eeae 100644
 +                InodeData::Directory(_) => {
 +                    out.extend_from_slice(XATTR_NAME_DIRECTORY_DIGEST);
 +                    out.push_byte(b'\x00');
-                 }
++                }
 +                InodeData::Regular(..) => {
 +                    out.extend_from_slice(XATTR_NAME_BLOB_DIGEST);
 +                    out.push_byte(b'\x00');
-+                }
+                 }
 +                _ => {}
              }
              out
          };
-@@ -944,3 +1883,321 @@ where
+@@ -944,3 +1815,321 @@ where
          }
      }
  }
++
++/// Answers a getxattr, honouring the size-probe convention.
++fn reply_xattr(value: &[u8], size: u32) -> io::Result<GetxattrReply> {
++    if size == 0 {
++        Ok(GetxattrReply::Count(value.len() as u32))
++    } else if size < value.len() as u32 {
++        Err(io::Error::from_raw_os_error(libc::ERANGE))
++    } else {
++        Ok(GetxattrReply::Value(value.to_vec()))
++    }
++}
++
++/// Answers a listxattr, honouring the size-probe convention.
++fn reply_names(names: Vec<u8>, size: u32) -> io::Result<ListxattrReply> {
++    if size == 0 {
++        Ok(ListxattrReply::Count(names.len() as u32))
++    } else if size < names.len() as u32 {
++        Err(io::Error::from_raw_os_error(libc::ERANGE))
++    } else {
++        Ok(ListxattrReply::Names(names))
++    }
++}
 +
 +#[cfg(test)]
 +mod tests {
@@ -7359,30 +5482,8 @@ index ce55a3f09..463e1eeae 100644
 +        }
 +    }
 +}
-+
-+/// Answers a getxattr, honouring the size-probe convention.
-+fn reply_xattr(value: &[u8], size: u32) -> io::Result<GetxattrReply> {
-+    if size == 0 {
-+        Ok(GetxattrReply::Count(value.len() as u32))
-+    } else if size < value.len() as u32 {
-+        Err(io::Error::from_raw_os_error(libc::ERANGE))
-+    } else {
-+        Ok(GetxattrReply::Value(value.to_vec()))
-+    }
-+}
-+
-+/// Answers a listxattr, honouring the size-probe convention.
-+fn reply_names(names: Vec<u8>, size: u32) -> io::Result<ListxattrReply> {
-+    if size == 0 {
-+        Ok(ListxattrReply::Count(names.len() as u32))
-+    } else if size < names.len() as u32 {
-+        Err(io::Error::from_raw_os_error(libc::ERANGE))
-+    } else {
-+        Ok(ListxattrReply::Names(names))
-+    }
-+}
 diff --git a/snix/castore/src/fs/virtiofs.rs b/snix/castore/src/fs/virtiofs.rs
-index 22af1db20..fb720a91e 100644
+index 22af1db20..fd130a7e9 100644
 --- a/snix/castore/src/fs/virtiofs.rs
 +++ b/snix/castore/src/fs/virtiofs.rs
 @@ -1,27 +1,134 @@
@@ -7443,7 +5544,7 @@ index 22af1db20..fb720a91e 100644
 +/// Validate the advertised window; mapping allocation and metadata belong to
 +/// the guest kernel. Size the window for concurrent mappings, not the store.
 +pub fn validate_dax_window_size(size: u64) -> io::Result<u64> {
-+    if size == 0 || size % DAX_WINDOW_ALIGNMENT != 0 {
++    if size == 0 || !size.is_multiple_of(DAX_WINDOW_ALIGNMENT) {
 +        return Err(io::Error::new(
 +            io::ErrorKind::InvalidInput,
 +            format!("DAX window size must be a non-zero multiple of {DAX_WINDOW_ALIGNMENT} bytes"),
@@ -7707,7 +5808,7 @@ index 22af1db20..fb720a91e 100644
              loop {
                  queue
                      .get_queue_mut()
-@@ -188,29 +372,94 @@ where
+@@ -188,29 +372,72 @@ where
                      break;
                  }
              }
@@ -7729,27 +5830,23 @@ index 22af1db20..fb720a91e 100644
      }
  }
  
--pub fn start_virtiofs_daemon<FS, P>(fs: FS, socket: P) -> io::Result<()>
-+/// Serve `fs` over vhost-user at `socket`.
-+///
-+/// `dax_window_size` is the size of the shared-memory cache region advertised
-+/// to the VMM; `None` advertises no region, and the guest then reads through
-+/// the queues. See [validate_dax_window_size] for how to choose one.
-+pub fn start_virtiofs_daemon<FS, P>(
-+    fs: FS,
-+    socket: P,
-+    tag: &str,
-+    dax_window_size: Option<u64>,
-+) -> io::Result<()>
++/// Serve `fs` over vhost-user at `socket`, under the tag `snix` and without a
++/// DAX window.
+ pub fn start_virtiofs_daemon<FS, P>(fs: FS, socket: P) -> io::Result<()>
 +where
 +    FS: FileSystem + Send + Sync + 'static,
 +    P: AsRef<Path>,
 +{
-+    start_virtiofs_daemon_with_ready(fs, socket, tag, dax_window_size, || Ok(()))
++    start_virtiofs_daemon_with_ready(fs, socket, "snix", None, || Ok(()))
 +}
 +
-+/// Signal that the backend was initialized and its socket is listening.
-+/// The callback must not wait for a frontend: negotiation happens later.
++/// Serve `fs` over vhost-user at `socket`, calling `ready` once the backend is
++/// initialized and its socket is listening. The callback must not wait for a
++/// frontend: negotiation happens later.
++///
++/// `dax_window_size` is the size of the shared-memory cache region advertised
++/// to the VMM; `None` advertises no region, and the guest then reads through
++/// the queues. See [validate_dax_window_size] for how to choose one.
 +pub fn start_virtiofs_daemon_with_ready<FS, P>(
 +    fs: FS,
 +    socket: P,
@@ -7757,25 +5854,6 @@ index 22af1db20..fb720a91e 100644
 +    dax_window_size: Option<u64>,
 +    ready: impl FnOnce() -> io::Result<()>,
 +) -> io::Result<()>
-+where
-+    FS: FileSystem + Send + Sync + 'static,
-+    P: AsRef<Path>,
-+{
-+    let serve = prepare_virtiofs(fs, socket, tag, dax_window_size)?;
-+    ready()?;
-+    serve()
-+}
-+
-+/// Bind and initialize a single-use worker endpoint without admitting a
-+/// frontend. The returned owner holds the listener and starts negotiation
-+/// only when called. Dropping it cancels startup; the caller owns the
-+/// pathname and must remove it from its private session directory.
-+pub fn prepare_virtiofs<FS, P>(
-+    fs: FS,
-+    socket: P,
-+    tag: &str,
-+    dax_window_size: Option<u64>,
-+) -> io::Result<impl FnOnce() -> io::Result<()> + use<FS, P>>
  where
      FS: FileSystem + Send + Sync + 'static,
      P: AsRef<Path>,
@@ -7806,19 +5884,20 @@ index 22af1db20..fb720a91e 100644
      let mut fs_daemon = VhostUserDaemon::new(
          String::from("vhost-user-fs-snix-castore"),
          backend,
-@@ -218,7 +467,194 @@ where
+@@ -218,7 +445,194 @@ where
      )
      .map_err(|_| Error::NewDaemon)?;
  
 -    fs_daemon.serve(socket).map_err(|_| Error::ServeDaemon)?;
-+    Ok(move || {
-+        fs_daemon
-+            .start(&mut listener)
-+            .map_err(|_| Error::StartDaemon)?;
-+        fs_daemon.wait().map_err(|_| Error::WaitDaemon)?;
-+        Ok(())
-+    })
-+}
+-
++    // The socket is bound, and no frontend is admitted before the caller knows.
++    ready()?;
++    fs_daemon
++        .start(&mut listener)
++        .map_err(|_| Error::StartDaemon)?;
++    fs_daemon.wait().map_err(|_| Error::WaitDaemon)?;
+     Ok(())
+ }
 +
 +#[cfg(test)]
 +mod tests {
@@ -7905,8 +5984,7 @@ index 22af1db20..fb720a91e 100644
 +        assert_eq!(validate_dax_window_size(1 << 21).unwrap(), 1 << 21);
 +        assert_eq!(validate_dax_window_size(1 << 30).unwrap(), 1 << 30);
 +    }
- 
--    Ok(())
++
 +    #[test]
 +    fn builds_virtio_fs_config() {
 +        let config = device_config("snix").unwrap();
@@ -8002,7 +6080,7 @@ index 22af1db20..fb720a91e 100644
 +            .expect_err("mapping must fail when SHMEM was not negotiated");
 +        assert_eq!(err.kind(), std::io::ErrorKind::Other);
 +    }
- }
++}
 diff --git a/snix/castore/src/lib.rs b/snix/castore/src/lib.rs
 index 14b5dee82..2cdbf96e8 100644
 --- a/snix/castore/src/lib.rs

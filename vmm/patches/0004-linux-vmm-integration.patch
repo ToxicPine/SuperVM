@@ -1,5 +1,5 @@
 diff --git a/src/crosvm/cmdline.rs b/src/crosvm/cmdline.rs
-index e5ba489f1..ead6b7a11 100644
+index e5ba489f1..63c92e187 100644
 --- a/src/crosvm/cmdline.rs
 +++ b/src/crosvm/cmdline.rs
 @@ -1689,6 +1689,17 @@ pub struct RunCommand {
@@ -31,31 +31,7 @@ index e5ba489f1..ead6b7a11 100644
      #[argh(option, long = "restore", arg_name = "PATH")]
      /// path of the snapshot that is used to restore the VM on startup.
      pub restore: Option<PathBuf>,
-@@ -2011,6 +2026,11 @@ pub struct RunCommand {
-     /// (EXPERIMENTAL) entropy generated might not meet ARM DEN0098 nor NIST 800-90B requirements
-     pub smccc_trng: Option<bool>,
- 
-+    #[cfg(any(target_os = "android", target_os = "linux"))]
-+    #[argh(option, arg_name = "PATH")]
-+    /// attach to a one-VM Snix metadata socket and supply its port to the guest.
-+    pub snix_metadata_socket: Option<PathBuf>,
-+
-     #[argh(option, short = 's', arg_name = "PATH")]
-     /// path to put the control socket. If PATH is a directory, a name will be generated
-     pub socket: Option<PathBuf>,
-@@ -2293,6 +2313,11 @@ pub struct RunCommand {
-     ///         virtio queue.
-     pub vsock: Option<VsockConfig>,
- 
-+    #[cfg(any(target_os = "android", target_os = "linux"))]
-+    #[argh(option, arg_name = "DIRECTORY")]
-+    /// hold an exclusive reservation for the configured vsock CID in a trusted host pool.
-+    pub vsock_cid_pool: Option<PathBuf>,
-+
-     #[cfg(feature = "vtpm")]
-     #[argh(switch)]
-     /// enable the virtio-tpm connection to vtpm daemon
-@@ -2495,6 +2520,8 @@ impl TryFrom<RunCommand> for super::config::Config {
+@@ -2495,6 +2510,8 @@ impl TryFrom<RunCommand> for super::config::Config {
  
          #[cfg(any(target_os = "android", target_os = "linux"))]
          {
@@ -64,29 +40,7 @@ index e5ba489f1..ead6b7a11 100644
              cfg.lock_guest_memory = cmd.lock_guest_memory.unwrap_or_default();
              cfg.boost_uclamp = cmd.boost_uclamp.unwrap_or_default();
          }
-@@ -2797,6 +2824,21 @@ impl TryFrom<RunCommand> for super::config::Config {
-             vsock = Some(legacy_vsock_config);
-         }
- 
-+        #[cfg(any(target_os = "android", target_os = "linux"))]
-+        if let Some(pool) = cmd.vsock_cid_pool {
-+            let cid = vsock.as_ref().ok_or("`vsock-cid-pool` requires a built-in vsock device")?.cid;
-+            let cid = u32::try_from(cid).map_err(|_| "vsock CID exceeds 32 bits")?;
-+            if cid <= 2 || cid == u32::MAX {
-+                return Err("cannot reserve a protocol-reserved vsock CID".into());
-+            }
-+            cfg.vsock_cid_reservation = Some((pool, cid));
-+        }
-+
-+        #[cfg(any(target_os = "android", target_os = "linux"))]
-+        {
-+            cfg.snix_metadata_socket = cmd.snix_metadata_socket;
-+        }
-+
-         // Windows enabled vsock with CID=3 by default.
-         #[cfg(windows)]
-         vsock.get_or_insert(VsockConfig::new(3));
-@@ -3297,6 +3339,7 @@ impl TryFrom<RunCommand> for super::config::Config {
+@@ -3297,6 +3314,7 @@ impl TryFrom<RunCommand> for super::config::Config {
          }
  
          cfg.vhost_user = cmd.vhost_user;
@@ -95,7 +49,7 @@ index e5ba489f1..ead6b7a11 100644
          cfg.vhost_user_connect_timeout_ms = cmd.vhost_user_connect_timeout_ms;
  
 diff --git a/src/crosvm/config.rs b/src/crosvm/config.rs
-index 128430aa4..a49e86405 100644
+index 128430aa4..1d5656109 100644
 --- a/src/crosvm/config.rs
 +++ b/src/crosvm/config.rs
 @@ -698,6 +698,11 @@ pub struct Config {
@@ -118,25 +72,7 @@ index 128430aa4..a49e86405 100644
      pub restore_path: Option<PathBuf>,
      pub rt_cpus: CpuSet,
      /// Note: virtio-console devices are present both in the serial_parameters field and in the
-@@ -732,6 +738,8 @@ pub struct Config {
-     pub smccc_trng: bool,
-     #[cfg(all(windows, feature = "audio"))]
-     pub snd_split_configs: Vec<SndSplitConfig>,
-+    #[cfg(any(target_os = "android", target_os = "linux"))]
-+    pub snix_metadata_socket: Option<PathBuf>,
-     pub socket_path: Option<PathBuf>,
-     #[cfg(feature = "audio")]
-     pub sound: Option<PathBuf>,
-@@ -782,6 +790,8 @@ pub struct Config {
-     #[serde(default)]
-     pub virtio_device_modules: Vec<AnyVirtioDeviceModule>,
-     pub virtio_input: Vec<InputDeviceOption>,
-+    #[cfg(any(target_os = "android", target_os = "linux"))]
-+    pub vsock_cid_reservation: Option<(PathBuf, u32)>,
-     pub wayland_socket_paths: BTreeMap<String, PathBuf>,
-     #[cfg(all(windows, feature = "gpu"))]
-     pub window_procedure_thread_split_config: Option<WindowProcedureThreadSplitConfig>,
-@@ -933,6 +943,12 @@ impl Default for Config {
+@@ -933,6 +939,10 @@ impl Default for Config {
              pci_hotplug_slots: None,
              per_vm_core_scheduling: false,
              pflash_parameters: None,
@@ -144,21 +80,10 @@ index 128430aa4..a49e86405 100644
 +            private_ram_mergeable: false,
 +            #[cfg(any(target_os = "android", target_os = "linux"))]
 +            private_ram_seal: false,
-+            #[cfg(any(target_os = "android", target_os = "linux"))]
-+            vsock_cid_reservation: None,
              #[cfg(feature = "process-invariants")]
              process_invariants_data_handle: None,
              #[cfg(feature = "process-invariants")]
-@@ -958,6 +974,8 @@ impl Default for Config {
-             smccc_trng: false,
-             #[cfg(all(windows, feature = "audio"))]
-             snd_split_configs: Vec::new(),
-+            #[cfg(any(target_os = "android", target_os = "linux"))]
-+            snix_metadata_socket: None,
-             socket_path: None,
-             #[cfg(feature = "audio")]
-             sound: None,
-@@ -991,6 +1009,7 @@ impl Default for Config {
+@@ -991,6 +1001,7 @@ impl Default for Config {
              #[cfg(target_arch = "aarch64")]
              vhost_scmi_device: PathBuf::from(VHOST_SCMI_PATH),
              vhost_user: Vec::new(),
@@ -167,7 +92,7 @@ index 128430aa4..a49e86405 100644
              #[cfg(feature = "video-decoder")]
              video_dec: Vec::new(),
 diff --git a/src/crosvm/sys/linux.rs b/src/crosvm/sys/linux.rs
-index d15b50fbe..1c7747896 100644
+index d15b50fbe..730630d02 100644
 --- a/src/crosvm/sys/linux.rs
 +++ b/src/crosvm/sys/linux.rs
 @@ -4,6 +4,10 @@
@@ -181,15 +106,7 @@ index d15b50fbe..1c7747896 100644
  pub mod cmdline;
  pub mod config;
  mod device_helpers;
-@@ -15,6 +19,7 @@ pub(crate) mod jail_warden;
- pub(crate) mod pci_hotplug_helpers;
- #[cfg(feature = "pci-hotplug")]
- pub(crate) mod pci_hotplug_manager;
-+mod snix_metadata;
- mod vcpu;
- 
- #[cfg(all(feature = "pvclock", target_arch = "aarch64"))]
-@@ -786,6 +791,7 @@ fn create_virtio_devices(
+@@ -786,6 +790,7 @@ fn create_virtio_devices(
                  cfg.protection_type,
                  opt,
                  cfg.vhost_user_connect_timeout_ms,
@@ -197,7 +114,7 @@ index d15b50fbe..1c7747896 100644
                  vm_evt_wrtube.try_clone()?,
              )?,
          ));
-@@ -1714,6 +1720,9 @@ fn create_guest_memory(
+@@ -1714,6 +1719,9 @@ fn create_guest_memory(
          mem_policy |= MemoryPolicy::USE_PUNCHHOLE_LOCKED;
      }
      guest_mem.set_memory_policy(mem_policy);
@@ -207,50 +124,12 @@ index d15b50fbe..1c7747896 100644
  
      if cfg.unmap_guest_memory_on_fork {
          // Note that this isn't compatible with sandboxing. We could potentially fix that by
-@@ -2046,14 +2055,59 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
-     None
+@@ -2047,13 +2055,20 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
  }
  
--pub fn run_config(cfg: Config) -> Result<ExitState> {
+ pub fn run_config(cfg: Config) -> Result<ExitState> {
 -    let components = setup_vm_components(&cfg)?;
-+// The pool directory and entries are provisioned by the host administrator.
-+fn reserve_vsock_cid(pool: &Path, cid: u32) -> Result<File> {
-+    use std::os::unix::fs::OpenOptionsExt;
-+    let path = pool.join(cid.to_string());
-+    let file = OpenOptions::new()
-+        .read(true)
-+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-+        .open(&path)
-+        .with_context(|| format!("open vsock CID reservation {}", path.display()))?;
-+    anyhow::ensure!(
-+        file.metadata()?.is_file(),
-+        "vsock CID reservation is not a regular file"
-+    );
-+    base::flock(&file, base::FlockOperation::LockExclusive, true)
-+        .with_context(|| format!("cannot exclusively reserve vsock CID {cid}"))?;
-+    Ok(file)
-+}
- 
-+#[test]
-+fn vsock_cid_reservation_excludes_other_openers_until_drop() {
-+    let pool = tempfile::tempdir().unwrap();
-+    let path = pool.path().join("1024");
-+    assert!(reserve_vsock_cid(pool.path(), 1024).is_err());
-+    File::create(&path).unwrap();
-+    let lease = reserve_vsock_cid(pool.path(), 1024).unwrap();
-+    assert!(reserve_vsock_cid(pool.path(), 1024).is_err());
-+    drop(lease);
-+    assert!(reserve_vsock_cid(pool.path(), 1024).is_ok());
-+    std::os::unix::fs::symlink(&path, pool.path().join("1025")).unwrap();
-+    assert!(reserve_vsock_cid(pool.path(), 1025).is_err());
-+}
-+
-+pub fn run_config(mut cfg: Config) -> Result<ExitState> {
-+    let _vsock_cid_reservation = cfg
-+        .vsock_cid_reservation
-+        .as_ref()
-+        .map(|(pool, cid)| reserve_vsock_cid(pool, *cid))
-+        .transpose()?;
+-
 +    // validate_config catches an explicitly selected non-KVM hypervisor. Resolve the implicit
 +    // default here as well, before any VM state is created.
      let hypervisor = cfg
@@ -264,12 +143,11 @@ index d15b50fbe..1c7747896 100644
 +        bail!("private RAM requires the KVM hypervisor");
 +    }
 +
-+    let _snix_metadata = snix_metadata::attach(&mut cfg)?;
 +    let components = setup_vm_components(&cfg)?;
  
      debug!("creating hypervisor: {:?}", hypervisor);
  
-@@ -2410,6 +2464,40 @@ fn run_vm(
+@@ -2410,6 +2425,40 @@ fn run_vm(
          })
          .collect();
  
@@ -310,7 +188,7 @@ index d15b50fbe..1c7747896 100644
      let mut linux = Arch::build_vm(
          components,
          arch_memory_layout,
-@@ -2438,6 +2526,13 @@ fn run_vm(
+@@ -2438,6 +2487,13 @@ fn run_vm(
      )
      .context("the architecture failed to build the vm")?;
  
@@ -324,7 +202,7 @@ index d15b50fbe..1c7747896 100644
      for tube in linux.vm_request_tubes.drain(..) {
          add_control_tube(AnyControlTube::Vm(tube));
      }
-@@ -2500,6 +2595,7 @@ fn run_vm(
+@@ -2500,6 +2556,7 @@ fn run_vm(
          cfg,
          control_server_socket,
          all_control_tubes,
@@ -332,30 +210,67 @@ index d15b50fbe..1c7747896 100644
          #[cfg(feature = "usb")]
          usb_control_tube,
          vm_evt_rdtube,
-@@ -3621,8 +3717,21 @@ fn process_vm_control_event(
+@@ -3621,28 +3678,43 @@ fn process_vm_control_event(
                  }
              }
          },
 -        TaggedControlTube::Vm(tube) => match tube.recv::<VmRequest>() {
-+        TaggedControlTube::Vm(tube) | TaggedControlTube::BootSeal(tube) => match tube.recv::<VmRequest>() {
-             Ok(request) => {
-+                let is_seal = matches!(&request, VmRequest::SealReportedBootMemory { .. });
-+                if is_seal != matches!(socket, TaggedControlTube::BootSeal(_)) {
-+                    error!("denied VM request on the wrong control channel");
-+                    let _ = tube.send(&VmResponse::Err(base::Error::new(libc::EPERM)));
-+                    return Ok((false, Vec::new(), Vec::new()));
-+                }
-+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-+                if let VmRequest::SealReportedBootMemory { ranges, .. } = &request {
-+                    if let Err(e) = boot_memory::trap_writes(&state.linux.mmio_bus, ranges) {
-+                        error!("cannot install boot RAM write traps: {e:#}");
-+                        std::process::exit(1);
+-            Ok(request) => {
+-                let res = process_vm_request(state, id, tube, request, &mut add_tubes)?;
++        TaggedControlTube::Vm(tube) | TaggedControlTube::BootSeal(tube) => {
++            match tube.recv::<VmRequest>() {
++                Ok(request) => {
++                    let is_seal = matches!(&request, VmRequest::SealReportedBootMemory { .. });
++                    if is_seal != matches!(socket, TaggedControlTube::BootSeal(_)) {
++                        error!("denied VM request on the wrong control channel");
++                        let _ = tube.send(&VmResponse::Err(base::Error::new(libc::EPERM)));
++                        return Ok((false, Vec::new(), Vec::new()));
 +                    }
-+                }
-                 let res = process_vm_request(state, id, tube, request, &mut add_tubes)?;
++                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
++                    if let VmRequest::SealReportedBootMemory { ranges, .. } = &request {
++                        if let Err(e) = boot_memory::trap_writes(&state.linux.mmio_bus, ranges) {
++                            error!("cannot install boot RAM write traps: {e:#}");
++                            std::process::exit(1);
++                        }
++                    }
++                    let res = process_vm_request(state, id, tube, request, &mut add_tubes)?;
  
-                 if let Some(response) = res.response {
-@@ -3762,6 +3871,7 @@ fn run_control(
+-                if let Some(response) = res.response {
+-                    if let Err(e) = tube.send(&response) {
+-                        error!("failed to send VmResponse: {}", e);
++                    if let Some(response) = res.response {
++                        if let Err(e) = tube.send(&response) {
++                            error!("failed to send VmResponse: {}", e);
++                        }
+                     }
+-                }
+ 
+-                if res.exit {
+-                    return Ok((true, Vec::new(), Vec::new()));
++                    if res.exit {
++                        return Ok((true, Vec::new(), Vec::new()));
++                    }
+                 }
+-            }
+-            Err(e) => {
+-                if let TubeError::Disconnected = e {
+-                    vm_control_ids_to_remove.push(id);
+-                } else {
+-                    error!("failed to recv VmRequest: {}", e);
++                Err(e) => {
++                    if let TubeError::Disconnected = e {
++                        vm_control_ids_to_remove.push(id);
++                    } else {
++                        error!("failed to recv VmRequest: {}", e);
++                    }
+                 }
+             }
+-        },
++        }
+         TaggedControlTube::VmMsync(tube) => match tube.recv::<VmMemoryMappingRequest>() {
+             Ok(request) => {
+                 let response = request.execute(&*state.linux.vm);
+@@ -3762,6 +3834,7 @@ fn run_control(
      cfg: Config,
      control_server_socket: Option<UnlinkUnixSeqpacketListener>,
      all_control_tubes: Vec<AnyControlTube>,
@@ -363,7 +278,7 @@ index d15b50fbe..1c7747896 100644
      #[cfg(feature = "usb")] usb_control_tube: Tube,
      vm_evt_rdtube: RecvTube,
      vm_evt_wrtube: SendTube,
-@@ -3796,6 +3906,7 @@ fn run_control(
+@@ -3796,6 +3869,7 @@ fn run_control(
      let mut irq_control_tubes = Vec::new();
      let mut vm_memory_control_tubes = Vec::new();
      let mut control_tubes = Vec::new();
@@ -371,29 +286,8 @@ index d15b50fbe..1c7747896 100644
      for t in all_control_tubes {
          match t {
              #[cfg(feature = "balloon")]
-diff --git a/src/crosvm/sys/linux/cmdline.rs b/src/crosvm/sys/linux/cmdline.rs
-index 677d6cab1..f27a9d521 100644
---- a/src/crosvm/sys/linux/cmdline.rs
-+++ b/src/crosvm/sys/linux/cmdline.rs
-@@ -133,6 +133,16 @@ pub struct DevicesCommand {
- #[argh(subcommand)]
- /// Unix Commands
- pub enum Commands {
-+    SnixControlProbe(SnixControlProbeCommand),
-     #[cfg(any(target_os = "android", target_os = "linux"))]
-     Devices(DevicesCommand),
- }
-+
-+#[derive(FromArgs)]
-+#[argh(subcommand, name = "snix-control-probe")]
-+/// Check Snix control v1 negotiation without starting a VM.
-+pub struct SnixControlProbeCommand {
-+    /// path of the host Snix control socket
-+    #[argh(positional)]
-+    pub socket: PathBuf,
-+}
 diff --git a/src/crosvm/sys/linux/config.rs b/src/crosvm/sys/linux/config.rs
-index 0aff504cb..9654e5c05 100644
+index 0aff504cb..d3827fae3 100644
 --- a/src/crosvm/sys/linux/config.rs
 +++ b/src/crosvm/sys/linux/config.rs
 @@ -9,6 +9,7 @@ use anyhow::anyhow;
@@ -412,16 +306,18 @@ index 0aff504cb..9654e5c05 100644
  use crate::crosvm::config::Config;
  
  #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, FromKeyValues)]
-@@ -49,7 +51,120 @@ pub fn check_serial_params(_serial_params: &SerialParameters) -> Result<(), Stri
+@@ -49,7 +51,118 @@ pub fn check_serial_params(_serial_params: &SerialParameters) -> Result<(), Stri
      Ok(())
  }
  
 -pub fn validate_config(_cfg: &mut Config) -> std::result::Result<(), String> {
 +pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
 +    if let Some(socket) = &cfg.require_fs_shmem {
-+        if !cfg.vhost_user.iter().any(|device| {
-+            device.type_ == DeviceType::Fs && &device.socket == socket
-+        }) {
++        if !cfg
++            .vhost_user
++            .iter()
++            .any(|device| device.type_ == DeviceType::Fs && &device.socket == socket)
++        {
 +            return Err(format!(
 +                "--require-fs-shmem must name a configured virtio-fs socket: {}",
 +                socket.display()
@@ -477,9 +373,7 @@ index 0aff504cb..9654e5c05 100644
 +            .iter()
 +            .any(|device| device.type_ != DeviceType::Fs)
 +        {
-+            return Err(
-+                "private RAM supports only filesystem vhost-user frontends".to_string(),
-+            );
++            return Err("private RAM supports only filesystem vhost-user frontends".to_string());
 +        }
 +        if !cfg.vfio.is_empty() {
 +            return Err("private RAM does not support VFIO devices".to_string());
@@ -505,9 +399,7 @@ index 0aff504cb..9654e5c05 100644
 +            return Err("private RAM and `hugepages` are mutually exclusive".to_string());
 +        }
 +        if cfg.lock_guest_memory {
-+            return Err(
-+                "private RAM and `lock-guest-memory` are mutually exclusive".to_string(),
-+            );
++            return Err("private RAM and `lock-guest-memory` are mutually exclusive".to_string());
 +        }
 +        #[cfg(feature = "gpu")]
 +        if cfg.gpu_parameters.as_ref().is_some_and(|gpu| gpu.udmabuf) {
@@ -534,280 +426,112 @@ index 0aff504cb..9654e5c05 100644
      Ok(())
  }
  
-@@ -333,8 +448,113 @@ mod tests {
-     use argh::FromArgs;
-     use device_virtio_fs::CachePolicy;
+@@ -336,6 +449,108 @@ mod tests {
+     use super::*;
+     use crate::crosvm::config::from_key_values;
  
--    use super::*;
--    use crate::crosvm::config::from_key_values;
-+use super::*;
-+use crate::crosvm::config::from_key_values;
++    #[test]
++    fn boot_seal_modes_accept_an_unadorned_kernel() {
++        for (flag, mergeable) in [
++            ("--private-ram-seal", false),
++            ("--private-ram-mergeable", true),
++        ] {
++            let config: Config = crate::crosvm::cmdline::RunCommand::from_args(
++                &[],
++                &["--disable-sandbox", flag, "/dev/null"],
++            )
++            .unwrap()
++            .try_into()
++            .unwrap();
++            assert_eq!(config.private_ram_seal, !mergeable);
++            assert_eq!(config.private_ram_mergeable, mergeable);
++        }
++    }
 +
-+#[test]
-+fn boot_seal_modes_accept_an_unadorned_kernel() {
-+    for (flag, mergeable) in [("--private-ram-seal", false), ("--private-ram-mergeable", true)] {
-+        let config: Config = crate::crosvm::cmdline::RunCommand::from_args(
++    #[test]
++    fn boot_seal_requires_disable_sandbox() {
++        let result: std::result::Result<Config, _> = crate::crosvm::cmdline::RunCommand::from_args(
 +            &[],
-+            &["--disable-sandbox", flag, "/dev/null"],
++            &["--private-ram-mergeable", "/dev/null"],
 +        )
 +        .unwrap()
-+        .try_into()
-+        .unwrap();
-+        assert_eq!(config.private_ram_seal, !mergeable);
-+        assert_eq!(config.private_ram_mergeable, mergeable);
++        .try_into();
++
++        assert_eq!(
++            result.err().unwrap(),
++            "private RAM requires `disable-sandbox`"
++        );
 +    }
-+}
 +
-+#[test]
-+fn boot_seal_requires_disable_sandbox() {
-+    let result: std::result::Result<Config, _> = crate::crosvm::cmdline::RunCommand::from_args(
-+        &[],
-+        &["--private-ram-mergeable", "/dev/null"],
-+    )
-+    .unwrap()
-+    .try_into();
++    #[test]
++    fn boot_seal_allows_only_filesystem_vhost_user_frontends() {
++        let fs: std::result::Result<Config, _> = crate::crosvm::cmdline::RunCommand::from_args(
++            &[],
++            &[
++                "--disable-sandbox",
++                "--private-ram-mergeable",
++                "--vhost-user",
++                "fs,socket=/backend.sock",
++                "/dev/null",
++            ],
++        )
++        .unwrap()
++        .try_into();
++        assert!(fs.is_ok());
 +
-+    assert_eq!(
-+        result.err().unwrap(),
-+        "private RAM requires `disable-sandbox`"
-+    );
-+}
++        let block: std::result::Result<Config, _> = crate::crosvm::cmdline::RunCommand::from_args(
++            &[],
++            &[
++                "--disable-sandbox",
++                "--private-ram-mergeable",
++                "--vhost-user",
++                "block,socket=/backend.sock",
++                "/dev/null",
++            ],
++        )
++        .unwrap()
++        .try_into();
++        assert_eq!(
++            block.err().unwrap(),
++            "private RAM supports only filesystem vhost-user frontends"
++        );
++    }
 +
-+#[test]
-+fn boot_seal_allows_only_filesystem_vhost_user_frontends() {
-+    let fs: std::result::Result<Config, _> = crate::crosvm::cmdline::RunCommand::from_args(
-+        &[],
-+        &[
-+            "--disable-sandbox",
-+            "--private-ram-mergeable",
-+            "--vhost-user",
-+            "fs,socket=/backend.sock",
-+            "/dev/null",
-+        ],
-+    )
-+    .unwrap()
-+    .try_into();
-+    assert!(fs.is_ok());
-+
-+    let block: std::result::Result<Config, _> = crate::crosvm::cmdline::RunCommand::from_args(
-+        &[],
-+        &[
-+            "--disable-sandbox",
-+            "--private-ram-mergeable",
-+            "--vhost-user",
-+            "block,socket=/backend.sock",
-+            "/dev/null",
-+        ],
-+    )
-+    .unwrap()
-+    .try_into();
-+    assert_eq!(
-+        block.err().unwrap(),
-+        "private RAM supports only filesystem vhost-user frontends"
-+    );
-+}
-+
-+#[test]
-+fn boot_seal_rejects_incompatible_memory_options() {
-+    let cases: &[(&[&str], &str)] = &[
-+        (
-+            &["--swap", "/tmp"],
-+            "private RAM does not support vmm-swap",
-+        ),
-+        (
-+            &["--pmem-ext2", "/tmp"],
-+            "private RAM does not support `pmem-ext2`",
-+        ),
-+        (
-+            &["--shared-dir", "/tmp:test:type=fs"],
-+            "private RAM does not support built-in virtio-fs",
-+        ),
-+        (
-+            &["--hugepages"],
-+            "private RAM and `hugepages` are mutually exclusive",
-+        ),
-+        (
-+            &["--lock-guest-memory"],
-+            "private RAM and `lock-guest-memory` are mutually exclusive",
-+        ),
-+    ];
-+
-+    for &(extra_args, expected_error) in cases {
-+        let mut args = vec![
-+            "--disable-sandbox",
-+            "--private-ram-mergeable",
++    #[test]
++    fn boot_seal_rejects_incompatible_memory_options() {
++        let cases: &[(&[&str], &str)] = &[
++            (&["--swap", "/tmp"], "private RAM does not support vmm-swap"),
++            (
++                &["--pmem-ext2", "/tmp"],
++                "private RAM does not support `pmem-ext2`",
++            ),
++            (
++                &["--shared-dir", "/tmp:test:type=fs"],
++                "private RAM does not support built-in virtio-fs",
++            ),
++            (
++                &["--hugepages"],
++                "private RAM and `hugepages` are mutually exclusive",
++            ),
++            (
++                &["--lock-guest-memory"],
++                "private RAM and `lock-guest-memory` are mutually exclusive",
++            ),
 +        ];
-+        args.extend_from_slice(extra_args);
-+        args.push("/dev/null");
 +
-+        let result: std::result::Result<Config, _> =
-+            crate::crosvm::cmdline::RunCommand::from_args(&[], &args)
-+                .unwrap()
-+                .try_into();
-+        assert_eq!(result.err().unwrap(), expected_error);
++        for &(extra_args, expected_error) in cases {
++            let mut args = vec!["--disable-sandbox", "--private-ram-mergeable"];
++            args.extend_from_slice(extra_args);
++            args.push("/dev/null");
++
++            let result: std::result::Result<Config, _> =
++                crate::crosvm::cmdline::RunCommand::from_args(&[], &args)
++                    .unwrap()
++                    .try_into();
++            assert_eq!(result.err().unwrap(), expected_error);
++        }
 +    }
-+}
- 
++
      #[test]
      fn parse_coiommu_options() {
-diff --git a/src/crosvm/sys/linux/snix_metadata.rs b/src/crosvm/sys/linux/snix_metadata.rs
-new file mode 100644
-index 000000000..4c686186b
---- /dev/null
-+++ b/src/crosvm/sys/linux/snix_metadata.rs
-@@ -0,0 +1,66 @@
-+// Copyright 2026 The ChromiumOS Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+use std::io::{Read, Write};
-+use std::net::Shutdown;
-+use std::os::unix::net::UnixStream;
-+use std::time::Duration;
-+
-+use anyhow::{anyhow, ensure, Context, Result};
-+use base::ScmSocket;
-+
-+use crate::crosvm::any_device_module::AnyVirtioDeviceModule;
-+use crate::crosvm::config::{Config, Executable};
-+
-+const PORT_PARAM: &str = "supervm.metadata_port=";
-+
-+/// Keeping the control connection open keeps Snix's guest listener live.
-+pub struct Attachment(UnixStream);
-+
-+impl Drop for Attachment {
-+    fn drop(&mut self) {
-+        let _ = self.0.shutdown(Shutdown::Both);
-+    }
-+}
-+
-+pub fn attach(cfg: &mut Config) -> Result<Option<Attachment>> {
-+    let Some(path) = &cfg.snix_metadata_socket else {
-+        return Ok(None);
-+    };
-+    ensure!(
-+        matches!(cfg.executable_path, Some(Executable::Kernel(_))) && cfg.restore_path.is_none(),
-+        "Snix metadata requires a fresh direct kernel boot"
-+    );
-+    ensure!(
-+        !cfg.params.iter().flat_map(|s| s.split_ascii_whitespace()).any(|s| s.starts_with(PORT_PARAM)),
-+        "the Snix attachment supplies {PORT_PARAM}"
-+    );
-+    let vsock = cfg
-+        .virtio_device_modules
-+        .iter_mut()
-+        .find_map(|module| match module {
-+            AnyVirtioDeviceModule::Vsock(vsock) => Some(vsock),
-+            _ => None,
-+        })
-+        .ok_or_else(|| anyhow!("Snix metadata requires a built-in vsock device"))?;
-+    let (cid, fd) = vsock.reserve_cid().context("reserve Snix guest CID")?;
-+    let socket = UnixStream::connect(path)
-+        .with_context(|| format!("connect to Snix metadata at {}", path.display()))?;
-+    let timeout = Some(Duration::from_secs(5));
-+    socket.set_read_timeout(timeout)?;
-+    socket.set_write_timeout(timeout)?;
-+    let mut socket = ScmSocket::try_from(socket)?;
-+    // The only message from the VMM is the CID and a duplicate of its bound
-+    // kernel descriptor. The stream then serves as the lifetime signal.
-+    let request = cid.to_be_bytes();
-+    let sent = socket.send_with_fds(&request, &[fd])?;
-+    ensure!(sent > 0, "Snix metadata attachment closed");
-+    socket.inner_mut().write_all(&request[sent..])?;
-+    let mut port = [0; 4];
-+    socket.inner_mut().read_exact(&mut port).context("read Snix metadata port")?;
-+    let port = u32::from_be_bytes(port);
-+    ensure!(port > 0 && port < u32::MAX, "invalid Snix metadata port");
-+    cfg.params.push(format!("{PORT_PARAM}{port}"));
-+    Ok(Some(Attachment(socket.into_inner())))
-+}
-diff --git a/src/sys/linux/main.rs b/src/sys/linux/main.rs
-index c7f2c0951..b5659d1ac 100644
---- a/src/sys/linux/main.rs
-+++ b/src/sys/linux/main.rs
-@@ -77,8 +77,12 @@ pub(crate) fn cleanup() {
-     }
- }
- 
-+#[path = "snix_control.rs"]
-+mod snix_control;
-+
- pub(crate) fn run_command(command: Commands, _log_args: LogArgs) -> anyhow::Result<()> {
-     match command {
-+        Commands::SnixControlProbe(cmd) => snix_control::probe(&cmd.socket).context("Snix control probe failed"),
-         Commands::Devices(cmd) => start_devices(cmd).context("start_devices subcommand failed"),
-     }
- }
-diff --git a/src/sys/linux/snix_control.rs b/src/sys/linux/snix_control.rs
-new file mode 100644
-index 000000000..404437bb4
---- /dev/null
-+++ b/src/sys/linux/snix_control.rs
-@@ -0,0 +1,66 @@
-+// Copyright 2026 The ChromiumOS Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+use std::io::{self, Read, Write};
-+use std::os::unix::net::UnixStream;
-+use std::path::Path;
-+use std::time::Duration;
-+use std::time::Instant;
-+
-+use serde::Deserialize;
-+
-+#[derive(Deserialize)]
-+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-+enum Reply {
-+    Hello { version: u32 },
-+}
-+
-+pub(crate) fn probe(path: &Path) -> io::Result<()> {
-+    let mut socket = UnixStream::connect(path)?;
-+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-+    let body = br#"{"op":"hello","version":1}"#;
-+    let mut request = (body.len() as u32).to_be_bytes().to_vec();
-+    request.extend_from_slice(body);
-+    socket.write_all(&request)?;
-+
-+    let deadline = Instant::now() + Duration::from_secs(2);
-+    let mut prefix = [0; 4];
-+    read_until(&mut socket, &mut prefix, deadline)?;
-+    let len = u32::from_be_bytes(prefix) as usize;
-+    if !(1..=65_536).contains(&len) {
-+        return Err(io::Error::new(
-+            io::ErrorKind::InvalidData,
-+            "invalid control reply length",
-+        ));
-+    }
-+    let mut reply = vec![0; len];
-+    read_until(&mut socket, &mut reply, deadline)?;
-+    match serde_json::from_slice(&reply) {
-+        Ok(Reply::Hello { version: 1 }) => Ok(()),
-+        _ => Err(io::Error::new(
-+            io::ErrorKind::InvalidData,
-+            "Snix did not negotiate control v1",
-+        )),
-+    }
-+}
-+
-+fn read_until(socket: &mut UnixStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
-+    while !buf.is_empty() {
-+        let remaining = deadline.saturating_duration_since(Instant::now());
-+        if remaining.is_zero() {
-+            return Err(io::Error::new(
-+                io::ErrorKind::TimedOut,
-+                "Snix control reply deadline",
-+            ));
-+        }
-+        socket.set_read_timeout(Some(remaining))?;
-+        match socket.read(buf) {
-+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-+            Ok(n) => buf = &mut buf[n..],
-+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-+            Err(err) => return Err(err),
-+        }
-+    }
-+    Ok(())
-+}
+         use std::time::Duration;

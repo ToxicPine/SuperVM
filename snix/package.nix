@@ -13,6 +13,10 @@ let
       name = "snix-source-patched";
       src = snix-src;
       inherit patches;
+      postPatch = ''
+        cp -R ${./cli-supervm} snix/cli/supervm
+        cp -R ${./supervm-fs} snix/supervm-fs
+      '';
     };
 
   # Applying textual source patches does not require a target-system
@@ -67,23 +71,33 @@ let
           export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
         '';
       };
+      storeCli = depot.snix.crates.workspaceMembers.snix-cli-store.build.override (old: {
+        runTests = true;
+        features = old.features ++ lib.optional linux "virtiofs";
+      });
+      supervmFs = depot.snix.crates.workspaceMembers.snix-supervm-fs.build.override {
+        runTests = true;
+        features = lib.optional linux "virtiofs";
+      };
     in
     {
       castore-fs = if linux then withVirtioFsAbiPatches castoreFs else castoreFs;
+      store-cli = if linux then withVirtioFsAbiPatches storeCli else storeCli;
+      supervm-fs = if linux then withVirtioFsAbiPatches supervmFs else supervmFs;
     };
 
   cliFor =
     depot: pkgs:
     let
       linux = pkgs.stdenv.hostPlatform.isLinux;
-      direct = depot.snix.crates.workspaceMembers.snix-cli-store.build.override (old: {
+      direct = depot.snix.crates.workspaceMembers.snix-cli-supervm.build.override (old: {
         runTests = true;
-        features = old.features ++ [ "supervm" ] ++ lib.optional linux "virtiofs";
+        features = old.features ++ lib.optional linux "virtiofs";
       });
       built = if linux then withVirtioFsAbiPatches direct else direct;
     in
     pkgs.runCommand "supervm-snix" { } ''
-      install -Dm755 ${built}/bin/snix "$out/bin/snix"
+      install -Dm755 ${built}/bin/snix-supervm "$out/bin/snix"
     '';
 in
 {

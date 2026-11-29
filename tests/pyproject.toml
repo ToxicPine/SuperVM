@@ -1,0 +1,9 @@
+[tool.mypy]
+python_version = "3.12"
+strict = true
+explicit_package_bases = true
+files = ["e2e.py", "lib/harness.py", "lib/store.py", "lib/vmm.py"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

@@ -1,0 +1,37 @@
+[package]
+name = "snix-cli-supervm"
+edition = "2024"
+version.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "snix-supervm"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+# no_thp: these processes are numerous and mostly idle. With transparent huge
+# pages, mimalloc's first arena alone keeps about 10 MiB resident in each.
+mimalloc = { workspace = true, features = ["no_thp"] }
+nix-compat.path = "../../nix-compat"
+nix-daemon.path = "../../nix-daemon"
+snix-cli = { path = "../base", features = ["listener"] }
+snix-cli-store.path = "../store"
+snix-store.path = "../../store"
+snix-tracing = { path = "../../tracing", features = ["clap", "otlp"] }
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tokio-listener = { workspace = true, features = ["clap", "sd_listen"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-listener = { workspace = true, features = ["vsock"] }
+
+[features]
+virtiofs = ["snix-cli-store/virtiofs"]

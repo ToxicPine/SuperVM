@@ -1,0 +1,6 @@
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

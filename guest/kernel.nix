@@ -1,14 +1,14 @@
-# Guest kernel able to mount virtio-fs with `-o dax`, with a deterministic
-# core image whose shareable ranges can be derived from the exact build.
+# Guest kernel able to mount virtio-fs with `-o dax`, and to have its core
+# text sealed and shared once it has booted.
 #
 # CONFIG_FUSE_DAX depends on CONFIG_FS_DAX, which nixpkgs ships unset, so no
 # stock kernel can do this. FS_DAX itself needs only MMU and ZONE_DEVICE, both
 # already enabled, so turning it on is enough.
 #
 # Core text is writable and unmerged during initialization. The patched kernel
-# requests a one-way VMM seal before userspace. Only after KVM and host write
-# protection are applied may crosvm enable KSM. Runtime static-call trampolines
-# are excluded by the range producer; other text-patching paths are disabled.
+# reports it to the VMM for a one-way seal before userspace; only sealed pages
+# may be merged. x86 static-call trampolines stay writable and unreported, and
+# every other way of patching core text is configured out below.
 #
 # Worth checking the built config rather than assuming: where DAX is
 # unavailable the guest falls back to ordinary reads instead of failing, so a

@@ -1,38 +1,68 @@
 Subject: [PATCH] Keep Cargo and Nix workspace dependencies aligned
 
 diff --git a/snix/Cargo.lock b/snix/Cargo.lock
-index 9466107d2..0bed0432f 100644
+index 9466107d2..13e3891d3 100644
 --- a/snix/Cargo.lock
 +++ b/snix/Cargo.lock
-@@ -3389,6 +3389,7 @@ dependencies = [
-  "bitflags 2.13.1",
-  "cfg-if",
-  "libc",
-+ "memoffset 0.9.1",
- ]
- 
- [[package]]
-@@ -5485,8 +5486,11 @@ version = "0.1.0"
- dependencies = [
-  "clap",
-  "mimalloc",
-+ "nix 0.27.1",
-  "nix-compat",
-  "nix-daemon",
-+ "serde",
-+ "serde_json",
-  "snix-build",
+@@ -5515,6 +5515,7 @@ dependencies = [
   "snix-castore",
   "snix-cli",
-@@ -5514,6 +5518,7 @@ dependencies = [
-  "serde_with",
-  "snix-castore",
-  "snix-cli",
-+ "snix-cli-nix-daemon",
   "snix-store",
++ "snix-supervm-fs",
   "snix-tracing",
   "thiserror 2.0.20",
-@@ -6855,9 +6860,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+  "tokio",
+@@ -5528,6 +5529,23 @@ dependencies = [
+  "tracing-indicatif",
+ ]
+ 
++[[package]]
++name = "snix-cli-supervm"
++version = "0.1.0"
++dependencies = [
++ "clap",
++ "mimalloc",
++ "nix-compat",
++ "nix-daemon",
++ "snix-cli",
++ "snix-cli-store",
++ "snix-store",
++ "snix-tracing",
++ "tokio",
++ "tokio-listener",
++ "tracing",
++]
++
+ [[package]]
+ name = "snix-eval"
+ version = "0.1.0"
+@@ -5680,6 +5698,25 @@ dependencies = [
+  "url",
+ ]
+ 
++[[package]]
++name = "snix-supervm-fs"
++version = "0.1.0"
++dependencies = [
++ "blake3",
++ "bytes",
++ "data-encoding",
++ "fuse-backend-rs",
++ "libc",
++ "serde",
++ "serde_json",
++ "snix-castore",
++ "tempfile",
++ "thiserror 2.0.20",
++ "tokio",
++ "tonic",
++ "tracing",
++]
++
+ [[package]]
+ name = "snix-tracing"
+ version = "0.1.0"
+@@ -6855,9 +6892,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
  
  [[package]]
  name = "vhost"
@@ -44,7 +74,7 @@ index 9466107d2..0bed0432f 100644
  dependencies = [
   "bitflags 2.13.1",
   "libc",
-@@ -6868,9 +6873,9 @@ dependencies = [
+@@ -6868,9 +6905,9 @@ dependencies = [
  
  [[package]]
  name = "vhost-user-backend"
@@ -57,35 +87,64 @@ index 9466107d2..0bed0432f 100644
   "libc",
   "log",
 diff --git a/snix/Cargo.nix b/snix/Cargo.nix
-index 193b15779..33d86aeec 100644
+index 193b15779..ddddc2916 100644
 --- a/snix/Cargo.nix
 +++ b/snix/Cargo.nix
-@@ -14137,6 +14137,11 @@ rec {
-             packageId = "libc";
-             features = [ "extra_traits" ];
-           }
-+          {
-+            name = "memoffset";
-+            packageId = "memoffset 0.9.1";
-+            optional = true;
-+          }
-         ];
-         features = {
-           "aio" = [ "pin-utils" ];
-@@ -14159,7 +14164,12 @@ rec {
+@@ -220,6 +220,16 @@ rec {
+       # File a bug if you depend on any for non-debug work!
+       debug = internal.debugCrate { inherit packageId; };
+     };
++    "snix-cli-supervm" = rec {
++      packageId = "snix-cli-supervm";
++      build = internal.buildRustCrateWithFeatures {
++        packageId = "snix-cli-supervm";
++      };
++
++      # Debug support which might change between releases.
++      # File a bug if you depend on any for non-debug work!
++      debug = internal.debugCrate { inherit packageId; };
++    };
+     "snix-eval" = rec {
+       packageId = "snix-eval";
+       build = internal.buildRustCrateWithFeatures {
+@@ -270,6 +280,16 @@ rec {
+       # File a bug if you depend on any for non-debug work!
+       debug = internal.debugCrate { inherit packageId; };
+     };
++    "snix-supervm-fs" = rec {
++      packageId = "snix-supervm-fs";
++      build = internal.buildRustCrateWithFeatures {
++        packageId = "snix-supervm-fs";
++      };
++
++      # Debug support which might change between releases.
++      # File a bug if you depend on any for non-debug work!
++      debug = internal.debugCrate { inherit packageId; };
++    };
+     "snix-tracing" = rec {
+       packageId = "snix-tracing";
+       build = internal.buildRustCrateWithFeatures {
+@@ -13002,6 +13022,7 @@ rec {
+           "cty" = [ "dep:cty" ];
+           "extended" = [ "cty" ];
          };
-         resolvedDefaultFeatures = [
-           "default"
-+          "feature"
-           "fs"
-+          "memoffset"
-+          "socket"
-+          "uio"
-+          "user"
-         ];
++        resolvedDefaultFeatures = [ "no_thp" ];
        };
-       "nix 0.29.0" = rec {
-@@ -23457,6 +23467,7 @@ rec {
+       "libredox" = rec {
+         crateName = "libredox";
+@@ -13475,7 +13496,10 @@ rec {
+           "v2" = [ "libmimalloc-sys/v2" ];
+           "win_direct_tls" = [ "libmimalloc-sys/win_direct_tls" ];
+         };
+-        resolvedDefaultFeatures = [ "default" ];
++        resolvedDefaultFeatures = [
++          "default"
++          "no_thp"
++        ];
+       };
+       "mime" = rec {
+         crateName = "mime";
+@@ -23457,6 +23481,7 @@ rec {
                "rt"
                "rt-multi-thread"
                "signal"
@@ -93,52 +152,179 @@ index 193b15779..33d86aeec 100644
              ];
            }
            {
-@@ -23816,6 +23827,7 @@ rec {
-               "signal"
-               "rt-multi-thread"
-               "process"
-+              "time"
-             ];
-           }
-           {
-@@ -24398,7 +24410,7 @@ rec {
+@@ -24499,7 +24524,7 @@ rec {
          crateBin = [
            {
-             name = "snix-nix-daemon";
+             name = "snix-store";
 -            path = "src/main.rs";
 +            path = "src/standalone.rs";
              requiredFeatures = [ ];
            }
          ];
-@@ -24406,6 +24418,7 @@ rec {
-           filter = sourceFilter;
-           src = ./cli/nix-daemon;
-         };
-+        libName = "snix_cli_nix_daemon";
-         dependencies = [
-           {
-             name = "clap";
-@@ -24419,6 +24432,16 @@ rec {
-             name = "mimalloc";
-             packageId = "mimalloc";
+@@ -24581,6 +24606,11 @@ rec {
+             name = "snix-store";
+             packageId = "snix-store";
            }
 +          {
-+            name = "nix";
-+            packageId = "nix 0.27.1";
-+            target = { target, features }: ("linux" == target."os" or null);
-+            features = [
-+              "socket"
-+              "uio"
-+              "user"
-+            ];
++            name = "snix-supervm-fs";
++            packageId = "snix-supervm-fs";
++            optional = true;
 +          }
            {
-             name = "nix-compat";
-             packageId = "nix-compat";
-@@ -24427,6 +24450,15 @@ rec {
-             name = "nix-daemon";
-             packageId = "nix-daemon";
+             name = "snix-tracing";
+             packageId = "snix-tracing";
+@@ -24662,6 +24692,7 @@ rec {
+           "fuse" = [
+             "snix-castore/fuse"
+             "snix-store/fs"
++            "dep:snix-supervm-fs"
+           ];
+           "otlp" = [
+             "snix-tracing/otlp"
+@@ -24673,6 +24704,7 @@ rec {
+           "virtiofs" = [
+             "snix-castore/virtiofs"
+             "snix-store/fs"
++            "snix-supervm-fs/virtiofs"
+           ];
+           "xp-store-composition-cli" = [
+             "snix-store/xp-composition-cli"
+@@ -24691,6 +24723,97 @@ rec {
+           "xp-store-composition-cli"
+         ];
+       };
++      "snix-cli-supervm" = rec {
++        crateName = "snix-cli-supervm";
++        version = "0.1.0";
++        edition = "2024";
++        crateBin = [
++          {
++            name = "snix-supervm";
++            path = "src/main.rs";
++            requiredFeatures = [ ];
++          }
++        ];
++        src = lib.cleanSourceWith {
++          filter = sourceFilter;
++          src = ./cli/supervm;
++        };
++        dependencies = [
++          {
++            name = "clap";
++            packageId = "clap";
++            features = [ "derive" ];
++          }
++          {
++            name = "mimalloc";
++            packageId = "mimalloc";
++            features = [ "no_thp" ];
++          }
++          {
++            name = "nix-compat";
++            packageId = "nix-compat";
++          }
++          {
++            name = "nix-daemon";
++            packageId = "nix-daemon";
++          }
++          {
++            name = "snix-cli";
++            packageId = "snix-cli";
++            features = [ "listener" ];
++          }
++          {
++            name = "snix-cli-store";
++            packageId = "snix-cli-store";
++          }
++          {
++            name = "snix-store";
++            packageId = "snix-store";
++          }
++          {
++            name = "snix-tracing";
++            packageId = "snix-tracing";
++            features = [
++              "clap"
++              "otlp"
++            ];
++          }
++          {
++            name = "tokio";
++            packageId = "tokio";
++            features = [
++              "io-util"
++              "macros"
++              "net"
++              "rt-multi-thread"
++              "sync"
++              "time"
++            ];
++          }
++          {
++            name = "tokio-listener";
++            packageId = "tokio-listener";
++            features = [
++              "clap"
++              "sd_listen"
++            ];
++          }
++          {
++            name = "tokio-listener";
++            packageId = "tokio-listener";
++            target = { target, features }: ("linux" == target."os" or null);
++            features = [ "vsock" ];
++          }
++          {
++            name = "tracing";
++            packageId = "tracing";
++          }
++        ];
++        features = {
++          "virtiofs" = [ "snix-cli-store/virtiofs" ];
++        };
++        resolvedDefaultFeatures = [ "virtiofs" ];
++      };
+       "snix-eval" = rec {
+         crateName = "snix-eval";
+         version = "0.1.0";
+@@ -25298,6 +25421,7 @@ rec {
+               "net"
+               "rt"
+               "rt-multi-thread"
++              "time"
+             ];
            }
+           {
+@@ -25437,6 +25561,102 @@ rec {
+           "xp-composition-cli"
+         ];
+       };
++      "snix-supervm-fs" = rec {
++        crateName = "snix-supervm-fs";
++        version = "0.1.0";
++        edition = "2024";
++        src = lib.cleanSourceWith {
++          filter = sourceFilter;
++          src = ./supervm-fs;
++        };
++        libName = "snix_supervm_fs";
++        dependencies = [
++          {
++            name = "blake3";
++            packageId = "blake3";
++          }
++          {
++            name = "bytes";
++            packageId = "bytes";
++          }
++          {
++            name = "data-encoding";
++            packageId = "data-encoding";
++          }
++          {
++            name = "libc";
++            packageId = "libc";
++          }
 +          {
 +            name = "serde";
 +            packageId = "serde";
@@ -148,83 +334,71 @@ index 193b15779..33d86aeec 100644
 +            name = "serde_json";
 +            packageId = "serde_json";
 +          }
-           {
-             name = "snix-build";
-             packageId = "snix-build";
-@@ -24459,6 +24491,7 @@ rec {
-               "fs"
-               "macros"
-               "net"
-+              "process"
-               "rt"
-               "rt-multi-thread"
-               "signal"
-@@ -24472,6 +24505,12 @@ rec {
-               "sd_listen"
-             ];
-           }
 +          {
-+            name = "tokio-listener";
-+            packageId = "tokio-listener";
-+            target = { target, features }: ("linux" == target."os" or null);
-+            features = [ "vsock" ];
++            name = "snix-castore";
++            packageId = "snix-castore";
++            features = [ "fs" ];
 +          }
-           {
-             name = "tracing";
-             packageId = "tracing";
-@@ -24497,9 +24536,14 @@ rec {
-         version = "0.1.0";
-         edition = "2024";
-         crateBin = [
 +          {
-+            name = "snix";
-+            path = "src/supervm.rs";
-+            requiredFeatures = [ "supervm" ];
++            name = "thiserror";
++            packageId = "thiserror 2.0.20";
 +          }
-           {
-             name = "snix-store";
--            path = "src/main.rs";
-+            path = "src/standalone.rs";
-             requiredFeatures = [ ];
-           }
-         ];
-@@ -24577,6 +24621,11 @@ rec {
-             packageId = "snix-cli";
-             features = [ "listener" ];
-           }
 +          {
-+            name = "snix-cli-nix-daemon";
-+            packageId = "snix-cli-nix-daemon";
-+            optional = true;
-+          }
-           {
-             name = "snix-store";
-             packageId = "snix-store";
-@@ -24667,6 +24716,7 @@ rec {
-             "snix-tracing/otlp"
-             "dep:tonic-tracing-opentelemetry"
-           ];
-+          "supervm" = [ "dep:snix-cli-nix-daemon" ];
-           "tonic-reflection" = [ "dep:tonic-reflection" ];
-           "tracing-chrome" = [ "snix-tracing/chrome" ];
-           "tracing-tracy" = [ "snix-tracing/tracy" ];
-@@ -24684,6 +24734,7 @@ rec {
-           "default"
-           "fuse"
-           "otlp"
-+          "supervm"
-           "tonic-reflection"
-           "tracing-chrome"
-           "tracing-tracy"
-@@ -25298,6 +25349,7 @@ rec {
-               "net"
-               "rt"
-               "rt-multi-thread"
++            name = "tokio";
++            packageId = "tokio";
++            features = [
++              "fs"
++              "io-util"
++              "rt"
 +              "time"
-             ];
-           }
-           {
-@@ -27175,6 +27227,7 @@ rec {
++            ];
++          }
++          {
++            name = "tracing";
++            packageId = "tracing";
++          }
++        ];
++        devDependencies = [
++          {
++            name = "fuse-backend-rs";
++            packageId = "fuse-backend-rs";
++            usesDefaultFeatures = false;
++          }
++          {
++            name = "snix-castore";
++            packageId = "snix-castore";
++            features = [ "mocks" ];
++          }
++          {
++            name = "tempfile";
++            packageId = "tempfile";
++          }
++          {
++            name = "tokio";
++            packageId = "tokio";
++            features = [
++              "macros"
++              "rt-multi-thread"
++            ];
++          }
++          {
++            name = "tonic";
++            packageId = "tonic";
++            features = [
++              "tls-aws-lc"
++              "tls-native-roots"
++            ];
++          }
++        ];
++        features = {
++          "virtiofs" = [ "snix-castore/virtiofs" ];
++        };
++        resolvedDefaultFeatures = [ "virtiofs" ];
++      };
+       "snix-tracing" = rec {
+         crateName = "snix-tracing";
+         version = "0.1.0";
+@@ -27175,6 +27395,7 @@ rec {
            "unix"
            "unix_path_tools"
            "user_facing_default"
@@ -232,7 +406,7 @@ index 193b15779..33d86aeec 100644
          ];
        };
        "tokio-macros" = rec {
-@@ -30793,9 +30846,9 @@ rec {
+@@ -30793,9 +31014,9 @@ rec {
        };
        "vhost" = rec {
          crateName = "vhost";
@@ -244,7 +418,7 @@ index 193b15779..33d86aeec 100644
          authors = [
            "Liu Jiang <gerry@linux.alibaba.com>"
          ];
-@@ -30841,9 +30894,9 @@ rec {
+@@ -30841,9 +31062,9 @@ rec {
        };
        "vhost-user-backend" = rec {
          crateName = "vhost-user-backend";
@@ -256,11 +430,35 @@ index 193b15779..33d86aeec 100644
          libName = "vhost_user_backend";
          authors = [
            "The Cloud Hypervisor Authors"
+@@ -36224,7 +36445,6 @@ rec {
+           let
+             drv = testCrate.override (_: {
+               buildTests = true;
+-              release = false;
+             });
+             # If the user hasn't set any pre/post commands, we don't want to
+             # insert empty lines. This means that any existing users of crate2nix
 diff --git a/snix/Cargo.toml b/snix/Cargo.toml
-index 96f9fcf25..017d5854b 100644
+index 96f9fcf25..05dd7b4c4 100644
 --- a/snix/Cargo.toml
 +++ b/snix/Cargo.toml
-@@ -185,8 +185,8 @@ tracing-tracy = "=0.11.4"
+@@ -32,6 +32,7 @@ members = [
+   "cli/nar-bridge",
+   "cli/nix-daemon",
+   "cli/store",
++  "cli/supervm",
+   "eval",
+   "eval/builtin-macros",
+   "glue",
+@@ -42,6 +43,7 @@ members = [
+   "nix-daemon",
+   "serde",
+   "store",
++  "supervm-fs",
+   "tracing",
+ ]
+ metadata.crane.name = "snix"
+@@ -185,8 +187,8 @@ tracing-tracy = "=0.11.4"
  trybuild = "1.0.99"
  typed-builder = "0.22.0"
  url = "2.5.2"

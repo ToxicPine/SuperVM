@@ -1,21 +1,24 @@
 # Snix patch ownership
 
-The package applies `series/` to the single Snix revision in the root lock
-on both Linux architectures.
+The package applies `series/` to the single Snix revision in the root lock on
+both Linux architectures.
 
-| Patch | Ownership |
-| --- | --- |
-| 0001 | Cargo and generated Nix workspace dependency data |
-| 0002 | Castore filesystem, inode leases, DAX and shared indexes |
-| 0003 | Snix closure snapshots and scoped read-only Nix protocol |
-| 0004 | Storage commands, verified closure ingestion and virtio-fs CLI |
-| 0005 | Metadata/control commands, readiness and worker lifecycle |
+| Patch | Ownership                                                                  |
+| ----- | -------------------------------------------------------------------------- |
+| 0001  | Cargo workspace membership and generated dependency data                   |
+| 0002  | Castore filesystem, inode leases, DAX backing hook and shared index reader |
+| 0003  | Closure snapshots and a read-only Nix protocol over any store view         |
+| 0004  | Storage commands, verified closure ingestion and virtio-fs CLI             |
 
-The numbered groups are ordered and not independently selectable. The
-earlier incremental history remains available in Git.
+Apply the complete numbered series in order.
 
-The Linux package also applies separate dependency patches:
-`vhost/` corrects the SHMEM bit to 22 for vhost 0.16.0, while
-`fuse-backend-rs/` advertises FUSE 7.36 for extended init and per-inode
-DAX fields. The DirectoryService gRPC drain fix is already in the pinned
-base.
+The recipe copies [`../cli-supervm/`](../cli-supervm/) and
+[`../supervm-fs/`](../supervm-fs/) into the patched workspace at
+`snix/cli/supervm` and `snix/supervm-fs`. If a manifest changes, stage both
+crates there before updating the workspace lockfile and running
+`crate2nix generate --all-features` and `nixfmt Cargo.nix` in the Snix
+workspace. Record the workspace changes in patch 0001.
+
+The Linux package also applies separate dependency patches: `vhost/` corrects
+the SHMEM bit to 22 for vhost 0.16.0, while `fuse-backend-rs/` advertises FUSE
+7.36 for extended init and per-inode DAX fields.
