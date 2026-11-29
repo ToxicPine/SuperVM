@@ -73,6 +73,7 @@
             ./patches/0023-bound-seal-vcpu-acknowledgements.patch
             ./patches/0024-preserve-adjacent-private-ram-slots.patch
             ./patches/0025-test-native-kvm-slot-seal.patch
+            ./patches/0026-test-arm64-image-private-ram.patch
 
 
 

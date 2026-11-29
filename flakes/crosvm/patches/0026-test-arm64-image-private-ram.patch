@@ -1,0 +1,64 @@
+From 1a1ef8ab243fd5c3d2002e9e295044e074c12553 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 00:25:58 +0000
+Subject: [PATCH] kernel_loader: test arm64 Image loading across private RAM
+
+---
+ kernel_loader/src/arm64.rs | 41 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/kernel_loader/src/arm64.rs b/kernel_loader/src/arm64.rs
+index 8a81472ef..cdbf58220 100644
+--- a/kernel_loader/src/arm64.rs
++++ b/kernel_loader/src/arm64.rs
+@@ -243,6 +243,47 @@ mod test {
+         assert_eq!(kernel.entry, GuestAddress(0x107_0000));
+     }
+ 
++    #[test]
++    #[cfg(target_os = "linux")]
++    fn load_arm64_image_across_private_slot_boundaries() {
++        use vm_memory::MemoryRegionOptions;
++        use vm_memory::RamBacking;
++
++        let page = base::pagesize() as u64;
++        let base = 0x8000_0000;
++        let split = base + 2 * page;
++        let gm = GuestMemory::new_with_options(&[
++            (GuestAddress(base), 2 * page, MemoryRegionOptions::new()),
++            (
++                GuestAddress(split),
++                page,
++                MemoryRegionOptions::new().ram_backing(RamBacking::PrivateAnonymous),
++            ),
++            (GuestAddress(split + page), page, MemoryRegionOptions::new()),
++        ])
++        .unwrap();
++        let mut image = write_valid_kernel();
++        image.set_len(2 * page + 1).unwrap();
++        mutate_file(&image, 8, &page.to_le_bytes()); // text_offset
++        mutate_file(&image, page - 1, &[0x11, 0x22]);
++        mutate_file(&image, 2 * page - 1, &[0x33, 0x44]);
++
++        let loaded = load_arm64_kernel(&gm, GuestAddress(base), &mut image).unwrap();
++        assert_eq!(loaded.entry, GuestAddress(base + page));
++        assert_eq!(loaded.address_range.start, base + page);
++        assert_eq!(loaded.address_range.end, split + page);
++        for (gpa, expected) in [
++            (split - 1, 0x11),
++            (split, 0x22),
++            (split + page - 1, 0x33),
++            (split + page, 0x44),
++        ] {
++            let mut byte = [0];
++            gm.read_at_addr(&mut byte, GuestAddress(gpa)).unwrap();
++            assert_eq!(byte, [expected]);
++        }
++    }
++
+     #[test]
+     fn load_arm64_image_size_zero() {
+         let gm = create_guest_mem();
+-- 
+2.54.0
+

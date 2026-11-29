@@ -258,3 +258,10 @@ adjacent private slots, retaining the original bytes and leaving the
 other host mapping writable. It deliberately creates no vCPU and
 disables KSM. It does not prove the behavior of guest writes, vCPU
 quiescence, the ARM64 MMIO transport, or page merging.
+
+The ARM64 Image loader fixture checks the entry address, inclusive
+loaded span, and bytes on both sides of a shared/private/shared layout
+at the direct-boot RAM base. Run on Linux in the applied source with
+`cargo test --locked -p kernel_loader load_arm64_image_across_private_slot_boundaries`.
+It exercises the uncompressed Image loader without KVM, not the booted
+kernel, compressed or ELF paths, or FDT placement.
