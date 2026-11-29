@@ -1,0 +1,256 @@
+From 21958e4d729c57131d3195882474254d37081e23 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 01:28:18 +0000
+Subject: [PATCH] Exercise control lease lifecycle with cancellable endpoints
+
+---
+ snix/cli/nix-daemon/src/control_session.rs | 223 +++++++++++++++++++++
+ snix/cli/nix-daemon/src/lib.rs             |   2 +
+ 2 files changed, 225 insertions(+)
+ create mode 100644 snix/cli/nix-daemon/src/control_session.rs
+
+diff --git a/snix/cli/nix-daemon/src/control_session.rs b/snix/cli/nix-daemon/src/control_session.rs
+new file mode 100644
+index 000000000..4c97088a2
+--- /dev/null
++++ b/snix/cli/nix-daemon/src/control_session.rs
+@@ -0,0 +1,223 @@
++//! Registration lifecycle exercised with fixture endpoints until the production
++//! worker can be isolated. No fixture endpoint is exposed by the CLI.
++use super::{
++    control_frame::write_frame,
++    control_hello::{Request, read_request},
++    control_leases::{Leases, ReserveError},
++};
++use std::{io, sync::Mutex, time::Duration};
++use tokio::{
++    io::{AsyncReadExt, AsyncWriteExt},
++    net::UnixStream,
++    sync::watch,
++    time::timeout,
++};
++
++#[derive(serde::Serialize)]
++struct Ready {
++    op: &'static str,
++    fs_socket: String,
++    index_generation: String,
++    metadata_port: u32,
++    metadata_token: String,
++}
++
++trait Endpoints {
++    // Ownership of any partially started resources stays in self even if
++    // the future is cancelled. Starting endpoints must not grant authority.
++    async fn start(&mut self) -> io::Result<Ready>;
++    // Called once after readiness. Must be safe to cancel.
++    async fn wait_failed(&mut self);
++    // Cancels serving and waits for workers and storage users. Failure leaves
++    // the CID quarantined; the owner must retain uncertain storage leases.
++    async fn drain(&mut self) -> io::Result<()>;
++}
++
++async fn register(
++    mut socket: UnixStream,
++    leases: &Mutex<Leases>,
++    cid: u32,
++    endpoints: &mut impl Endpoints,
++    mut stopping: watch::Receiver<()>,
++    startup_limit: Duration,
++    frame_limit: Duration,
++) -> io::Result<()> {
++    let reservation = leases.lock().unwrap().reserve(cid);
++    let lease = match reservation {
++        Ok(lease) => lease,
++        Err(err) => {
++            let code = match err {
++                ReserveError::InUse => "cid_in_use",
++                ReserveError::AtCapacity => "resource_limit",
++                ReserveError::ReservedCid => "denied",
++            };
++            let reply = serde_json::json!({"op":"error", "code":code}).to_string();
++            let _ = timeout(frame_limit, write_frame(&mut socket, &reply)).await;
++            return Ok(());
++        }
++    };
++    // The client must wait for ready. A byte (pipelining), EOF, or a socket
++    // error is sufficient to cancel startup; do not attempt resynchronization.
++    let started = tokio::select! {
++        biased;
++        _ = stopping.changed() => None,
++        _ = socket.read_u8() => None,
++        result = timeout(startup_limit, endpoints.start()) => Some(result),
++    };
++    let mut release = false;
++    let startup_failed = match started {
++        Some(Ok(Ok(ready))) => {
++            assert!(leases.lock().unwrap().activate(&lease));
++            let reply = serde_json::to_string(&ready).expect("fixed-schema reply");
++            // Worker death or host shutdown must also interrupt the ready write.
++            tokio::select! {
++                biased;
++                _ = stopping.changed() => {},
++                _ = endpoints.wait_failed() => {},
++                _ = async {
++                    if matches!(timeout(frame_limit, write_frame(&mut socket, &reply)).await, Ok(Ok(()))) {
++                        // Active sessions can idle indefinitely, but partial frames cannot.
++                        release = matches!(read_request(&mut socket, None, frame_limit).await,
++                            Ok(Request::Release {}));
++                    }
++                } => {},
++            }
++            false
++        }
++        Some(_) => true,
++        None => false,
++    };
++    assert!(leases.lock().unwrap().revoke(&lease));
++    if !release && !startup_failed {
++        // Signal VMM shutdown promptly, even if draining takes a long time.
++        let _ = socket.shutdown().await;
++    }
++    // Caller retains endpoint ownership on failure; no CID reuse or ack.
++    endpoints.drain().await?;
++    assert!(leases.lock().unwrap().finish_draining(&lease));
++    let reply = if release {
++        Some(r#"{"op":"released"}"#)
++    } else if startup_failed {
++        Some(r#"{"op":"error","code":"endpoint_failed"}"#)
++    } else {
++        None
++    };
++    if let Some(reply) = reply {
++        let _ = timeout(frame_limit, write_frame(&mut socket, reply)).await;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::control_frame::read_frame;
++    use tokio::sync::oneshot;
++
++    const LIMIT: Duration = Duration::from_secs(2);
++    const CID: u32 = 3;
++
++    struct Fixture {
++        entered: Option<oneshot::Sender<()>>,
++        ready: oneshot::Receiver<()>,
++        failed: oneshot::Receiver<()>,
++        draining: Option<oneshot::Sender<()>>,
++        reaped: oneshot::Receiver<io::Result<()>>,
++    }
++    impl Endpoints for Fixture {
++        async fn start(&mut self) -> io::Result<Ready> {
++            // Send once; tests keep the sender for readiness until the requested event.
++            self.entered.take().unwrap().send(()).unwrap();
++            (&mut self.ready).await.map_err(io::Error::other)?;
++            Ok(Ready {
++                op: "ready",
++                fs_socket: "fixture.sock".into(),
++                index_generation: "fixture".into(),
++                metadata_port: 1,
++                metadata_token: "fixture".into(),
++            })
++        }
++
++        async fn wait_failed(&mut self) {
++            let _ = (&mut self.failed).await;
++        }
++
++        async fn drain(&mut self) -> io::Result<()> {
++            self.draining.take().unwrap().send(()).unwrap();
++            (&mut self.reaped).await.map_err(io::Error::other)?
++        }
++    }
++
++    enum Event {
++        Eof,
++        Release,
++        Failed,
++        Shutdown,
++    }
++
++    async fn exercise(event: Event, teardown_fails: bool) {
++        timeout(LIMIT, async {
++            let leases = Mutex::new(Leases::new(2));
++            let (stop, stopping) = watch::channel(());
++            let (mut client, server) = UnixStream::pair().unwrap();
++            let (entered, on_entered) = oneshot::channel();
++            let (ready, on_ready) = oneshot::channel();
++            let (failed, on_failed) = oneshot::channel();
++            let (draining, on_draining) = oneshot::channel();
++            let (reaped, on_reaped) = oneshot::channel();
++            let mut fixture = Fixture { entered: Some(entered), ready: on_ready, failed: on_failed, draining: Some(draining), reaped: on_reaped };
++            let (result, ()) = tokio::join!(async {
++                register(server, &leases, CID, &mut fixture, stopping, LIMIT, LIMIT).await
++            }, async {
++                on_entered.await.unwrap();
++                assert_eq!(leases.lock().unwrap().reserve(CID).unwrap_err(), ReserveError::InUse);
++                if !matches!(event, Event::Eof | Event::Shutdown) {
++                    ready.send(()).unwrap();
++                    let reply = read_frame(&mut client).await.unwrap();
++                    assert_eq!(serde_json::from_str::<serde_json::Value>(&reply).unwrap()["op"], "ready");
++                }
++                match event {
++                    Event::Eof => { client.shutdown().await.unwrap(); }
++                    Event::Release => write_frame(&mut client, r#"{"op":"release"}"#).await.unwrap(),
++                    Event::Failed => failed.send(()).unwrap(),
++                    Event::Shutdown => stop.send(()).unwrap(),
++                }
++                on_draining.await.unwrap();
++                assert_eq!(leases.lock().unwrap().reserve(CID).unwrap_err(), ReserveError::InUse);
++                if matches!(event, Event::Release) {
++                    assert!(matches!(client.try_read(&mut [0]), Err(err) if err.kind() == io::ErrorKind::WouldBlock));
++                }
++                if matches!(event, Event::Failed) {
++                    assert_eq!(client.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
++                }
++                reaped.send(if teardown_fails { Err(io::Error::other("uncertain teardown")) } else { Ok(()) }).unwrap();
++                if matches!(event, Event::Release) {
++                    if teardown_fails {
++                        assert_eq!(client.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
++                    } else {
++                        assert_eq!(read_frame(&mut client).await.unwrap(), r#"{"op":"released"}"#);
++                    }
++                }
++            });
++            assert_eq!(result.is_err(), teardown_fails);
++            assert_eq!(leases.lock().unwrap().reserve(CID).is_err(), teardown_fails);
++        }).await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn eof_and_shutdown_cancel_partial_startup() {
++        exercise(Event::Eof, false).await;
++        exercise(Event::Shutdown, false).await;
++    }
++
++    #[tokio::test]
++    async fn release_waits_for_drain_and_worker_exit_revokes() {
++        exercise(Event::Release, false).await;
++        exercise(Event::Failed, false).await;
++    }
++
++    #[tokio::test]
++    async fn failed_drain_quarantines_cid_without_released_reply() {
++        exercise(Event::Release, true).await;
++    }
++}
+diff --git a/snix/cli/nix-daemon/src/lib.rs b/snix/cli/nix-daemon/src/lib.rs
+index 1ddc8a5e6..832c97d93 100644
+--- a/snix/cli/nix-daemon/src/lib.rs
++++ b/snix/cli/nix-daemon/src/lib.rs
+@@ -5,6 +5,8 @@ mod control_leases;
+ mod control_listener;
+ mod control_manifest;
+ #[cfg(test)]
++mod control_session;
++#[cfg(test)]
+ mod control_worker;
+ mod metadata_ready;
+ 
+-- 
+2.54.0
+

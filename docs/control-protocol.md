@@ -432,3 +432,27 @@ The native component smoke test exercises the packaged crosvm command
 against absent, symlinked, reserved, and externally locked CID entries.
 It checks that a failed contender leaves the existing lock untouched.
 This test runs before KVM setup and does not exercise Snix registration.
+
+### Lifecycle fixture validation
+
+The Snix CLI test suite drives the registration lifecycle over a Unix
+socket pair with controlled readiness, worker-exit, and drain events.
+It checks that EOF and daemon shutdown cancel a partial startup; an active
+worker exit closes the control stream before draining; and a release is
+acknowledged only after successful drain. A failed drain closes without
+acknowledging release and leaves the CID unavailable for reuse. Endpoint
+ownership remains with the caller on drain failure so storage references
+can be retained until reconciled.
+
+Run the fixture suite from the repository root on Apple Silicon:
+
+```sh
+nix build --no-link --impure --expr \
+  '((builtins.getFlake ("path:" + toString ./flakes/snix)).lib.depotFor "aarch64-darwin").snix.cli.nix-daemon'
+```
+
+The fixture does not launch real guest endpoints and is not built into the
+release CLI. The live control probe still allocates no leases and never
+returns `ready`. The next integration step is a supervisor for the real
+per-VM endpoints that retains storage leases and can prove worker teardown;
+only then can the probe's unconditional failure be replaced by admission.
