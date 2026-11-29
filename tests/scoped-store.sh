@@ -150,6 +150,11 @@ relay_pid=
 
 start_relay "${work}/relay.sock" "${work}/token"
 remote="unix://${work}/relay.sock"
+nix store info --json --store "${remote}" | "${PYTHON:-python3}" -c '
+import json, sys
+info = json.load(sys.stdin)
+assert info.get("trusted") is False, info
+'
 nix path-info --store "${remote}" "${allowed}"
 nix store dump-path "${allowed}" >"${work}/expected.nar"
 nix store dump-path --store "${remote}" "${allowed}" >"${work}/remote.nar"
