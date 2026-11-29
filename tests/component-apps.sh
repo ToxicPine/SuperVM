@@ -22,6 +22,11 @@ nix eval --impure --expr '
       system = "aarch64-linux";
       daxMode = "never";
     }).bootDescriptor.requiredHostPageBytes == null;
+    assert (f.lib.supervm.mkBootArtifacts {
+      system = "aarch64-linux";
+      daxMode = "never";
+    }).bootDescriptor.guestPageBytes == 4096;
+
     assert pkgs.guest-boot-artifacts-no-dax.bootDescriptor.daxMode == "never";
     assert pkgs.guest-boot-artifacts-no-dax.bootDescriptor.sealing == boot.sealing;
     assert pkgs.guest-boot-artifacts-no-dax.drvPath != pkgs.guest-boot-artifacts.drvPath;

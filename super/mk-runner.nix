@@ -96,7 +96,7 @@ let
         daxMode = cfg.supervm.dax.mode;
         # Requirements of this boot profile, not a native-validation claim.
         requiredHostPageBytes = if arm64BootOnly then null else 4096;
-        guestPageBytes = if arm64BootOnly then null else 4096;
+        guestPageBytes = 4096;
         daxAllocationBytes = if cfg.supervm.dax.mode == "never" then null else 65536;
         virtiofsTag = cfg.supervm.lowerTag;
         kernelParams = cfg.microvm.kernelParams;

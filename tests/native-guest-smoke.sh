@@ -13,7 +13,9 @@ credential=/run/supervm-private/metadata
 remote=unix:///lower-store/socket
 system=$(readlink -f /run/current-system)
 
-printf 'guest architecture: %s\nguest page size: %s\n' "$(uname -m)" "$(getconf PAGESIZE)"
+guest_page_size=$(getconf PAGESIZE)
+printf 'guest architecture: %s\nguest page size: %s\n' "$(uname -m)" "$guest_page_size"
+[[ $guest_page_size == 4096 ]]
 [[ $(findmnt -n -M "$lower" -o FSTYPE) == virtiofs ]]
 findmnt -n -M "$lower" -o SOURCE,FSTYPE,OPTIONS
 options=$(findmnt -n -M "$lower" -o OPTIONS)

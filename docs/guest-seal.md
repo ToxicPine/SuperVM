@@ -174,6 +174,7 @@ identify which process shares those pages.
 
 The boot descriptor records the x86 profile's 4 KiB host and guest page
 requirements, and the 64 KiB allocation unit when DAX is enabled.
-The ARM64 boot-only descriptor has null page-size fields until its
-native combinations are qualified. Null does not mean that every size
-is supported. Neither descriptor is evidence that a native gate passed.
+The ARM64 development kernel selects 4 KiB guest pages explicitly, but
+its required host page-size field remains null until native combinations
+are qualified. Null does not mean that every size is supported. Neither
+descriptor is evidence that a native gate passed.
