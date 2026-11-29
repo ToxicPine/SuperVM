@@ -465,3 +465,10 @@ closure snapshot. On stop or listener failure, it closes admission and joins
 its connection tasks. This does not drain independent storage work or activate
 any production registration by itself. A Unix-socket test checks that staged
 peers receive no handshake and are disconnected if startup drops the socket.
+
+The virtio-fs worker now also separates preparation from frontend negotiation.
+Preparation initializes the backend and binds its private socket; it returns a
+single-use owner that either starts negotiation or is dropped to cancel startup.
+The worker supervisor is responsible for removing its session-owned pathname.
+This split does not sandbox the worker or enforce a registration lease by
+itself; the standalone command still prepares and serves in one invocation.
