@@ -53,6 +53,14 @@ fi
 test "$(cat "$state/occupied.sock")" = keep
 test ! -e "$state/occupied.ready"
 
+printf keep >"$state/existing.ready"
+if snix store virtiofs --closure-root "$root" --ready-file "$state/existing.ready"   "$state/unpublished.sock" >"$state/marker-collision.log" 2>&1; then
+  echo "virtio-fs accepted an occupied readiness path" >&2
+  exit 1
+fi
+test "$(cat "$state/existing.ready")" = keep
+test ! -e "$state/existing.ready.staging"
+
 snix store virtiofs --closure-root "$root" \
   --metadata-index "$state/index" --dax-backing-dir "$state/dax" --dax-cache-domain smoke --ready-file "$state/fs.ready" --tag snix "$state/fs.sock" >"$state/log" 2>&1 &
 pid=$!

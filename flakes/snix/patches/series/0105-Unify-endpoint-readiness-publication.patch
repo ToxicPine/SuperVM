@@ -1,0 +1,91 @@
+From 6bde9fd5f717fa08ed7667b9b3941f170d2a0a5d Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 01:45:18 +0000
+Subject: [PATCH] Publish complete readiness markers for both Snix endpoints
+
+---
+ snix/cli/base/src/lib.rs                  | 18 ++++++++++++++++++
+ snix/cli/nix-daemon/src/metadata_ready.rs | 19 +++++--------------
+ snix/cli/store/src/command.rs             |  7 +------
+ 3 files changed, 24 insertions(+), 20 deletions(-)
+
+diff --git a/snix/cli/base/src/lib.rs b/snix/cli/base/src/lib.rs
+index a7f67ae1b..15cbd7834 100644
+--- a/snix/cli/base/src/lib.rs
++++ b/snix/cli/base/src/lib.rs
+@@ -126,3 +126,21 @@ pub async fn reader_for_path(
+         }
+     }
+ }
++
++/// Publish a complete marker without replacing anything in the private session directory.
++pub fn publish_readiness(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
++    use std::{fs, io::Write, path::Path};
++
++    let mut staging_name = path.as_os_str().to_owned();
++    staging_name.push(".staging");
++    let staging = Path::new(&staging_name);
++    let mut file = fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(staging)?;
++    // The link is atomic and cannot replace an earlier session's marker.
++    let published = file.write_all(bytes).and_then(|()| fs::hard_link(staging, path));
++    drop(file);
++    let _ = fs::remove_file(staging);
++    published
++}
+diff --git a/snix/cli/nix-daemon/src/metadata_ready.rs b/snix/cli/nix-daemon/src/metadata_ready.rs
+index 131d92470..f34e5a88f 100644
+--- a/snix/cli/nix-daemon/src/metadata_ready.rs
++++ b/snix/cli/nix-daemon/src/metadata_ready.rs
+@@ -1,23 +1,14 @@
+-//! Publish complete readiness in a private per-session directory.
+-use std::{fs, io, io::Write, path::Path};
++//! Publish complete metadata readiness in a private per-session directory.
++use std::{io, path::Path};
+ 
+ pub(crate) fn publish(path: &Path, port: u32) -> io::Result<()> {
+-    let mut staging_name = path.as_os_str().to_owned();
+-    staging_name.push(".staging");
+-    let staging = Path::new(&staging_name);
+-    let mut file = fs::OpenOptions::new()
+-        .write(true)
+-        .create_new(true)
+-        .open(staging)?;
+-    // The link is atomic and cannot replace an earlier session's marker.
+-    let published = writeln!(file, "{port}").and_then(|()| fs::hard_link(staging, path));
+-    drop(file);
+-    let _ = fs::remove_file(staging);
+-    published
++    snix_cli::publish_readiness(path, format!("{port}\n").as_bytes())
+ }
+ 
+ #[test]
+ fn publishes_complete_port_without_replacing_existing_markers() {
++    use std::fs;
++
+     let directory =
+         std::env::temp_dir().join(format!("snix-metadata-ready-{}", std::process::id()));
+     fs::create_dir(&directory).unwrap();
+diff --git a/snix/cli/store/src/command.rs b/snix/cli/store/src/command.rs
+index 74c58d249..5e4a0a36a 100644
+--- a/snix/cli/store/src/command.rs
++++ b/snix/cli/store/src/command.rs
+@@ -959,12 +959,7 @@ pub async fn execute(args: Args) -> Result<(), Box<dyn std::error::Error + Send
+ 
+                 start_virtiofs_daemon_with_ready(fs, socket, &tag, dax_window_size, || {
+                     if let Some(path) = ready_file {
+-                        use std::io::Write;
+-                        std::fs::OpenOptions::new()
+-                            .write(true)
+-                            .create_new(true)
+-                            .open(path)?
+-                            .write_all(b"ready\n")?;
++                        snix_cli::publish_readiness(&path, b"ready\n")?;
+                     }
+                     Ok(())
+                 })
+-- 
+2.54.0
+
