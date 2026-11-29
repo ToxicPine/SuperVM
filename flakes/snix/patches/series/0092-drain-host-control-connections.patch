@@ -1,0 +1,84 @@
+From cafef0866272f6a380488bd638ce7a318905f6b7 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 00:44:13 +0000
+Subject: [PATCH] nix-daemon: own and drain control connections on shutdown
+
+---
+ snix/cli/nix-daemon/src/control_listener.rs | 24 ++++++++++++---------
+ snix/cli/nix-daemon/src/main.rs             | 10 +++++++--
+ 2 files changed, 22 insertions(+), 12 deletions(-)
+
+diff --git a/snix/cli/nix-daemon/src/control_listener.rs b/snix/cli/nix-daemon/src/control_listener.rs
+index fccc098b5..d4a433bd2 100644
+--- a/snix/cli/nix-daemon/src/control_listener.rs
++++ b/snix/cli/nix-daemon/src/control_listener.rs
+@@ -6,7 +6,7 @@ use super::{
+     control_manifest::{Denial, Manifest, admit},
+ };
+ use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
+-use tokio::{net::UnixListener, sync::Semaphore, time::timeout};
++use tokio::{net::UnixListener, sync::watch, task::JoinSet, time::timeout};
+ 
+ // The socket lives in a private directory owned by the operator. Never
+ // remove an existing path on startup, and only clean up our own socket.
+@@ -48,22 +48,26 @@ pub(crate) async fn run(
+     path: &Path,
+     uid: u32,
+     registry: Option<BTreeMap<String, Manifest>>,
++    mut stopping: watch::Receiver<()>,
+ ) -> io::Result<()> {
+     let registry = registry.map(Arc::new);
+     let listener = UnixListener::bind(path)?;
+     let _bound_path = BoundPath::capture(path)?;
+-    let slots = Arc::new(Semaphore::new(16));
++    let mut sessions = JoinSet::new();
+     let limit = Duration::from_secs(2);
+     loop {
+-        let permit = slots
+-            .clone()
+-            .acquire_owned()
+-            .await
+-            .map_err(io::Error::other)?;
+-        let (mut socket, _) = listener.accept().await?;
++        let (mut socket, _) = tokio::select! {
++            biased;
++            _ = stopping.changed() => {
++                drop(listener);
++                sessions.shutdown().await;
++                return Ok(());
++            }
++            _ = sessions.join_next(), if !sessions.is_empty() => continue,
++            accepted = listener.accept(), if sessions.len() < 16 => accepted?,
++        };
+         let registry = registry.clone();
+-        tokio::spawn(async move {
+-            let _permit = permit;
++        sessions.spawn(async move {
+             if authenticate_hello(&mut socket, uid, limit).await.is_err() {
+                 return;
+             }
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index d6bbf1338..dc21de67d 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -106,9 +106,15 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+                 control_manifest::read_registry(std::fs::File::open(path)?)
+             })
+             .transpose()?;
++        let (shutdown, stopping) = watch::channel(());
++        let run = control_listener::run(path, uid, registry, stopping);
++        tokio::pin!(run);
+         tokio::select! {
+-            _ = snix_cli::shutdown_signal() => return Ok(()),
+-            result = control_listener::run(path, uid, registry) => return Ok(result?),
++            _ = snix_cli::shutdown_signal() => {
++                let _ = shutdown.send(());
++                return Ok(run.await?);
++            }
++            result = &mut run => return Ok(result?),
+         }
+     }
+ 
+-- 
+2.54.0
+
