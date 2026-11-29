@@ -123,3 +123,19 @@ attributes; other `snix.*` names are reserved for Snix policy. Blank lines and
 
 See [patches/README.md](patches/README.md) for patch ordering, transport details,
 the metadata design, and the patch-development workflow.
+
+To inspect a Linux package derivation without a Linux builder, use the
+evaluation-only source-system override from this directory:
+
+```sh
+nix eval --raw --impure --expr '
+  let
+    f = builtins.getFlake ("path:" + toString ./.);
+    target = "x86_64-linux";
+    depot = f.lib.depotForSourceSystem builtins.currentSystem target;
+  in (f.lib.snixCliFor depot f.inputs.nixpkgs.legacyPackages.${target}).drvPath'
+```
+
+This applies the patches on the evaluation host. The resulting package
+still targets Linux and requires a Linux builder; evaluation does not
+validate the Linux Rust code or runtime behavior.

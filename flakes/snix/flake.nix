@@ -38,11 +38,16 @@
           inherit patches;
         };
 
-      depotFor =
-        system:
-        import (patchedSource nixpkgs.legacyPackages.${system}) {
+      # Applying textual source patches does not require a target-system
+      # builder. A separate source system allows inspecting Linux derivations
+      # from Darwin; production package outputs retain their native defaults.
+      depotForSourceSystem =
+        sourceSystem: system:
+        import (patchedSource nixpkgs.legacyPackages.${sourceSystem}) {
           localSystem = system;
         };
+
+      depotFor = system: depotForSourceSystem system system;
 
       libraries = [
         "build"
@@ -149,6 +154,7 @@
         inherit
           checksFor
           depotFor
+          depotForSourceSystem
           snixCliFor
           withVirtioFsAbiPatches
           ;
