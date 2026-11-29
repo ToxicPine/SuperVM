@@ -275,3 +275,20 @@ at offset 0 and report words at offset 4, with the same values as x86.
 The fixture requires a 4 KiB host and is intended for a 4 KiB guest.
 ARM64 KSM mode is rejected. The current guest has no ARM64 reporter, so
 this is not a boot-sealing profile and no release outputs are enabled.
+
+The ARM64 development kernel now includes an opt-in reporter for a
+single, dedicated, page-aligned const data page. It does **not** report
+kernel text. Without the VMM's MMIO parameter the reporter is inert.
+With the parameter it requires guest read-only protections, submits the
+page's runtime physical address and waits for completion before userspace.
+
+To construct the native fixture, boot the exact matching uncompressed
+Image with `nokaslr`, derive the page's Image-relative offset from the
+matching vmlinux (`supervm_fixture_page` minus the Image start symbol),
+and add that offset to the actual Image load address. Provision exactly
+that page in the VMM's private map. Verify the resulting GPA against the
+guest's logged seal GPA; do not substitute a linked virtual address or
+assume that Image and ELF placement are identical. A mismatched map
+must not broaden the selected ranges. Bundle generation does not yet
+automate this fixture map, and the ARM64 development bundle still
+defaults to no sealing.

@@ -3,6 +3,12 @@
 { lib, linux_latest }:
 
 linux_latest.override {
+  kernelPatches = [
+    {
+      name = "supervm-arm64-seal-fixture";
+      patch = ./guest-kernel-patches/0004-arm64-seal-fixture.patch;
+    }
+  ];
   structuredExtraConfig = with lib.kernel; {
     # Select one development guest granule rather than relying on defconfig.
     ARM64_4K_PAGES = yes;

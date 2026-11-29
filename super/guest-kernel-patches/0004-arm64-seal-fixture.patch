@@ -1,0 +1,82 @@
+Subject: [PATCH] arm64: report a dedicated read-only seal fixture page
+
+No production kernel text is frozen. The explicit MMIO command line
+option activates the handshake before starting userspace.
+
+diff --git a/init/main.c b/init/main.c
+--- a/init/main.c
++++ b/init/main.c
+@@ -1553,6 +1553,65 @@ static int __init set_debug_rodata(char *str)
+ early_param("rodata", set_debug_rodata);
+ #endif
+ 
++#include <linux/io.h>
++#include <linux/ktime.h>
++#include <asm/memory.h>
++
++/* Test data only: do not freeze ARM64 text before auditing runtime patching. */
++static const u8 supervm_fixture_page[PAGE_SIZE] __aligned(PAGE_SIZE) __used = {
++	0x53, 0x56, 0x4d, 1,
++};
++static phys_addr_t supervm_mmio __initdata;
++
++static int __init supervm_mmio_setup(char *arg)
++{
++	unsigned long long addr;
++
++	if (kstrtoull(arg, 0, &addr) || !addr || !IS_ALIGNED(addr, PAGE_SIZE))
++		panic("Invalid SuperVM seal MMIO address");
++	supervm_mmio = addr;
++	return 1;
++}
++__setup("supervm_seal_mmio=", supervm_mmio_setup);
++
++static void __init supervm_seal_fixture(void)
++{
++	void __iomem *regs;
++	ktime_t deadline;
++	phys_addr_t gpa;
++
++	if (!supervm_mmio)
++		return;
++	if (PAGE_SIZE != 4096 || !IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) ||
++	    !rodata_enabled)
++		panic("SuperVM seal fixture requires 4 KiB pages and strict rodata");
++	regs = ioremap(supervm_mmio, PAGE_SIZE);
++	if (!regs || readl(regs) != 0x53564d10)
++		panic("SuperVM seal fixture device unavailable");
++
++	gpa = __pa_symbol(supervm_fixture_page);
++	writel(1, regs + 4); /* report version */
++	writel(1, regs + 4); /* one range */
++	writel(lower_32_bits(gpa), regs + 4);
++	writel(upper_32_bits(gpa), regs + 4);
++	writel(PAGE_SIZE, regs + 4);
++	writel(0, regs + 4);
++
++	deadline = ktime_add_ms(ktime_get(), 5000);
++	writel(0x53564d11, regs);
++	for (;;) {
++		u32 status = readl(regs);
++
++		if (status == 0x53564d02)
++			break;
++		if (status != 0x53564d03 || ktime_compare(ktime_get(), deadline) >= 0)
++			panic("SuperVM seal fixture failed");
++		cpu_relax();
++	}
++	iounmap(regs);
++	pr_info("SuperVM ARM64 fixture page sealed at %pa\n", &gpa);
++}
++
+ static void mark_readonly(void)
+ {
+ 	if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) && rodata_enabled) {
+@@ -1607,6 +1666,7 @@ static int __ref kernel_init(void *unused)
+ 	 * to finalize PTI.
+ 	 */
+ 	pti_finalize();
++	supervm_seal_fixture();
+ 
+ 	system_state = SYSTEM_RUNNING;
+ 	numa_default_policy();
