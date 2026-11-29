@@ -62,6 +62,22 @@ export PATH_INFO_SERVICE_ADDR=${BLOB_STORE_ADDR}
 nix path-info --json --json-format 1 --recursive "${allowed}" "${hidden}" |
   "${snix}" store upload reference-graph -
 
+# A valid closure must not make unsupported transports available.
+for address in "" "127.0.0.1:0"; do
+  "${PYTHON:-python3}" - "${snix}" "${allowed}" "${address}" <<'PYTEST'
+import subprocess
+import sys
+
+binary, root, address = sys.argv[1:]
+args = [binary, "nix-daemon", "--closure-root", root]
+if address:
+    args += ["-l", address]
+result = subprocess.run(args, capture_output=True, text=True, timeout=8)
+expected = "Unix socket path or native vsock" if address else "explicit guest listener address"
+assert result.returncode != 0 and expected in result.stderr, result.stderr
+PYTEST
+done
+
 # A malformed or noncanonical root must fail admission, not fall back to
 # an unrestricted store or publish a socket.
 for root in "not-a-store-path" "${alias_path}"; do
