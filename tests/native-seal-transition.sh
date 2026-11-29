@@ -39,6 +39,13 @@ MAP
     exit 2
   fi
 fi
+if [[ $arch == x86_64 && -n ${X86_GUEST_LOG:-} ]]; then
+  [[ $6 == seal-only && -f $X86_GUEST_LOG ]]
+  if grep -Fq 'SuperVM core text sealed by VMM' "$X86_GUEST_LOG"; then
+    echo 'native-seal-transition: guest log already contains x86 seal evidence' >&2
+    exit 2
+  fi
+fi
 pid=$1 socket=$2 sealed=$3 unselected=$4 evidence=$5
 checker="$(dirname -- "$0")/sealed-smaps.awk"
 case $6 in
@@ -79,12 +86,21 @@ if [[ $arch == aarch64 ]]; then
     fi
     sleep 1
   done
+elif [[ -n ${X86_GUEST_LOG:-} ]]; then
+  deadline=$((SECONDS + 120))
+  until grep -F 'SuperVM core text sealed by VMM' "$X86_GUEST_LOG" >"$evidence/guest-seal.txt"; do
+    if (( SECONDS >= deadline )) || ! kill -0 "$pid" 2>/dev/null; then
+      echo 'native-seal-transition: guest did not confirm x86 seal' >&2
+      exit 1
+    fi
+    sleep .1
+  done
 elif (( expect_ksm )); then
   echo 'Wait for the seal log and KSM convergence with a compatible peer, then press Enter.' >&2
 else
   echo 'Wait for crosvm to log boot-memory state=sealed, then press Enter.' >&2
 fi
-if [[ $arch == x86_64 ]]; then IFS= read -r _; fi
+if [[ $arch == x86_64 && -z ${X86_GUEST_LOG:-} ]]; then IFS= read -r _; fi
 cat <&8 >"$evidence/after.smaps"
 awk -v expect_ksm="$expect_ksm" -v expected_sealed_kib="$sealed" \
   -v expected_writable_kib="$unselected" -f "$checker" "$evidence/after.smaps"

@@ -110,6 +110,9 @@
             inherit (nixpkgs.legacyPackages.aarch64-linux) lib linux_latest;
           };
 
+        supervm.x86SealFixtureInitrd =
+          nixpkgs.legacyPackages.x86_64-linux.callPackage ./nixos/kernel-image-ranges/fixture-initrd.nix { };
+
         # Seal-only hardware fixture; not part of the default ARM64 boot bundle.
         supervm.arm64SealFixture =
           let
