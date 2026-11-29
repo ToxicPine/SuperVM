@@ -83,7 +83,7 @@ test -S "$socket"
 smaps_for_check() {
   if [[ $vmas == unnamed-dontfork ]]; then
     "${PYTHON:-python3}" "$(dirname -- "$0")/unnamed-seal-smaps.py" "$evidence/$1.smaps" \
-      >"$evidence/$1.projected.smaps"
+      >"$evidence/$1.projected.smaps" || return
     printf '%s\n' "$evidence/$1.projected.smaps"
   else
     printf '%s\n' "$evidence/$1.smaps"

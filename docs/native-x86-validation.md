@@ -48,3 +48,26 @@ guest disk, or a Snix endpoint. It explicitly selects seal-only mode,
 so neither passing this test nor an accessible KVM device demonstrates
 KSM merging, virtio-fs DAX, or device isolation. The full two-component
 boot remains a separate test described in the [manual handoff](manual-metadata.md).
+
+## IdeaPad results (2026-11-29)
+
+- The native component gate passed after Snix patch 0111. It built both
+  root packages, exercised the crosvm-to-Snix control handshake, tested
+  scoped metadata with a Nix client, and verified ingestion, indexing,
+  readiness and worker shutdown. Before 0111, a readiness-file collision
+  hung in the vhost-user backend destructor because its queue thread had
+  no exit notifier. The regression test now bounds that failure path.
+- The no-DAX x86_64 boot bundle was realized with Linux 7.1.5. The bundle
+  check follows the bundle symlinks one level to verify that its range
+  manifest and kernel link came from the same derivation.
+- With two vCPUs the patched kernel confirmed sealing and reached the
+  fixture initramfs. The host mapping footprint stayed at 15,912 KiB,
+  going from writable/non-mergeable to read-only/non-mergeable. KSM
+  accounted 0 KiB, as expected for seal-only mode.
+- The host kernel had `CONFIG_ANON_VMA_NAME` disabled. This run used
+  `SUPERVM_SEAL_VMAS=unnamed-dontfork` with the storage-independent
+  fixture, keeping raw smaps alongside the filtered check inputs. This
+  verifies the seal transition and guest progress, not VMA-label accounting.
+
+Native two-component NixOS boot, guest DAX mappings, KSM merging, and ARM64
+hardware parity are still separate gates.
