@@ -1,0 +1,28 @@
+From 808191c354bec821f600dc22c194b81d20fca378 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 00:04:03 +0000
+Subject: [PATCH] Refuse to replace occupied virtio-fs endpoint paths
+
+---
+ snix/castore/src/fs/virtiofs.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/snix/castore/src/fs/virtiofs.rs b/snix/castore/src/fs/virtiofs.rs
+index 30b01401f..3910f1958 100644
+--- a/snix/castore/src/fs/virtiofs.rs
++++ b/snix/castore/src/fs/virtiofs.rs
+@@ -419,7 +419,10 @@ where
+         cache_req: None,
+     }));
+ 
+-    let mut listener = Listener::new(socket, true).map_err(|_| Error::NewListener)?;
++    // Endpoint names are session-owned. Do not unlink another worker or
++    // an unrelated file because an operator supplied a conflicting path.
++    let mut listener = Listener::new(socket, false).map_err(|_| Error::NewListener)?;
++
+ 
+     let mut fs_daemon = VhostUserDaemon::new(
+         String::from("vhost-user-fs-snix-castore"),
+-- 
+2.54.0
+

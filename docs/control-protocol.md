@@ -411,3 +411,9 @@ are rejected before opening or materializing a blob. Unmap batches are
 checked in full before forwarding any operation. This checks host-page
 alignment and window overflow; it does not establish guest page-size
 compatibility or replace the VMM's independent mapping checks.
+
+A standalone virtio-fs worker requires a fresh socket pathname: startup
+does not unlink an existing file or another listener. Use a private
+per-session directory and remove stale paths only after verifying the
+previous worker is gone. The native component gate checks that an
+occupied endpoint path is preserved and does not publish readiness.
