@@ -1,0 +1,110 @@
+From adcacb53bc0c1949e78f63d906f342e1f8376428 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 00:01:17 +0000
+Subject: [PATCH] Join cancelled Nix client tasks before returning from the
+ listener
+
+---
+ snix/cli/nix-daemon/src/main.rs | 46 +++++++++++++++++++++++----------
+ 1 file changed, 32 insertions(+), 14 deletions(-)
+
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index dd2a307cc..f50b9e475 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -23,7 +23,7 @@ use snix_store::{
+ use std::{error::Error, io, path::PathBuf, sync::Arc, time::Duration};
+ use subtle::ConstantTimeEq;
+ use tokio::io::AsyncReadExt;
+-use tokio::{task::JoinSet, time::timeout};
++use tokio::{sync::watch, task::JoinSet, time::timeout};
+ use tokio_listener::{ListenerAddress, SomeSocketAddr};
+ use tracing::error;
+ 
+@@ -115,23 +115,34 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+         .handle_tracing_args(&args.tracing_args)
+         .build()?;
+ 
+-    tokio::select! {
+-        _ = snix_cli::shutdown_signal() => {
+-            if let Err(e) = tracing_handle.shutdown().await {
+-                eprintln!("failed to shutdown tracing: {e}");
+-            }
+-            Ok(())
+-        },
+-        res = run(args) => {
+-            if let Err(e) = tracing_handle.shutdown().await {
+-                eprintln!("failed to shutdown tracing: {e}");
++    let result = {
++        let (shutdown, stopping) = watch::channel(());
++        let run = run(args, stopping);
++        tokio::pin!(run);
++        tokio::select! {
++            _ = snix_cli::shutdown_signal() => {
++                let _ = shutdown.send(());
++                match timeout(Duration::from_secs(2), &mut run).await {
++                    Ok(result) => result,
++                    Err(_) => {
++                        error!("Nix listener shutdown timed out");
++                        Err(io::Error::new(io::ErrorKind::TimedOut, "Nix listener shutdown deadline").into())
++                    }
++                }
+             }
+-            res
++            result = &mut run => result,
+         }
++    };
++    if let Err(err) = tracing_handle.shutdown().await {
++        eprintln!("failed to shutdown tracing: {err}");
+     }
++    result
+ }
+ 
+-async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++async fn run(
++    cli: Cli,
++    stopping: watch::Receiver<()>,
++) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     let (
+         _blob_store,
+         _chunk_store,
+@@ -173,6 +184,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             cli.peer_cid,
+             token,
+             cli.ready_file,
++            stopping,
+         )
+         .await;
+     }
+@@ -192,7 +204,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+         build_service,
+         Vec::new(),
+     );
+-    serve(io, cli.listen_args, true, None, None, None).await
++    serve(io, cli.listen_args, true, None, None, None, stopping).await
+ }
+ 
+ async fn serve<IO: NixDaemonIO + Send + 'static>(
+@@ -202,6 +214,7 @@ async fn serve<IO: NixDaemonIO + Send + 'static>(
+     peer_cid: Option<u32>,
+     token: Option<[u8; 32]>,
+     ready_file: Option<PathBuf>,
++    mut stopping: watch::Receiver<()>,
+ ) -> Result<(), Box<dyn Error + Send + Sync>> {
+     let io = Arc::new(io);
+     let listen_address = args.listen_address.unwrap_or_else(|| {
+@@ -238,6 +251,11 @@ async fn serve<IO: NixDaemonIO + Send + 'static>(
+     loop {
+         let (mut connection, peer) = tokio::select! {
+             biased;
++            _ = stopping.changed() => {
++                drop(listener);
++                clients.shutdown().await;
++                return Ok(());
++            }
+             finished = clients.join_next(), if !clients.is_empty() => {
+                 if let Some(Err(err)) = finished {
+                     error!(%err, "Nix client task failed");
+-- 
+2.54.0
+

@@ -398,3 +398,9 @@ set. It accepts at most 64 active tasks and drops the set with the listener,
 aborting outstanding requests rather than detaching their authorization
 context. This is not a graceful drain of storage jobs spawned outside that
 set, nor a complete production registration teardown.
+
+The Nix listener now handles orderly shutdown by closing admission,
+cancelling all client tasks, and joining them before giving up its
+storage context. The CLI allows up to two seconds for this path, then
+reports a shutdown timeout. This does not guarantee drainage of
+independent storage jobs or cover abrupt process termination.

@@ -129,3 +129,23 @@ if nix copy --to "${remote}" "${hidden}" >/dev/null 2>&1; then
   echo "read-only listener accepted an upload" >&2
   exit 1
 fi
+
+# The listener must stop without waiting for a stalled token handshake.
+"${PYTHON:-python3}" - "$metadata_pid" "$work/meta.sock" <<'PY'
+import os
+import signal
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(4)
+    client.connect(sys.argv[2])
+    client.sendall(b"partial")
+    os.kill(int(sys.argv[1]), signal.SIGTERM)
+    try:
+        assert client.recv(1) == b""
+    except ConnectionResetError:
+        pass  # A cancelled read may leave unread token bytes.
+PY
+wait "$metadata_pid"
+metadata_pid=
