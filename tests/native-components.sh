@@ -15,6 +15,8 @@ esac
 
 export NIX_CONFIG="${NIX_CONFIG:-}"$'\nextra-experimental-features = nix-command flakes'
 
+bash tests/crosvm-patch-stack.sh
+
 printf 'host: %s\npage size: %s\n' "$(uname -a)" "$(getconf PAGESIZE)"
 vmm=$(nix build --no-link --print-out-paths "path:./flakes/crosvm#packages.$system.crosvm-super")
 store=$(nix build --no-link --print-out-paths "path:./flakes/snix#packages.$system.snix")

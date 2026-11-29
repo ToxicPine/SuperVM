@@ -65,13 +65,8 @@
             ./patches/0015-require-seal-report.patch
             ./patches/0016-add-seal-only-policy.patch
             ./patches/0017-snix-control-probe.patch
-
-
-
-
-
-
-
+            ./patches/0018-common-seal-protection-granularity.patch
+            ./patches/0019-preflight-private-slot-inventory.patch
           ];
         });
 
