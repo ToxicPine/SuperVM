@@ -38,13 +38,6 @@ in
       overlayStoreModule = overlayStore;
     };
 
-    ksmKernelFor =
-      system:
-      assert system == "x86_64-linux";
-      nixpkgs.legacyPackages.${system}.callPackage ./tooling/ksm-layout {
-        guestKernel = guestKernelFor system;
-      };
-
     sealFixtureFor =
       system:
       nixpkgs.legacyPackages.${system}.callPackage ../tests/seal-fixture {

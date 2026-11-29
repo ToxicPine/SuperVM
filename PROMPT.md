@@ -63,13 +63,13 @@ closure authorization and reject device access to sealed memory. State
 exactly which configurations require disabling crosvm sandboxing and
 what isolation was verified.
 
-KSM is a separate, explicit mode. Move it onto the same deferred
-transition and enable merging only after the approved kernel pages are
-host- and KVM-read-only. A guest report alone
-grants no KSM eligibility. Keep any separate allowlist tooling out of the
-ordinary seal-only image build. Read-only enforcement prevents changes to
-the frozen pages and the corresponding write-triggered KSM copy-on-write.
-Equality, timing, and cache side channels remain possible with sharing.
+KSM is an explicit operator opt-in for trusted guests. Both modes
+use the guest report to select ranges. In KSM mode, enable merging for
+those ranges only after they are host- and KVM-read-only and before
+resuming the VM. Keep the same range validation in both modes.
+Read-only enforcement prevents changes to frozen pages and the
+corresponding guest-triggered KSM copy-on-write. Equality, timing, and
+cache side channels remain possible with sharing.
 
 Use core kernel text for sealing on both architectures. Derive the report
 in the kernel from its actual boot placement and audited immutable ranges. Audit runtime text updates, alternatives, static

@@ -1,19 +1,17 @@
-Subject: [PATCH] Validate guest reports and apply one-way private RAM sealing
-
 diff --git a/src/crosvm/sys/linux/boot_memory.rs b/src/crosvm/sys/linux/boot_memory.rs
 new file mode 100644
-index 000000000..7f5778412
+index 000000000..f00012829
 --- /dev/null
 +++ b/src/crosvm/sys/linux/boot_memory.rs
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,197 @@
 +// Copyright 2026 The ChromiumOS Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
-+//! One-way direct Linux boot protocol: writable/unmerged -> sealed/mergeable.
++//! One-way boot sealing with optional KSM after write protection.
 +//! Port 0x5050 lies outside PCI I/O allocation (0xc000..0xffff); bus insertion
 +//! rejects collisions with fixed devices.
-+//! ARM64 development mode uses an allocated platform MMIO page with the same
++//! ARM64 uses an allocated platform MMIO page with the same
 +//! register offsets. A compatible guest must report after finalizing its
 +//! read-only protections.
 +use std::ops::Range;
@@ -22,13 +20,13 @@ index 000000000..7f5778412
 +use anyhow::Context;
 +use arch::RunnableLinuxVm;
 +use base::{error, info, Tube};
-+use devices::{BusAccessInfo, BusDevice, Suspendable};
++use devices::{Bus, BusAccessInfo, BusDevice, Suspendable};
 +use hypervisor::{VmArch, VmCap};
 +use sync::Mutex;
 +use vm_control::{DeviceId, PlatformDeviceId, VmRequest};
-+use vm_memory::BackingObject;
++use vm_memory::MemoryRegionPurpose;
 +
-+use super::boot_seal_report::{protection_unit, select_slots, validate_inventory, StagedReport};
++use super::boot_seal_report::{protection_unit, validate_inventory, StagedReport};
 +
 +pub enum Transport {
 +    #[cfg(target_arch = "x86_64")]
@@ -50,7 +48,6 @@ index 000000000..7f5778412
 +    unit: u64,
 +    arena: Range<u64>,
 +    inventory: Vec<Range<u64>>,
-+    region_ids: Vec<usize>,
 +}
 +
 +fn violation(message: &str) -> ! {
@@ -104,19 +101,24 @@ index 000000000..7f5778412
 +        let ranges = report
 +            .submit(self.arena.clone(), self.unit)
 +            .unwrap_or_else(|e| violation(e));
-+        let slots = select_slots(&ranges, &self.inventory)
-+            .unwrap_or_else(|e| violation(e))
-+            .into_iter()
-+            .map(|i| self.region_ids[i])
-+            .collect();
++        for range in &ranges {
++            if !self
++                .inventory
++                .iter()
++                .any(|ram| ram.start <= range.start && range.end <= ram.end)
++            {
++                violation("seal range crosses a RAM boundary or uses reserved memory");
++            }
++        }
++        let request = VmRequest::SealReportedBootMemory {
++            ranges,
++            enable_ksm: self.enable_ksm,
++        };
 +
 +        self.requested = true;
 +        info!("boot-memory state=sealing");
 +        // Do not block this vCPU waiting for a reply: the main loop must suspend it.
-+        if let Err(e) = self.control.send(&VmRequest::SealBootMemory {
-+            slots,
-+            enable_ksm: self.enable_ksm,
-+        }) {
++        if let Err(e) = self.control.send(&request) {
 +            violation(&format!("cannot request seal: {e}"));
 +        }
 +    }
@@ -140,6 +142,18 @@ index 000000000..7f5778412
 +}
 +impl Suspendable for ProtectedBootMemory {}
 +
++pub fn trap_writes(bus: &Bus, ranges: &[Range<u64>]) -> anyhow::Result<()> {
++    for range in ranges {
++        bus.insert(
++            Arc::new(Mutex::new(ProtectedBootMemory)),
++            range.start,
++            range.end - range.start,
++        )
++        .context("install protected RAM write trap")?;
++    }
++    Ok(())
++}
++
 +pub fn install(
 +    linux: &mut RunnableLinuxVm,
 +    enable_ksm: bool,
@@ -152,28 +166,16 @@ index 000000000..7f5778412
 +    let host_page = base::pagesize() as u64;
 +    let unit = protection_unit(host_page, 4096, host_page).map_err(anyhow::Error::msg)?;
 +    let mut inventory = Vec::new();
-+    let mut region_ids = Vec::new();
 +    for region in linux.vm.get_memory().regions() {
-+        if matches!(region.backing, BackingObject::PrivateAnonymous) {
++        if region.options.purpose == MemoryRegionPurpose::GuestMemoryRegion {
 +            let start = region.guest_addr.offset();
 +            let end = start
 +                .checked_add(region.size as u64)
 +                .context("private RAM geometry overflow")?;
 +            inventory.push(start..end);
-+            region_ids.push(region.index);
 +        }
 +    }
 +    let arena = validate_inventory(&inventory, unit).map_err(anyhow::Error::msg)?;
-+    for range in &inventory {
-+        linux
-+            .mmio_bus
-+            .insert(
-+                Arc::new(Mutex::new(ProtectedBootMemory)),
-+                range.start,
-+                range.end - range.start,
-+            )
-+            .context("install protected RAM write trap")?;
-+    }
 +    info!("boot-memory state=initializing (writable, not KSM-eligible)");
 +    let (control, host) = Tube::pair()?;
 +    let (bus, addr, len) = match transport {
@@ -192,7 +194,6 @@ index 000000000..7f5778412
 +            unit,
 +            arena,
 +            inventory,
-+            region_ids,
 +        })),
 +        addr,
 +        len,
@@ -202,10 +203,10 @@ index 000000000..7f5778412
 +}
 diff --git a/src/crosvm/sys/linux/boot_seal_report.rs b/src/crosvm/sys/linux/boot_seal_report.rs
 new file mode 100644
-index 000000000..266cd91ba
+index 000000000..a4d8cca96
 --- /dev/null
 +++ b/src/crosvm/sys/linux/boot_seal_report.rs
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,226 @@
 +// Copyright 2026 The ChromiumOS Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -320,46 +321,11 @@ index 000000000..266cd91ba
 +        })
 +        || slots.windows(2).any(|pair| pair[0].end > pair[1].start)
 +    {
-+        return Err("invalid private slot inventory");
++        return Err("invalid boot RAM inventory");
 +    }
-+    let first = slots.first().ok_or("no private RAM")?;
-+    let last = slots.last().ok_or("no private RAM")?;
++    let first = slots.first().ok_or("no boot RAM")?;
++    let last = slots.last().ok_or("no boot RAM")?;
 +    Ok(first.start..last.end)
-+}
-+
-+/// Resolve validated report ranges to complete, pre-provisioned protection
-+/// slots. The inventory must come from the VMM, never from guest input.
-+pub fn select_slots(
-+    ranges: &[Range<u64>],
-+    private_slots: &[Range<u64>],
-+) -> Result<Vec<usize>, &'static str> {
-+    if private_slots.iter().any(|slot| slot.start >= slot.end)
-+        || private_slots
-+            .windows(2)
-+            .any(|pair| pair[0].end > pair[1].start)
-+    {
-+        return Err("invalid private slot inventory");
-+    }
-+    let mut next = 0;
-+    let mut selected = Vec::new();
-+    for range in ranges {
-+        while next < private_slots.len() && private_slots[next].end <= range.start {
-+            next += 1;
-+        }
-+        let mut covered = range.start;
-+        while covered < range.end {
-+            let slot = private_slots
-+                .get(next)
-+                .ok_or("seal range lacks a private slot")?;
-+            if slot.start != covered || slot.end > range.end {
-+                return Err("seal range includes a gap or cuts a private slot");
-+            }
-+            covered = slot.end;
-+            selected.push(next);
-+            next += 1;
-+        }
-+    }
-+    Ok(selected)
 +}
 +
 +#[cfg(test)]
@@ -457,20 +423,6 @@ index 000000000..266cd91ba
 +    }
 +
 +    #[test]
-+    fn selects_only_complete_private_slots() {
-+        let slots = [0x4000..0x5000, 0x5000..0x7000, 0x8000..0x9000];
-+        assert_eq!(
-+            select_slots(&[0x4000..0x7000, 0x8000..0x9000], &slots).unwrap(),
-+            [0, 1, 2]
-+        );
-+        assert_eq!(select_slots(&[0x8000..0x9000], &slots).unwrap(), [2]);
-+        assert!(select_slots(&[0x4000..0x6000], &slots).is_err());
-+        assert!(select_slots(&[0x6000..0x7000], &slots).is_err());
-+        assert!(select_slots(&[0x5000..0x9000], &slots).is_err());
-+        assert!(select_slots(&[0x4000..0x7000], &[0x4000..0x6000, 0x5000..0x7000]).is_err());
-+    }
-+
-+    #[test]
 +    fn rejects_bad_framing() {
 +        let mut bytes = report(&[(0x4000, 0x1000)]);
 +        assert!(parse(&bytes[..bytes.len() - 1], 0x4000..0x8000, 0x1000).is_err());
@@ -479,409 +431,6 @@ index 000000000..266cd91ba
 +        bytes.pop();
 +        bytes[0] = 2;
 +        assert!(parse(&bytes, 0x4000..0x8000, 0x1000).is_err());
-+    }
-+}
-diff --git a/src/crosvm/sys/linux/private_ram.rs b/src/crosvm/sys/linux/private_ram.rs
-new file mode 100644
-index 000000000..51f93da1e
---- /dev/null
-+++ b/src/crosvm/sys/linux/private_ram.rs
-@@ -0,0 +1,397 @@
-+// Copyright 2026 The ChromiumOS Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+//! Validation and layout application for private guest RAM maps.
-+//!
-+//! The input is a versioned JSON object. `pageSize` is the host page size expected by the
-+//! producer; ranges use absolute guest-physical addresses and must be aligned to that size:
-+//! ```text
-+//! {
-+//!   "schemaVersion": 1,
-+//!   "pageSize": 4096,
-+//!   "ranges": [
-+//!     { "guestPhysicalStart": 16777216, "length": 2097152 }
-+//!   ]
-+//! }
-+//! ```
-+//! Each range is a separate candidate slot, even when two ranges touch.
-+//! Unknown object fields are accepted so producers can attach metadata without changing the
-+//! consumer schema.
-+
-+use std::fs::File;
-+use std::io::Read;
-+use std::os::unix::fs::FileExt;
-+use std::path::Path;
-+
-+use anyhow::bail;
-+use anyhow::Context;
-+use anyhow::Result;
-+use serde::Deserialize;
-+use vm_memory::GuestAddress;
-+use vm_memory::MemoryRegionOptions;
-+use vm_memory::MemoryRegionPurpose;
-+use vm_memory::RamBacking;
-+
-+const SUPPORTED_SCHEMA_VERSION: u32 = 1;
-+const MAX_MAP_BYTES: u64 = 64 * 1024;
-+const MAX_CANDIDATE_RANGES: usize = 1024;
-+
-+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-+#[serde(rename_all = "camelCase")]
-+pub(super) struct PrivateRamRange {
-+    pub(super) guest_physical_start: u64,
-+    pub(super) length: u64,
-+}
-+
-+impl PrivateRamRange {
-+    fn end(&self) -> Result<u64> {
-+        self.guest_physical_start
-+            .checked_add(self.length)
-+            .with_context(|| {
-+                format!(
-+                    "private RAM range at {:#x} overflows",
-+                    self.guest_physical_start
-+                )
-+            })
-+    }
-+}
-+
-+#[derive(Debug, Deserialize)]
-+#[serde(rename_all = "camelCase")]
-+struct PrivateRamMap {
-+    page_size: u64,
-+    ranges: Vec<PrivateRamRange>,
-+    schema_version: u32,
-+}
-+
-+impl PrivateRamMap {
-+    fn validate_and_sort(mut self) -> Result<Vec<PrivateRamRange>> {
-+        if self.schema_version != SUPPORTED_SCHEMA_VERSION {
-+            bail!(
-+                "unsupported private RAM map schema version {}; expected {}",
-+                self.schema_version,
-+                SUPPORTED_SCHEMA_VERSION
-+            );
-+        }
-+        let host_page_size = base::pagesize() as u64;
-+        if self.page_size != host_page_size {
-+            bail!(
-+                "private RAM map page size {} does not match host page size {}",
-+                self.page_size,
-+                host_page_size
-+            );
-+        }
-+        if self.ranges.is_empty() {
-+            bail!("private RAM map contains no ranges");
-+        }
-+
-+        if self.ranges.len() > MAX_CANDIDATE_RANGES {
-+            bail!("private RAM map exceeds {MAX_CANDIDATE_RANGES} candidate ranges");
-+        }
-+
-+        self.ranges.sort_by_key(|range| range.guest_physical_start);
-+        let mut previous_end = 0;
-+        for range in &self.ranges {
-+            if range.length == 0 {
-+                bail!(
-+                    "private RAM range at {:#x} is empty",
-+                    range.guest_physical_start
-+                );
-+            }
-+            if range.guest_physical_start % self.page_size != 0
-+                || range.length % self.page_size != 0
-+            {
-+                bail!(
-+                    "private RAM range at {:#x} with length {:#x} is not page aligned",
-+                    range.guest_physical_start,
-+                    range.length
-+                );
-+            }
-+            let end = range.end()?;
-+            if range.guest_physical_start < previous_end {
-+                bail!(
-+                    "private RAM range at {:#x} overlaps a previous range",
-+                    range.guest_physical_start
-+                );
-+            }
-+            previous_end = end;
-+        }
-+
-+        Ok(self.ranges)
-+    }
-+}
-+
-+fn read_map(source: impl Read) -> Result<PrivateRamMap> {
-+    let mut bytes = Vec::new();
-+    source.take(MAX_MAP_BYTES + 1).read_to_end(&mut bytes)?;
-+    if bytes.len() as u64 > MAX_MAP_BYTES {
-+        bail!("private RAM map exceeds 64 KiB");
-+    }
-+    Ok(serde_json::from_slice(&bytes)?)
-+}
-+
-+pub(super) fn load(path: &Path) -> Result<Vec<PrivateRamRange>> {
-+    let file = File::open(path)
-+        .with_context(|| format!("failed to open private RAM map {}", path.display()))?;
-+    let map = read_map(file)
-+        .with_context(|| format!("failed to parse private RAM map {}", path.display()))?;
-+    map.validate_and_sort()
-+}
-+
-+pub(super) fn load_embedded(image: &File) -> Result<Vec<PrivateRamRange>> {
-+    let extent = kernel_loader::seal_layout_extent(image)?
-+        .context("kernel has no SuperVM seal layout")?;
-+    let mut bytes = vec![0; (extent.end - extent.start) as usize];
-+    image.read_exact_at(&mut bytes, extent.start)?;
-+    read_map(bytes.as_slice())?.validate_and_sort()
-+}
-+
-+#[test]
-+fn map_reader_refuses_oversize_before_json_decode() {
-+    let source = std::io::repeat(b' ').take(MAX_MAP_BYTES + 1);
-+    assert_eq!(
-+        read_map(source).unwrap_err().to_string(),
-+        "private RAM map exceeds 64 KiB"
-+    );
-+}
-+
-+/// Splits an architecture-provided layout so that exactly `private_ranges`
-+/// receive private anonymous backing.
-+pub(super) fn apply_to_layout(
-+    mut layout: Vec<(GuestAddress, u64, MemoryRegionOptions)>,
-+    private_ranges: &[PrivateRamRange],
-+) -> Result<Vec<(GuestAddress, u64, MemoryRegionOptions)>> {
-+    for private_range in private_ranges {
-+        let private_start = private_range.guest_physical_start;
-+        let private_end = private_range.end()?;
-+        let index = layout
-+            .iter()
-+            .position(|(start, length, _)| {
-+                start.0 <= private_start
-+                    && start
-+                        .0
-+                        .checked_add(*length)
-+                        .is_some_and(|end| private_end <= end)
-+            })
-+            .with_context(|| {
-+                format!(
-+                    "private RAM range {private_start:#x}..{private_end:#x} is outside a single \
-+                     guest RAM region"
-+                )
-+            })?;
-+
-+        let (region_start, region_length, options) = layout.remove(index);
-+        let region_end = region_start
-+            .0
-+            .checked_add(region_length)
-+            .context("guest RAM region overflows")?;
-+        if options.purpose != MemoryRegionPurpose::GuestMemoryRegion {
-+            bail!(
-+                "private RAM range at {private_start:#x} targets a {:?} region",
-+                options.purpose
-+            );
-+        }
-+        if options.file_backed.is_some() {
-+            bail!("private RAM range at {private_start:#x} targets file-backed RAM");
-+        }
-+        if options.ram_backing != RamBacking::Shared {
-+            bail!("private RAM range at {private_start:#x} targets non-shared RAM");
-+        }
-+
-+        let mut replacements = Vec::with_capacity(3);
-+        if region_start.0 < private_start {
-+            replacements.push((
-+                region_start,
-+                private_start - region_start.0,
-+                options.clone(),
-+            ));
-+        }
-+        replacements.push((
-+            GuestAddress(private_start),
-+            private_range.length,
-+            options.clone().ram_backing(RamBacking::PrivateAnonymous),
-+        ));
-+        if private_end < region_end {
-+            replacements.push((GuestAddress(private_end), region_end - private_end, options));
-+        }
-+        layout.splice(index..index, replacements);
-+    }
-+
-+    Ok(layout)
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    fn valid_map() -> PrivateRamMap {
-+        let page_size = base::pagesize() as u64;
-+        PrivateRamMap {
-+            page_size,
-+            ranges: vec![
-+                PrivateRamRange {
-+                    guest_physical_start: page_size * 2,
-+                    length: page_size,
-+                },
-+                PrivateRamRange {
-+                    guest_physical_start: 0,
-+                    length: page_size,
-+                },
-+            ],
-+            schema_version: SUPPORTED_SCHEMA_VERSION,
-+        }
-+    }
-+
-+    #[test]
-+    fn valid_ranges_are_sorted() {
-+        let ranges = valid_map().validate_and_sort().unwrap();
-+        assert_eq!(ranges[0].guest_physical_start, 0);
-+        assert_eq!(
-+            ranges[1].guest_physical_start,
-+            (base::pagesize() * 2) as u64
-+        );
-+    }
-+
-+    #[test]
-+    fn unknown_metadata_is_ignored() {
-+        let document = format!(
-+            r#"{{
-+                "schemaVersion": 1,
-+                "pageSize": {},
-+                "producer": "example",
-+                "annotations": {{"purpose": "test-only"}},
-+                "ranges": [
-+                    {{"guestPhysicalStart": 0, "length": {}, "name": "range"}}
-+                ]
-+            }}"#,
-+            base::pagesize(),
-+            base::pagesize(),
-+        );
-+        let map: PrivateRamMap = serde_json::from_str(&document).unwrap();
-+        assert_eq!(map.validate_and_sort().unwrap().len(), 1);
-+    }
-+
-+    #[test]
-+    fn overlapping_ranges_are_rejected() {
-+        let page_size = base::pagesize() as u64;
-+        let mut map = valid_map();
-+        map.ranges[0].guest_physical_start = 0;
-+        map.ranges[0].length = page_size * 2;
-+        assert!(map.validate_and_sort().is_err());
-+    }
-+
-+    #[test]
-+    fn unsupported_schema_version_is_rejected() {
-+        let mut map = valid_map();
-+        map.schema_version = SUPPORTED_SCHEMA_VERSION + 1;
-+        assert!(map.validate_and_sort().is_err());
-+    }
-+
-+    #[test]
-+    fn adjacent_ranges_keep_independent_slots() {
-+        let page_size = base::pagesize() as u64;
-+        let mut map = valid_map();
-+        map.ranges[0].guest_physical_start = page_size;
-+        let ranges = map.validate_and_sort().unwrap();
-+        let layout = vec![(GuestAddress(0), page_size * 3, MemoryRegionOptions::new())];
-+        let layout = apply_to_layout(layout, &ranges).unwrap();
-+        let memory = vm_memory::GuestMemory::new_with_options(&layout).unwrap();
-+        let inventory: Vec<_> = memory
-+            .regions()
-+            .filter(|region| matches!(region.backing, vm_memory::BackingObject::PrivateAnonymous))
-+            .map(|region| {
-+                let start = region.guest_addr.offset();
-+                start..start + region.size as u64
-+            })
-+            .collect();
-+        assert_eq!(inventory, [0..page_size, page_size..2 * page_size]);
-+
-+        let report = [page_size..2 * page_size];
-+        assert_eq!(
-+            super::super::boot_seal_report::select_slots(&report, &inventory),
-+            Ok(vec![1])
-+        );
-+
-+        #[cfg(target_arch = "aarch64")]
-+        {
-+            // Host mapping boundaries must not introduce holes in guest RAM.
-+            let mut fdt = cros_fdt::Fdt::new(&[]);
-+            arch::fdt::create_memory_node(&mut fdt, &memory).unwrap();
-+            let memory_node = fdt.root_mut().subnode("memory").unwrap();
-+            assert_eq!(memory_node.get_prop("reg"), Some(vec![0u64, 3 * page_size]));
-+        }
-+    }
-+
-+    #[test]
-+    fn empty_and_unaligned_ranges_are_rejected() {
-+        let page_size = base::pagesize() as u64;
-+        let mut empty = valid_map();
-+        empty.ranges[0].length = 0;
-+        assert!(empty.validate_and_sort().is_err());
-+
-+        let mut unaligned = valid_map();
-+        unaligned.ranges[0].guest_physical_start += 1;
-+        assert!(unaligned.validate_and_sort().is_err());
-+
-+        let mut wrong_page_size = valid_map();
-+        wrong_page_size.page_size = page_size * 2;
-+        assert!(wrong_page_size.validate_and_sort().is_err());
-+    }
-+
-+    #[test]
-+    fn layout_is_split_around_private_ranges() {
-+        let page_size = base::pagesize() as u64;
-+        let ranges = valid_map().validate_and_sort().unwrap();
-+        let layout = vec![(GuestAddress(0), page_size * 4, MemoryRegionOptions::new())];
-+        let result = apply_to_layout(layout, &ranges).unwrap();
-+
-+        assert_eq!(result.len(), 4);
-+        assert_eq!(result[0].2.ram_backing, RamBacking::PrivateAnonymous);
-+        assert_eq!(result[1].2.ram_backing, RamBacking::Shared);
-+        assert_eq!(result[2].2.ram_backing, RamBacking::PrivateAnonymous);
-+        assert_eq!(result[3].2.ram_backing, RamBacking::Shared);
-+
-+        let guest_memory = vm_memory::GuestMemory::new_with_options(&result).unwrap();
-+        let is_private: Vec<_> = guest_memory
-+            .regions()
-+            .map(|region| matches!(region.backing, vm_memory::BackingObject::PrivateAnonymous))
-+            .collect();
-+        assert_eq!(is_private, [true, false, true, false]);
-+    }
-+
-+    #[test]
-+    fn range_crossing_a_layout_boundary_is_rejected() {
-+        let page_size = base::pagesize() as u64;
-+        let range = PrivateRamRange {
-+            guest_physical_start: page_size,
-+            length: page_size * 2,
-+        };
-+        let layout = vec![
-+            (GuestAddress(0), page_size * 2, MemoryRegionOptions::new()),
-+            (
-+                GuestAddress(page_size * 2),
-+                page_size * 2,
-+                MemoryRegionOptions::new(),
-+            ),
-+        ];
-+
-+        assert!(apply_to_layout(layout, &[range]).is_err());
-+    }
-+
-+    #[test]
-+    fn reserved_memory_cannot_be_made_private() {
-+        let page_size = base::pagesize() as u64;
-+        let range = PrivateRamRange {
-+            guest_physical_start: 0,
-+            length: page_size,
-+        };
-+        let layout = vec![(
-+            GuestAddress(0),
-+            page_size,
-+            MemoryRegionOptions::new().purpose(MemoryRegionPurpose::ReservedMemory),
-+        )];
-+
-+        assert!(apply_to_layout(layout, &[range]).is_err());
 +    }
 +}
 diff --git a/vm_control/src/device_id.rs b/vm_control/src/device_id.rs
@@ -897,19 +446,31 @@ index 5363ef2f4..fcdf2cefd 100644
  }
  
 diff --git a/vm_control/src/lib.rs b/vm_control/src/lib.rs
-index 56659e675..cd329b2e6 100644
+index 56659e675..4f21d9bec 100644
 --- a/vm_control/src/lib.rs
 +++ b/vm_control/src/lib.rs
-@@ -1761,6 +1761,8 @@ pub enum VmRequest {
+@@ -415,6 +415,8 @@ pub enum SnapshotCommand {
+ /// Commands for actions on devices and the devices control thread.
+ #[derive(Serialize, Deserialize, Debug)]
+ pub enum DeviceControlCommand {
++    /// Start virtio queues held until the guest-reported boot seal.
++    ActivateBootDevices,
+     SleepDevices,
+     WakeDevices,
+     SnapshotDevices { snapshot_writer: SnapshotWriter },
+@@ -1761,6 +1763,11 @@ pub enum VmRequest {
      Rtc { clear_evt: Event },
      /// Suspend the VM's VCPUs until resume.
      SuspendVcpus,
-+    /// Complete the one-way direct boot memory transition with all vCPUs stopped.
-+    SealBootMemory { slots: Vec<usize>, enable_ksm: bool },
++    /// Replace guest-reported ranges in the initial shared RAM layout.
++    SealReportedBootMemory {
++        ranges: Vec<std::ops::Range<u64>>,
++        enable_ksm: bool,
++    },
      /// Swap the memory content into files on a disk
      Swap(SwapCommand),
      /// Resume the VM's VCPUs that were previously suspended.
-@@ -1941,6 +1943,14 @@ fn map_descriptor(
+@@ -1941,6 +1948,14 @@ fn map_descriptor(
  // as they transition from one state to the other. This is expected, and the final result
  // should be all vCPUs holding the same state.
  fn get_vcpu_state(kick_vcpus: impl Fn(VcpuControl), vcpu_num: usize) -> anyhow::Result<VmRunMode> {
@@ -924,7 +485,7 @@ index 56659e675..cd329b2e6 100644
      let (send_chan, recv_chan) = mpsc::channel();
      kick_vcpus(VcpuControl::GetStates(send_chan));
      if vcpu_num == 0 {
-@@ -1948,12 +1958,13 @@ fn get_vcpu_state(kick_vcpus: impl Fn(VcpuControl), vcpu_num: usize) -> anyhow::
+@@ -1948,12 +1963,13 @@ fn get_vcpu_state(kick_vcpus: impl Fn(VcpuControl), vcpu_num: usize) -> anyhow::
      }
      let mut current_mode_vec: Vec<VmRunMode> = Vec::new();
      for _ in 0..vcpu_num {
@@ -943,7 +504,7 @@ index 56659e675..cd329b2e6 100644
      }
      let first_state = current_mode_vec[0];
      if first_state == VmRunMode::Exiting {
-@@ -1985,15 +1996,22 @@ impl<'a> VcpuSuspendGuard<'a> {
+@@ -1985,15 +2001,22 @@ impl<'a> VcpuSuspendGuard<'a> {
      ///   them.
      /// * `vcpu_num` - The number of vCPUs.
      pub fn new(kick_vcpus: &'a impl Fn(VcpuControl), vcpu_num: usize) -> anyhow::Result<Self> {
@@ -969,25 +530,42 @@ index 56659e675..cd329b2e6 100644
                  if current_mode != VmRunMode::Suspending {
                      kick_vcpus(VcpuControl::RunState(saved_run_mode));
                      bail!("vCPUs failed to all suspend. Kicking back all vCPUs to their previous state: {saved_run_mode}");
-@@ -2152,6 +2170,26 @@ impl VmRequest {
+@@ -2152,6 +2175,43 @@ impl VmRequest {
                      VmResponse::Err(SysError::new(ENOTSUP))
                  }
              }
-+            VmRequest::SealBootMemory { slots, enable_ksm } => {
++            VmRequest::SealReportedBootMemory { ranges, enable_ksm } => {
 +                // Never drop the guard and resume a partially protected VM on failure.
++                let fatal = |e: anyhow::Error| -> ! {
++                    error!("boot memory sealing failed: {e:#}");
++                    std::process::exit(1);
++                };
 +                let deadline = Instant::now() + std::time::Duration::from_secs(5);
 +                let guard = VcpuSuspendGuard::new_with_deadline(
 +                    &kick_vcpus,
 +                    vcpu_size,
 +                    Some(deadline),
 +                )
-+                .unwrap_or_else(|e| {
-+                    error!("cannot stop vCPUs for boot memory sealing: {e:#}");
-+                    std::process::exit(1);
-+                });
-+                if let Err(e) = vm.seal_boot_memory(slots, *enable_ksm) {
-+                    error!("boot memory sealing failed: {e:#}");
-+                    std::process::exit(1);
++                .unwrap_or_else(|e| fatal(e.context("stop vCPUs")));
++                // PCI queues have been held inactive since creation.
++                // No worker has received the original memory table.
++                if let Err(e) = vm.seal_reported_boot_memory(ranges, *enable_ksm) {
++                    fatal(e);
++                }
++                info!("boot-memory state=protected; starting deferred devices");
++                let activate_devices = || -> anyhow::Result<()> {
++                    let timeout = std::time::Duration::from_secs(5);
++                    device_control_tube.set_recv_timeout(Some(timeout))?;
++                    device_control_tube.send(&DeviceControlCommand::ActivateBootDevices)?;
++                    match device_control_tube.recv()? {
++                        VmResponse::Ok => (),
++                        resp => bail!("device activation failed: {resp}"),
++                    }
++                    device_control_tube.set_recv_timeout(None)?;
++                    Ok(())
++                };
++                if let Err(e) = activate_devices() {
++                    fatal(e);
 +                }
 +                info!("boot-memory state=sealed (read-only, KSM-eligible={enable_ksm})");
 +                drop(guard);
@@ -996,7 +574,7 @@ index 56659e675..cd329b2e6 100644
              VmRequest::SuspendVcpus => {
                  if !force_s2idle {
                      kick_vcpus(VcpuControl::RunState(VmRunMode::Suspending));
-@@ -3090,6 +3128,20 @@ mod tests {
+@@ -3090,6 +3150,20 @@ mod tests {
  
      use super::*;
  

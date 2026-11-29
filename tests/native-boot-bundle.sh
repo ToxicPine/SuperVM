@@ -42,8 +42,6 @@ assert boot["requiredHostPageBytes"] == 4096
 kernel = bundle / "kernel"
 with kernel.open("rb") as stream:
     header = stream.read(64)
-    stream.seek(-8, 2)
-    assert stream.read(8) != b"SVMSEAL1"
 if sys.argv[2] == "x86_64-linux":
     assert boot["sealing"] == "guest-report-text-v1"
     assert header.startswith(b"\x7fELF")

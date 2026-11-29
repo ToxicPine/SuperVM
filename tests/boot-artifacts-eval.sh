@@ -28,7 +28,6 @@ for file in "$work/boot-x86" "$work/boot-arm"; do
 done
 grep -Fq '/vmlinux ' "$work/boot-x86"
 grep -Fq '/Image ' "$work/boot-arm"
-! grep -Fq -- '-supervm-sealed-x86-kernel' "$work/boot-x86"
 ! grep -Fq '"$out/ranges.json"' "$work/boot-x86"
 ! grep -Fq '"$out/ranges.json"' "$work/boot-arm"
 

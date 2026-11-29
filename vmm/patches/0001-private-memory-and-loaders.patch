@@ -1,5 +1,3 @@
-Subject: [PATCH] Support separate private guest memory and direct kernel layouts
-
 diff --git a/arch/src/lib.rs b/arch/src/lib.rs
 index 7da739f71..023ed45ad 100644
 --- a/arch/src/lib.rs
@@ -496,7 +494,7 @@ index aa045946f..441eca9cd 100644
                      cma_mapped = true;
                      continue;
 diff --git a/hypervisor/src/kvm/mod.rs b/hypervisor/src/kvm/mod.rs
-index c165a2821..cf073943f 100644
+index c165a2821..ff5575b5f 100644
 --- a/hypervisor/src/kvm/mod.rs
 +++ b/hypervisor/src/kvm/mod.rs
 @@ -329,6 +329,7 @@ pub struct KvmVm {
@@ -545,7 +543,7 @@ index c165a2821..cf073943f 100644
          for region in vm.guest_mem.regions() {
              // SAFETY:
              // Safe because the guest regions are guaranteed not to overlap.
-@@ -736,6 +761,74 @@ impl Vm for KvmVm {
+@@ -736,6 +761,89 @@ impl Vm for KvmVm {
          &self.guest_mem
      }
  
@@ -553,34 +551,42 @@ index c165a2821..cf073943f 100644
 +        self.boot_sealed.load(std::sync::atomic::Ordering::Acquire)
 +    }
 +
-+    fn seal_boot_memory(&self, indices: &[usize], enable_ksm: bool) -> anyhow::Result<()> {
++    fn seal_reported_boot_memory(
++        &self,
++        ranges: &[std::ops::Range<u64>],
++        enable_ksm: bool,
++    ) -> anyhow::Result<()> {
 +        anyhow::ensure!(!self.boot_memory_sealed(), "boot memory is already sealed");
 +        anyhow::ensure!(
 +            self.check_capability(VmCap::ReadOnlyMemoryRegion),
 +            "KVM read-only memory is unavailable"
 +        );
-+        // Use the same original RAM slots for KVM protection, host mapping
-+        // protection, and KSM eligibility.
-+        anyhow::ensure!(
-+            !indices.is_empty() && indices.windows(2).all(|pair| pair[0] < pair[1]),
-+            "seal slot selection must be nonempty and strictly ordered"
-+        );
-+        let inventory: Vec<_> = self.guest_mem.regions().collect();
-+        let mut selected = Vec::with_capacity(indices.len());
-+        for &index in indices {
-+            let region = inventory
-+                .get(index)
-+                .ok_or_else(|| anyhow::anyhow!("unknown seal slot {index}"))?;
-+            anyhow::ensure!(
-+                matches!(region.backing, vm_memory::BackingObject::PrivateAnonymous),
-+                "seal slot {index} is not private anonymous RAM"
-+            );
-+            selected.push(region);
++        // Platform devices can register slots even before PCI queues start.
++        // Keep those slots and assign split RAM slots from the same inventory.
++        let dynamic = self.mem_regions.lock();
++        let mut gaps = self.mem_slot_gaps.lock();
++        let initial_count = self.guest_mem.num_regions() as usize;
++        let (replacement, selected) = self.guest_mem.prepare_boot_seal(ranges)?;
++        // SAFETY: The VM descriptor is open and accepts the scalar cap ID.
++        let max_slots = unsafe {
++            ioctl_with_val(self, KVM_CHECK_EXTENSION, KvmCap::NrMemslots as c_ulong)
++        };
++        anyhow::ensure!(max_slots > 0, "KVM did not report a memory slot limit");
++        let mut slots = Vec::new();
++        for index in 0..replacement.num_regions() as usize {
++            let slot = if index < initial_count {
++                index as MemSlot
++            } else {
++                // Once all holes have been reused, occupied slots are dense.
++                gaps.pop().map_or((index + dynamic.len()) as MemSlot, |gap| gap.0)
++            };
++            anyhow::ensure!(slot < max_slots as MemSlot, "reported ranges exceed the KVM memory slot limit");
++            slots.push(slot);
 +        }
-+        for region in &selected {
-+            // SAFETY: all vCPUs are stopped by the caller. KVM requires deleting a
-+            // slot before changing READONLY. Preserve its address, size and backing;
-+            // a failure must terminate the VM without resuming any vCPU.
++
++        for region in self.guest_mem.regions() {
++            // SAFETY: The caller stopped vCPUs and devices. Any failure after
++            // deleting a slot is fatal and neither will resume.
 +            unsafe {
 +                set_user_memory_region(
 +                    self,
@@ -591,11 +597,19 @@ index c165a2821..cf073943f 100644
 +                    0,
 +                    0,
 +                    std::ptr::null_mut(),
-+                )?;
++                )
++            }?;
++        }
++        replacement.seal_private_regions(&selected)?;
++        for (region, slot) in replacement.regions().zip(slots) {
++            let read_only = matches!(region.backing, vm_memory::BackingObject::PrivateAnonymous);
++            // SAFETY: The new inventory is aligned and nonoverlapping, and
++            // the mappings remain alive in GuestMemory after publication.
++            unsafe {
 +                set_user_memory_region(
 +                    self,
-+                    region.index as MemSlot,
-+                    true,
++                    slot,
++                    read_only,
 +                    false,
 +                    MemCacheType::CacheCoherent,
 +                    region.guest_addr.offset(),
@@ -604,16 +618,15 @@ index c165a2821..cf073943f 100644
 +                )
 +            }?;
 +        }
-+        self.guest_mem.seal_private_regions(indices)?;
++        self.guest_mem.publish_boot_seal(replacement, ranges)?;
 +        if enable_ksm {
-+            let ranges: Vec<_> = selected
++            let mergeable: Vec<_> = ranges
 +                .iter()
-+                .map(|region| (region.guest_addr, region.size as u64))
++                .map(|range| (GuestAddress(range.start), range.end - range.start))
 +                .collect();
-+            self.guest_mem.mark_mergeable_ranges(&ranges)?;
++            self.guest_mem.mark_mergeable_ranges(&mergeable)?;
 +        }
-+        self.boot_sealed
-+            .store(true, std::sync::atomic::Ordering::Release);
++        self.boot_sealed.store(true, std::sync::atomic::Ordering::Release);
 +        Ok(())
 +    }
 +
@@ -621,18 +634,22 @@ index c165a2821..cf073943f 100644
          &self,
          guest_addr: GuestAddress,
 diff --git a/hypervisor/src/lib.rs b/hypervisor/src/lib.rs
-index 0aff8b76a..3686a3efc 100644
+index 0aff8b76a..56a42976f 100644
 --- a/hypervisor/src/lib.rs
 +++ b/hypervisor/src/lib.rs
-@@ -164,6 +164,18 @@ pub trait Vm: Send + Sync {
+@@ -164,6 +164,22 @@ pub trait Vm: Send + Sync {
      /// Gets the guest-mapped memory for the Vm.
      fn get_memory(&self) -> &GuestMemory;
  
-+    /// Permanently seals the specified private boot RAM slots. All vCPUs must be stopped.
-+    /// If requested, enables KSM only after all selected mappings are read-only.
-+    /// Unsupported hypervisors fail closed.
-+    fn seal_boot_memory(&self, _indices: &[usize], _enable_ksm: bool) -> anyhow::Result<()> {
-+        anyhow::bail!("boot memory sealing is unsupported")
++    /// Replace reported RAM ranges with read-only private slots. The caller
++    /// must stop vCPUs and devices before invoking this operation. KSM
++    /// advice, if requested, comes after host and KVM write protection.
++    fn seal_reported_boot_memory(
++        &self,
++        _ranges: &[std::ops::Range<u64>],
++        _enable_ksm: bool,
++    ) -> anyhow::Result<()> {
++        anyhow::bail!("deferred boot memory sealing is unsupported")
 +    }
 +
 +    /// True after the one-way transition completes, including KSM advice if requested.
@@ -645,10 +662,10 @@ index 0aff8b76a..3686a3efc 100644
      /// The slot that was assigned the memory mapping is returned on success.  The slot can be given
 diff --git a/hypervisor/tests/boot_memory_seal.rs b/hypervisor/tests/boot_memory_seal.rs
 new file mode 100644
-index 000000000..d769968e3
+index 000000000..fb8752615
 --- /dev/null
 +++ b/hypervisor/tests/boot_memory_seal.rs
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,39 @@
 +// Copyright 2026 The ChromiumOS Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -657,51 +674,45 @@ index 000000000..d769968e3
 +
 +use hypervisor::kvm::{Kvm, KvmVm};
 +use hypervisor::{Vm, VmCap};
-+use vm_memory::{GuestAddress, GuestMemory, MemoryRegionOptions, RamBacking};
++use vm_memory::{GuestAddress, GuestMemory};
 +
 +#[test]
-+fn kvm_seal_reinstalls_only_selected_private_slot() {
-+    let size = base::pagesize() as u64;
-+    let first = GuestAddress(0x8000_0000);
-+    let second = GuestAddress(first.offset() + size);
-+    let options = MemoryRegionOptions::new().ram_backing(RamBacking::PrivateAnonymous);
-+    let memory = GuestMemory::new_with_options(&[
-+        (first, size, options.clone()),
-+        (second, size, options),
-+    ])
-+    .unwrap();
++fn kvm_seal_splits_ordinary_ram_after_the_report() {
++    let page = base::pagesize() as u64;
++    let start = 0x8000_0000;
++    let sealed = GuestAddress(start + page);
++    let writable = GuestAddress(start + 2 * page);
++    let mut memory = GuestMemory::new(&[(GuestAddress(start), 3 * page)]).unwrap();
++    memory.defer_boot_seal();
 +    let kvm = Kvm::new().expect("native KVM is required");
 +    let vm = KvmVm::new(&kvm, memory, Default::default()).unwrap();
 +    assert!(vm.check_capability(VmCap::ReadOnlyMemoryRegion));
 +
 +    let memory = vm.get_memory();
-+    memory.write_at_addr(&[11], first).unwrap();
-+    memory.write_at_addr(&[22], second).unwrap();
++    memory.write_at_addr(&[22], sealed).unwrap();
++    assert!(memory.backing_descriptor(sealed).is_ok());
 +
-+    // No vCPU exists, so none can access the slot during re-registration.
-+    vm.seal_boot_memory(&[1], false).unwrap();
++    // No vCPU exists to access these slots during replacement.
++    vm.seal_reported_boot_memory(&[sealed.offset()..writable.offset()], false)
++        .unwrap();
++
 +    assert!(vm.boot_memory_sealed());
-+    assert!(memory.write_at_addr(&[33], second).is_err());
-+    memory.write_at_addr(&[44], first).unwrap();
-+    let mut byte = [0];
-+    memory.read_at_addr(&mut byte, second).unwrap();
-+    assert_eq!(byte, [22]);
++    assert_eq!(memory.num_regions(), 3);
++    assert!(memory.backing_descriptor(sealed).is_err());
++    assert!(memory.backing_descriptor(writable).is_ok());
++    assert!(memory.write_at_addr(&[33], sealed).is_err());
++    memory.write_at_addr(&[44], writable).unwrap();
++    assert_eq!(memory.read_obj_from_addr::<u8>(sealed).unwrap(), 22);
++    assert_eq!(memory.read_obj_from_addr::<u8>(writable).unwrap(), 44);
 +}
 diff --git a/kernel_loader/src/arm64.rs b/kernel_loader/src/arm64.rs
-index 090f456e5..8f39c5296 100644
+index 090f456e5..8d518dcbe 100644
 --- a/kernel_loader/src/arm64.rs
 +++ b/kernel_loader/src/arm64.rs
-@@ -99,16 +99,19 @@ where
-         .map_err(|_| Error::ReadHeader)?;
+@@ -100,15 +100,13 @@ where
      let load_addr = header.parse_load_addr(kernel_start)?;
  
--    let file_size = kernel_image.get_len().map_err(|_| Error::SeekKernelEnd)?;
-+    let file_size = match crate::seal_layout_extent(kernel_image)
-+        .map_err(|_| Error::InvalidKernelSize)?
-+    {
-+        Some(layout) => layout.start,
-+        None => kernel_image.get_len().map_err(|_| Error::SeekKernelEnd)?,
-+    };
+     let file_size = kernel_image.get_len().map_err(|_| Error::SeekKernelEnd)?;
 +    if file_size < size_of_val(&header) as u64 {
 +        return Err(Error::InvalidKernelSize);
 +    }
@@ -718,7 +729,7 @@ index 090f456e5..8f39c5296 100644
  
      Ok(LoadedKernel {
          size: file_size,
-@@ -248,6 +251,47 @@ mod test {
+@@ -248,6 +246,47 @@ mod test {
          assert_eq!(kernel.entry, GuestAddress(0x107_0000));
      }
  
@@ -767,21 +778,13 @@ index 090f456e5..8f39c5296 100644
      fn load_arm64_image_size_zero() {
          let gm = create_guest_mem();
 diff --git a/kernel_loader/src/lib.rs b/kernel_loader/src/lib.rs
-index a0f79d6c2..8e4e56928 100644
+index a0f79d6c2..5edf241b6 100644
 --- a/kernel_loader/src/lib.rs
 +++ b/kernel_loader/src/lib.rs
-@@ -26,11 +26,31 @@ mod multiboot;
- mod elf;
- 
- mod arm64;
-+mod seal_layout;
- 
- pub use arm64::load_arm64_kernel;
- pub use arm64::load_arm64_kernel_lz4;
+@@ -32,6 +32,24 @@ pub use arm64::load_arm64_kernel_lz4;
  pub use multiboot::load_multiboot;
  pub use multiboot::multiboot_header_from_file;
-+pub use seal_layout::seal_layout_extent;
-+
+ 
 +fn read_exact_to_guest<F>(
 +    guest_mem: &GuestMemory,
 +    source: &F,
@@ -799,10 +802,11 @@ index a0f79d6c2..8e4e56928 100644
 +        .read_exact_vectored_at_volatile(&slices, source_offset)
 +        .map_err(|_| Error::ReadKernelImage)
 +}
- 
++
  #[sorted]
  #[derive(Error, Debug, PartialEq, Eq)]
-@@ -154,12 +174,13 @@ where
+ pub enum Error {
+@@ -154,12 +172,13 @@ where
              continue;
          }
  
@@ -858,75 +862,6 @@ index 69b449ac6..488f8c241 100644
      }
  
      let size: u64 = multiboot_load
-diff --git a/kernel_loader/src/seal_layout.rs b/kernel_loader/src/seal_layout.rs
-new file mode 100644
-index 000000000..75ae6e8b2
---- /dev/null
-+++ b/kernel_loader/src/seal_layout.rs
-@@ -0,0 +1,63 @@
-+// Copyright 2026 The ChromiumOS Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+//! Optional host-only trailer: kernel bytes, bounded layout JSON, length
-+//! (little-endian u32), then eight-byte magic. Not a signature or guest data.
-+use std::io;
-+use std::ops::Range;
-+
-+use base::FileGetLen;
-+use base::FileReadWriteAtVolatile;
-+use base::VolatileSlice;
-+
-+const MAGIC: &[u8; 8] = b"SVMSEAL1";
-+const FOOTER_BYTES: u64 = 12;
-+const MAX_LAYOUT_BYTES: u64 = 64 * 1024;
-+
-+/// Returns the host-only metadata extent, without changing the file offset.
-+pub fn seal_layout_extent<F: FileReadWriteAtVolatile + FileGetLen>(
-+    image: &F,
-+) -> io::Result<Option<Range<u64>>> {
-+    let size = image.get_len()?;
-+    let Some(end) = size.checked_sub(FOOTER_BYTES) else {
-+        return Ok(None);
-+    };
-+    let mut footer = [0; FOOTER_BYTES as usize];
-+    image.read_exact_at_volatile(VolatileSlice::new(&mut footer), end)?;
-+    if &footer[4..] != MAGIC {
-+        return Ok(None);
-+    }
-+    let length = u64::from(u32::from_le_bytes(footer[..4].try_into().unwrap()));
-+    let start = end.checked_sub(length).filter(|&start| start != 0);
-+    match start {
-+        Some(start) if (1..=MAX_LAYOUT_BYTES).contains(&length) => Ok(Some(start..end)),
-+        _ => Err(io::Error::new(
-+            io::ErrorKind::InvalidData,
-+            "invalid SuperVM seal trailer length",
-+        )),
-+    }
-+}
-+
-+#[cfg(all(test, unix))]
-+mod tests {
-+    use std::io::Seek;
-+    use std::io::Write;
-+
-+    use super::*;
-+
-+    #[test]
-+    fn footer_is_optional_bounded_and_positional() {
-+        let mut image = tempfile::tempfile().unwrap();
-+        image.write_all(b"kernel bytes").unwrap();
-+        assert!(seal_layout_extent(&image).unwrap().is_none());
-+        image.write_all(b"{}\x02\x00\x00\x00SVMSEAL1").unwrap();
-+        assert_eq!(seal_layout_extent(&image).unwrap(), Some(12..14));
-+        assert_eq!(image.stream_position().unwrap(), 26);
-+        image.write_all(b"\xff\xff\xff\xffSVMSEAL1").unwrap();
-+        assert_eq!(
-+            seal_layout_extent(&image).unwrap_err().kind(),
-+            io::ErrorKind::InvalidData
-+        );
-+    }
-+}
 diff --git a/swap/src/controller.rs b/swap/src/controller.rs
 index c82661417..45f944b35 100644
 --- a/swap/src/controller.rs
@@ -978,7 +913,7 @@ index c48d4641f..aa7431637 100644
          let hugepage_size = *THP_SIZE;
          let mut ctx = self.ctx.lock();
 diff --git a/vm_memory/src/guest_memory.rs b/vm_memory/src/guest_memory.rs
-index f584dd583..3377950cf 100644
+index f584dd583..b4fe88384 100644
 --- a/vm_memory/src/guest_memory.rs
 +++ b/vm_memory/src/guest_memory.rs
 @@ -71,12 +71,22 @@ pub enum Error {
@@ -1139,7 +1074,7 @@ index f584dd583..3377950cf 100644
          })
      }
  
-@@ -272,18 +302,9 @@ impl MemoryRegion {
+@@ -272,44 +302,73 @@ impl MemoryRegion {
      fn contains(&self, addr: GuestAddress) -> bool {
          addr >= self.guest_base && addr < self.end()
      }
@@ -1159,7 +1094,9 @@ index f584dd583..3377950cf 100644
  #[derive(Clone, Debug)]
  pub struct GuestMemory {
      regions: Arc<[MemoryRegion]>,
-@@ -292,24 +313,33 @@ pub struct GuestMemory {
++    late_seal: Option<Arc<std::sync::OnceLock<GuestMemory>>>,
+     locked: bool,
+     use_punchhole_locked: bool,
  }
  
  impl AsRawDescriptors for GuestMemory {
@@ -1171,7 +1108,8 @@ index f584dd583..3377950cf 100644
 +    /// descriptor set, and there is no descriptor that could preserve those mappings across a
 +    /// process boundary.
      fn as_raw_descriptors(&self) -> Vec<RawDescriptor> {
-         self.regions
+-        self.regions
++        self.active_regions()
              .iter()
 -            .map(|r| r.shared_obj.as_raw_descriptor())
 +            .filter_map(|region| {
@@ -1185,6 +1123,34 @@ index f584dd583..3377950cf 100644
  }
  
  impl GuestMemory {
++    fn active_regions(&self) -> &[MemoryRegion] {
++        self.late_seal
++            .as_ref()
++            .and_then(|seal| seal.get())
++            .map_or(&self.regions, |mem| &mem.regions)
++    }
++
++    /// True while PCI devices must wait before acquiring RAM or starting queues.
++    pub fn boot_seal_pending(&self) -> bool {
++        self.late_seal.as_ref().is_some_and(|seal| seal.get().is_none())
++    }
++
++    fn find_memory_region(&self, addr: GuestAddress) -> Result<&MemoryRegion> {
++        self.active_regions()
++            .iter()
++            .find(|region| region.contains(addr))
++            .ok_or(Error::InvalidGuestAddress(addr))
++    }
++
++    /// Device-side APIs can obtain writable slices, including for descriptor
++    /// chains that cross regions. Never hand out such a slice into sealed RAM.
++    fn writable_region(region: &MemoryRegion, addr: GuestAddress) -> Result<()> {
++        if *region.sealed.lock().unwrap() {
++            return Err(Error::InvalidGuestAddress(addr));
++        }
++        Ok(())
++    }
++
      /// Creates backing shm for GuestMemory regions
 -    fn create_shm(ranges: &[(GuestAddress, u64, MemoryRegionOptions)]) -> Result<SharedMemory> {
 +    fn create_shm(
@@ -1199,7 +1165,7 @@ index f584dd583..3377950cf 100644
                  continue;
              }
              if range.1 % pg_size as u64 != 0 {
-@@ -319,6 +349,10 @@ impl GuestMemory {
+@@ -319,6 +378,10 @@ impl GuestMemory {
              aligned_size += range.1;
          }
  
@@ -1210,7 +1176,7 @@ index f584dd583..3377950cf 100644
          // NOTE: Some tests rely on the GuestMemory's name when capturing metrics.
          let name = "crosvm_guest";
          // Shm must be mut even though it is only updated on Unix systems.
-@@ -327,7 +361,7 @@ impl GuestMemory {
+@@ -327,7 +390,7 @@ impl GuestMemory {
  
          sys::finalize_shm(&mut shm)?;
  
@@ -1219,7 +1185,7 @@ index f584dd583..3377950cf 100644
      }
  
      /// Creates a container for guest memory regions.
-@@ -335,63 +369,88 @@ impl GuestMemory {
+@@ -335,67 +398,93 @@ impl GuestMemory {
      pub fn new_with_options(
          ranges: &[(GuestAddress, u64, MemoryRegionOptions)],
      ) -> Result<GuestMemory> {
@@ -1353,16 +1319,77 @@ index f584dd583..3377950cf 100644
          }
  
          Ok(GuestMemory {
-@@ -532,7 +591,7 @@ impl GuestMemory {
-         self.regions.len() as u64
+             regions: Arc::from(regions),
++            late_seal: None,
+             locked: false,
+             use_punchhole_locked: false,
+         })
+@@ -438,6 +527,7 @@ impl GuestMemory {
+ 
+         Ok(GuestMemory {
+             regions: Arc::from(regions),
++            late_seal: None,
+             locked: false,
+             use_punchhole_locked: false,
+         })
+@@ -468,7 +558,7 @@ impl GuestMemory {
+     /// # }
+     /// ```
+     pub fn end_addr(&self) -> GuestAddress {
+-        self.regions
++        self.active_regions()
+             .iter()
+             .max_by_key(|region| region.start())
+             .map_or(GuestAddress(0), MemoryRegion::end)
+@@ -476,7 +566,7 @@ impl GuestMemory {
+ 
+     /// Returns the total size of memory in bytes.
+     pub fn memory_size(&self) -> u64 {
+-        self.regions
++        self.active_regions()
+             .iter()
+             .map(|region| region.mapping.size() as u64)
+             .sum()
+@@ -484,13 +574,13 @@ impl GuestMemory {
+ 
+     /// Returns true if the given address is within the memory range available to the guest.
+     pub fn address_in_range(&self, addr: GuestAddress) -> bool {
+-        self.regions.iter().any(|region| region.contains(addr))
++        self.active_regions().iter().any(|region| region.contains(addr))
+     }
+ 
+     /// Returns true if the given range (start, end) is overlap with the memory range
+     /// available to the guest.
+     pub fn range_overlap(&self, start: GuestAddress, end: GuestAddress) -> bool {
+-        self.regions
++        self.active_regions()
+             .iter()
+             .any(|region| region.start() < end && start < region.end())
+     }
+@@ -522,18 +612,18 @@ impl GuestMemory {
+             return false;
+         };
+ 
+-        self.regions
++        self.active_regions()
+             .iter()
+             .any(|region| region.start() <= start && end < region.end())
+     }
+ 
+     /// Returns the size of the memory region in bytes.
+     pub fn num_regions(&self) -> u64 {
+-        self.regions.len() as u64
++        self.active_regions().len() as u64
      }
  
 -    pub fn regions(&self) -> impl Iterator<Item = MemoryRegionInformation> {
+-        self.regions
 +    pub fn regions(&self) -> impl Iterator<Item = MemoryRegionInformation<'_>> {
-         self.regions
++        self.active_regions()
              .iter()
              .enumerate()
-@@ -541,16 +600,16 @@ impl GuestMemory {
+             .map(|(index, region)| MemoryRegionInformation {
+@@ -541,16 +631,16 @@ impl GuestMemory {
                  guest_addr: region.start(),
                  size: region.mapping.size(),
                  host_addr: region.mapping.as_ptr() as usize,
@@ -1384,7 +1411,7 @@ index f584dd583..3377950cf 100644
      ///
      /// # Examples
      /// * Write a slice at guestaddress 0x200.
-@@ -567,18 +626,35 @@ impl GuestMemory {
+@@ -567,18 +657,37 @@ impl GuestMemory {
      /// # }
      /// ```
      pub fn write_at_addr(&self, buf: &[u8], guest_addr: GuestAddress) -> Result<usize> {
@@ -1397,12 +1424,14 @@ index f584dd583..3377950cf 100644
 +            let Some(addr) = guest_addr.checked_add(completed as u64) else {
 +                return Ok(completed);
 +            };
-+            let (mapping, offset, _) = match self.find_region(addr) {
++            let region = match self.find_memory_region(addr) {
 +                Ok(region) => region,
 +                Err(e) if completed == 0 => return Err(e),
 +                Err(_) => return Ok(completed),
 +            };
-+            let written = mapping
++            Self::writable_region(region, addr)?;
++            let offset = addr.offset_from(region.start()) as usize;
++            let written = region.mapping
 +                .write_slice(&buf[completed..], offset)
 +                .map_err(|e| Error::MemoryAccess(addr, e))?;
 +            // An empty input is the only successful zero-length write here.
@@ -1427,7 +1456,7 @@ index f584dd583..3377950cf 100644
      ///
      /// # Examples
      ///
-@@ -605,9 +681,9 @@ impl GuestMemory {
+@@ -605,9 +714,9 @@ impl GuestMemory {
      }
  
      /// Reads to a slice from guest memory at the specified guest address.
@@ -1440,7 +1469,7 @@ index f584dd583..3377950cf 100644
      ///
      /// # Examples
      /// * Read a slice of length 16 at guestaddress 0x200.
-@@ -625,17 +701,35 @@ impl GuestMemory {
+@@ -625,17 +734,35 @@ impl GuestMemory {
      /// # }
      /// ```
      pub fn read_at_addr(&self, buf: &mut [u8], guest_addr: GuestAddress) -> Result<usize> {
@@ -1482,7 +1511,7 @@ index f584dd583..3377950cf 100644
      ///
      /// # Examples
      ///
-@@ -662,7 +756,8 @@ impl GuestMemory {
+@@ -662,7 +789,8 @@ impl GuestMemory {
          }
      }
  
@@ -1492,7 +1521,7 @@ index f584dd583..3377950cf 100644
      ///
      /// # Examples
      /// * Read a u64 from two areas of guest memory backed by separate mappings.
-@@ -681,12 +776,26 @@ impl GuestMemory {
+@@ -681,12 +809,26 @@ impl GuestMemory {
      /// ```
      pub fn read_obj_from_addr<T: FromBytes>(&self, guest_addr: GuestAddress) -> Result<T> {
          let (mapping, offset, _) = self.find_region(guest_addr)?;
@@ -1523,7 +1552,7 @@ index f584dd583..3377950cf 100644
      /// Reading from a volatile area isn't strictly safe as it could change
      /// mid-read.  However, as long as the type T is plain old data and can
      /// handle random initialization, everything will be OK.
-@@ -717,8 +826,8 @@ impl GuestMemory {
+@@ -717,8 +859,8 @@ impl GuestMemory {
              .map_err(|e| Error::MemoryAccess(guest_addr, e))
      }
  
@@ -1534,13 +1563,18 @@ index f584dd583..3377950cf 100644
      ///
      /// # Examples
      /// * Write a u64 at guest address 0x1100.
-@@ -738,12 +847,16 @@ impl GuestMemory {
+@@ -737,13 +879,20 @@ impl GuestMemory {
+         val: T,
          guest_addr: GuestAddress,
      ) -> Result<()> {
-         let (mapping, offset, _) = self.find_region(guest_addr)?;
+-        let (mapping, offset, _) = self.find_region(guest_addr)?;
 -        mapping
 -            .write_obj(val, offset)
 -            .map_err(|e| Error::MemoryAccess(guest_addr, e))
++        let region = self.find_memory_region(guest_addr)?;
++        Self::writable_region(region, guest_addr)?;
++        let mapping = &region.mapping;
++        let offset = guest_addr.offset_from(region.start()) as usize;
 +        if mapping.size() - offset >= std::mem::size_of::<T>() {
 +            return mapping
 +                .write_obj(val, offset)
@@ -1555,7 +1589,17 @@ index f584dd583..3377950cf 100644
      /// Returns Ok(()) if the object fits, or Err if it extends past the end.
      ///
      /// The write operation will be volatile, i.e. it will not be reordered by
-@@ -772,8 +885,9 @@ impl GuestMemory {
+@@ -766,14 +915,18 @@ impl GuestMemory {
+         val: T,
+         guest_addr: GuestAddress,
+     ) -> Result<()> {
+-        let (mapping, offset, _) = self.find_region(guest_addr)?;
++        let region = self.find_memory_region(guest_addr)?;
++        Self::writable_region(region, guest_addr)?;
++        let mapping = &region.mapping;
++        let offset = guest_addr.offset_from(region.start()) as usize;
+         mapping
+             .write_obj_volatile(val, offset)
              .map_err(|e| Error::MemoryAccess(guest_addr, e))
      }
  
@@ -1567,10 +1611,24 @@ index f584dd583..3377950cf 100644
      ///
      /// # Examples
      /// * Write `99` to 30 bytes starting at guest address 0x1010.
-@@ -803,6 +917,56 @@ impl GuestMemory {
-                     .map_err(Error::VolatileMemoryAccess)
-             })
-     }
+@@ -790,19 +943,64 @@ impl GuestMemory {
+     /// # }
+     /// ```
+     pub fn get_slice_at_addr(&self, addr: GuestAddress, len: usize) -> Result<VolatileSlice> {
+-        self.regions
+-            .iter()
+-            .find(|region| region.contains(addr))
+-            .ok_or(Error::InvalidGuestAddress(addr))
+-            .and_then(|region| {
+-                // The cast to a usize is safe here because we know that `region.contains(addr)` and
+-                // it's not possible for a memory region to be larger than what fits in a usize.
++        let region = self.find_memory_region(addr)?;
++        Self::writable_region(region, addr)?;
++        region
++            .mapping
++            .get_slice(addr.offset_from(region.start()) as usize, len)
++            .map_err(Error::VolatileMemoryAccess)
++    }
 +
 +    /// Returns volatile slices covering `len` bytes starting at `addr`.
 +    ///
@@ -1596,17 +1654,21 @@ index f584dd583..3377950cf 100644
 +
 +        while remaining != 0 {
 +            let region = self
-+                .regions
++                .active_regions()
 +                .iter()
 +                .find(|region| region.contains(current))
 +                .ok_or(Error::InvalidGuestAddress(current))?;
++            Self::writable_region(region, current)?;
 +            let offset = usize::try_from(current.offset_from(region.start()))
 +                .map_err(|_| Error::InvalidGuestAddress(current))?;
 +            // `region.contains(current)` guarantees that `offset` is within the mapping.
 +            let size = remaining.min(region.mapping.size() - offset);
 +            slices.push(
-+                region
-+                    .mapping
+                 region
+                     .mapping
+-                    .get_slice(addr.offset_from(region.start()) as usize, len)
+-                    .map_err(Error::VolatileMemoryAccess)
+-            })
 +                    .get_slice(offset, size)
 +                    .map_err(Error::VolatileMemoryAccess)?,
 +            );
@@ -1619,12 +1681,24 @@ index f584dd583..3377950cf 100644
 +        }
 +
 +        Ok(slices)
-+    }
+     }
 +
      /// Convert a GuestAddress into a pointer in the address space of this
      /// process. This should only be necessary for giving addresses to the
      /// kernel, as with vhost ioctls. Normal reads/writes to guest memory should
-@@ -878,8 +1042,8 @@ impl GuestMemory {
+@@ -864,7 +1062,10 @@ impl GuestMemory {
+         }
+ 
+         // Assume no overlap among regions
+-        let (mapping, offset, _) = self.find_region(guest_addr)?;
++        let region = self.find_memory_region(guest_addr)?;
++        Self::writable_region(region, guest_addr)?;
++        let mapping = &region.mapping;
++        let offset = guest_addr.offset_from(region.start()) as usize;
+ 
+         if mapping.size().checked_sub(offset).is_none_or(|v| v < size) {
+             return Err(Error::InvalidGuestAddress(guest_addr));
+@@ -878,22 +1079,30 @@ impl GuestMemory {
          )
      }
  
@@ -1635,7 +1709,8 @@ index f584dd583..3377950cf 100644
          &self,
          guest_addr: GuestAddress,
      ) -> Result<&(dyn AsRawDescriptor + Send + Sync)> {
-@@ -887,12 +1051,20 @@ impl GuestMemory {
+-        self.regions
++        self.active_regions()
              .iter()
              .find(|region| region.contains(guest_addr))
              .ok_or(Error::InvalidGuestAddress(guest_addr))
@@ -1651,15 +1726,26 @@ index f584dd583..3377950cf 100644
      /// Returns the region that contains the memory at `offset` from the base of guest memory.
 -    pub fn offset_region(&self, offset: u64) -> Result<&(dyn AsRawDescriptor + Send + Sync)> {
 -        self.shm_region(
+-            self.checked_offset(self.regions[0].guest_base, offset)
 +    pub fn backing_descriptor_at_offset(
 +        &self,
 +        offset: u64,
 +    ) -> Result<&(dyn AsRawDescriptor + Send + Sync)> {
 +        self.backing_descriptor(
-             self.checked_offset(self.regions[0].guest_base, offset)
++            self.checked_offset(self.active_regions()[0].guest_base, offset)
                  .ok_or(Error::InvalidOffset(offset))?,
          )
-@@ -916,7 +1088,7 @@ impl GuestMemory {
+     }
+@@ -908,7 +1117,7 @@ impl GuestMemory {
+     ///
+     /// If no target region is found, an error is returned.
+     pub fn find_region(&self, guest_addr: GuestAddress) -> Result<(&MemoryMapping, usize, u64)> {
+-        self.regions
++        self.active_regions()
+             .iter()
+             .find(|region| region.contains(guest_addr))
+             .ok_or(Error::InvalidGuestAddress(guest_addr))
+@@ -916,7 +1125,7 @@ impl GuestMemory {
                  (
                      &region.mapping,
                      guest_addr.offset_from(region.start()) as usize,
@@ -1668,7 +1754,12 @@ index f584dd583..3377950cf 100644
                  )
              })
      }
-@@ -956,11 +1128,14 @@ impl GuestMemory {
+@@ -952,15 +1161,18 @@ impl GuestMemory {
+         &self,
+         guest_addr: GuestAddress,
+     ) -> Result<(&(dyn AsRawDescriptor + Send + Sync), u64)> {
+-        self.regions
++        self.active_regions()
              .iter()
              .find(|region| region.contains(guest_addr))
              .ok_or(Error::InvalidGuestAddress(guest_addr))
@@ -1688,12 +1779,21 @@ index f584dd583..3377950cf 100644
              })
      }
  
-@@ -1039,6 +1214,12 @@ impl GuestMemory {
+@@ -983,7 +1195,7 @@ impl GuestMemory {
+             w: &mut impl Write,
+         ) -> anyhow::Result<Vec<MemoryRegionSnapshotMetadata>> {
+             let mut regions = Vec::new();
+-            for region in this.regions.iter() {
++            for region in this.active_regions().iter() {
+                 let data_ranges = region
+                     .find_data_ranges()
+                     .context("find_data_ranges failed")?;
+@@ -1039,6 +1251,12 @@ impl GuestMemory {
      /// `r` doesn't produce exactly as many bytes as needed.
      #[deny(unsafe_op_in_unsafe_fn)]
      pub unsafe fn restore<T: Read>(&self, metadata: AnySnapshot, r: &mut T) -> anyhow::Result<()> {
 +        anyhow::ensure!(
-+            self.regions
++            self.active_regions()
 +                .iter()
 +                .all(|region| !*region.sealed.lock().unwrap()),
 +            "cannot restore over sealed boot memory"
@@ -1701,7 +1801,25 @@ index f584dd583..3377950cf 100644
          let metadata: MemorySnapshotMetadata = AnySnapshot::from_any(metadata)?;
  
          let mut r: Box<dyn Read> = if metadata.compressed {
-@@ -1137,6 +1318,10 @@ unsafe impl BackingMemory for GuestMemory {
+@@ -1047,14 +1265,14 @@ impl GuestMemory {
+             Box::new(r)
+         };
+ 
+-        if self.regions.len() != metadata.regions.len() {
++        if self.active_regions().len() != metadata.regions.len() {
+             bail!(
+                 "snapshot expected {} memory regions but VM has {}",
+                 metadata.regions.len(),
+-                self.regions.len()
++                self.active_regions().len()
+             );
+         }
+-        for (region, metadata) in self.regions.iter().zip(metadata.regions.iter()) {
++        for (region, metadata) in self.active_regions().iter().zip(metadata.regions.iter()) {
+             let MemoryRegionSnapshotMetadata {
+                 guest_base,
+                 size,
+@@ -1137,6 +1355,10 @@ unsafe impl BackingMemory for GuestMemory {
  mod tests {
      use super::*;
  
@@ -1712,7 +1830,7 @@ index f584dd583..3377950cf 100644
      #[test]
      fn test_alignment() {
          let start_addr1 = GuestAddress(0x0);
-@@ -1146,6 +1331,14 @@ mod tests {
+@@ -1146,6 +1368,14 @@ mod tests {
          assert!(GuestMemory::new(&[(start_addr1, 0x10000), (start_addr2, 0x10000)]).is_ok());
      }
  
@@ -1727,7 +1845,7 @@ index f584dd583..3377950cf 100644
      #[test]
      fn two_regions() {
          let start_addr1 = GuestAddress(0x0);
-@@ -1160,6 +1353,330 @@ mod tests {
+@@ -1160,6 +1390,371 @@ mod tests {
          assert!(!gm.is_valid_range(GuestAddress(0x5000), 0x10000));
      }
  
@@ -1966,6 +2084,47 @@ index f584dd583..3377950cf 100644
 +
 +    #[cfg(target_os = "linux")]
 +    #[test]
++    fn deferred_seal_preserves_bytes_and_removes_old_shared_copy() {
++        let page = pagesize() as u64;
++        let middle = GuestAddress(page);
++        let last = GuestAddress(2 * page);
++        let mut mem = GuestMemory::new(&[(GuestAddress(0), 3 * page)]).unwrap();
++        mem.defer_boot_seal();
++        let device_mem = mem.clone();
++        let old_slice = mem.regions[0].mapping.get_slice(page as usize, 1).unwrap();
++        mem.write_all_at_addr(b"left", GuestAddress(0)).unwrap();
++        mem.write_all_at_addr(b"sealed", middle).unwrap();
++        mem.write_all_at_addr(b"right", last).unwrap();
++
++        assert!(mem.prepare_boot_seal(&[page + 1..2 * page]).is_err());
++        assert!(mem.prepare_boot_seal(&[2 * page..4 * page]).is_err());
++        assert!(device_mem.boot_seal_pending());
++        let ranges = [page..2 * page];
++        let (replacement, selected) = mem.prepare_boot_seal(&ranges).unwrap();
++        assert_eq!(selected, [1]);
++        replacement.seal_private_regions(&selected).unwrap();
++        mem.publish_boot_seal(replacement, &ranges).unwrap();
++
++        assert!(!device_mem.boot_seal_pending());
++        assert_eq!(device_mem.num_regions(), 3);
++        assert!(device_mem.backing_descriptor(middle).is_err());
++        assert!(device_mem.get_slice_at_addr(middle, 1).is_err());
++        assert!(device_mem.get_slice_at_addr(last, 1).is_ok());
++        assert!(device_mem.get_spanning_slices_at_addr(GuestAddress(page - 1), 2).is_err());
++        assert!(device_mem.write_all_at_addr(b"wrong", middle).is_err());
++
++        let mut preserved = [0; 6];
++        device_mem.read_exact_at_addr(&mut preserved, middle).unwrap();
++        assert_eq!(&preserved, b"sealed");
++        assert_eq!(device_mem.read_obj_from_addr::<u8>(GuestAddress(0)).unwrap(), b'l');
++        assert_eq!(device_mem.read_obj_from_addr::<u8>(last).unwrap(), b'r');
++        let mut old = [0xff];
++        old_slice.copy_to(&mut old);
++        assert_eq!(old, [0]);
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
 +    fn host_seal_preflights_all_indices_and_protects_only_selected_slots() {
 +        let page_size = pagesize() as u64;
 +        let first = GuestAddress(0);
@@ -2058,7 +2217,7 @@ index f584dd583..3377950cf 100644
      #[test]
      fn overlap_memory() {
          let start_addr1 = GuestAddress(0x0);
-@@ -1295,7 +1812,7 @@ mod tests {
+@@ -1295,7 +1890,7 @@ mod tests {
              .unwrap();
  
          for region in gm.regions() {
@@ -2067,7 +2226,7 @@ index f584dd583..3377950cf 100644
                  BackingObject::Shm(s) => s,
                  _ => {
                      panic!("backing object isn't SharedMemory");
-@@ -1303,7 +1820,7 @@ mod tests {
+@@ -1303,7 +1898,7 @@ mod tests {
              };
              let mmap = MemoryMappingBuilder::new(region.size)
                  .from_shared_memory(shm)
@@ -2076,7 +2235,7 @@ index f584dd583..3377950cf 100644
                  .build()
                  .unwrap();
  
-@@ -1441,4 +1958,31 @@ mod tests {
+@@ -1441,4 +2036,31 @@ mod tests {
              assert_eq!(gm2.read_obj_from_addr::<u64>(addr).unwrap(), value);
          }
      }
@@ -2121,7 +2280,7 @@ index 226ff9b0e..3d6a342af 100644
 +pub(crate) use platform::create_private_anonymous_mapping;
 +pub(crate) use platform::finalize_shm;
 diff --git a/vm_memory/src/guest_memory/sys/linux.rs b/vm_memory/src/guest_memory/sys/linux.rs
-index dd6e55d89..55c06b3f3 100644
+index dd6e55d89..06411e34b 100644
 --- a/vm_memory/src/guest_memory/sys/linux.rs
 +++ b/vm_memory/src/guest_memory/sys/linux.rs
 @@ -6,10 +6,14 @@ use base::linux::FileDataIterator;
@@ -2139,7 +2298,7 @@ index dd6e55d89..55c06b3f3 100644
  use crate::Error;
  use crate::FileBackedMappingParameters;
  use crate::GuestAddress;
-@@ -40,33 +44,159 @@ pub(crate) fn finalize_shm(shm: &mut SharedMemory) -> Result<()> {
+@@ -40,33 +44,282 @@ pub(crate) fn finalize_shm(shm: &mut SharedMemory) -> Result<()> {
      shm.add_seals(seals).map_err(Error::MemoryAddSealsFailed)
  }
  
@@ -2155,6 +2314,129 @@ index dd6e55d89..55c06b3f3 100644
 +}
 +
  impl GuestMemory {
++    pub fn defer_boot_seal(&mut self) {
++        self.late_seal = Some(Default::default());
++    }
++
++    /// Prepare the replacement KVM layout while the VM and its devices are stopped.
++    /// Only selected pages are copied. Shared segments alias the existing memory file.
++    pub fn prepare_boot_seal(
++        &self,
++        ranges: &[std::ops::Range<u64>],
++    ) -> anyhow::Result<(GuestMemory, Vec<usize>)> {
++        anyhow::ensure!(self.boot_seal_pending(), "boot RAM is not awaiting a seal");
++        let page = base::pagesize() as u64;
++        anyhow::ensure!(
++            !ranges.is_empty()
++                && ranges.iter().all(|r| r.start < r.end && r.start % page == 0 && r.end % page == 0)
++                && ranges.windows(2).all(|pair| pair[0].end <= pair[1].start),
++            "invalid seal ranges"
++        );
++        // Bound how much physical memory a report can allocate and copy.
++        anyhow::ensure!(
++            ranges.iter().try_fold(0u64, |total, r| total.checked_add(r.end - r.start))
++                .is_some_and(|bytes| bytes <= 64 * 1024 * 1024),
++            "reported boot RAM exceeds the 64 MiB seal limit"
++        );
++        let mut replacement = Vec::new();
++        let mut selected = Vec::new();
++        let mut remaining = ranges.iter().peekable();
++        for region in self.active_regions() {
++            let BackingObject::Shm(shm) = &region.backing else {
++                anyhow::bail!("deferred boot sealing requires shared RAM");
++            };
++            let start = region.start().0;
++            let end = region.end().0;
++            let shared = |lo, hi| {
++                let mut slice = MemoryRegion::new_from_shm(
++                    hi - lo,
++                    GuestAddress(lo),
++                    region.backing_offset + (lo - start),
++                    shm.clone(),
++                )?;
++                slice.options = region.options.clone();
++                Ok::<_, Error>(slice)
++            };
++            let mut pos = start;
++            while let Some(range) = remaining.next_if(|range| range.start < end) {
++                anyhow::ensure!(
++                    pos <= range.start && range.end <= end
++                        && region.options.purpose == crate::MemoryRegionPurpose::GuestMemoryRegion,
++                    "seal range crosses a RAM boundary or uses reserved memory"
++                );
++                if pos < range.start {
++                    replacement.push(shared(pos, range.start)?);
++                }
++                let size = usize::try_from(range.end - range.start)?;
++                let mapping = create_private_anonymous_mapping(size, 0)?;
++                // SAFETY: Both mappings own the indicated byte ranges. The caller
++                // has stopped vCPUs and device writes before we copy the contents.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(
++                        region.mapping.as_ptr().add(usize::try_from(range.start - start)?),
++                        mapping.as_ptr(),
++                        size,
++                    );
++                }
++                selected.push(replacement.len());
++                let mut options = region.options.clone();
++                options.ram_backing = crate::RamBacking::PrivateAnonymous;
++                replacement.push(MemoryRegion {
++                    mapping,
++                    guest_base: GuestAddress(range.start),
++                    backing: BackingObject::PrivateAnonymous,
++                    backing_offset: 0,
++                    options,
++                    sealed: Default::default(),
++                });
++                pos = range.end;
++            }
++            if pos < end {
++                replacement.push(shared(pos, end)?);
++            }
++        }
++        anyhow::ensure!(remaining.next().is_none(), "seal range is outside RAM");
++        let mut replacement = GuestMemory::from_regions(replacement)?;
++        replacement.use_punchhole_locked = self.use_punchhole_locked;
++        replacement.apply_dontfork_to_private_regions()?;
++        replacement.apply_anon_name_to_private_regions(c"crosvm_guest_private")?;
++        Ok((replacement, selected))
++    }
++
++    /// Remove the old copies before exposing the shared file to a device.
++    /// Keep the old mmap alive for outstanding references, but retire its write access.
++    pub fn publish_boot_seal(
++        &self,
++        replacement: GuestMemory,
++        ranges: &[std::ops::Range<u64>],
++    ) -> anyhow::Result<()> {
++        let seal = self
++            .late_seal
++            .as_ref()
++            .filter(|seal| seal.get().is_none())
++            .ok_or_else(|| anyhow::anyhow!("boot seal already published or disabled"))?;
++        for range in ranges {
++            self.remove_range(GuestAddress(range.start), range.end - range.start)?;
++        }
++        for region in self.active_regions() {
++            // SAFETY: The mapping is owned by this GuestMemory and stays alive.
++            let result = unsafe {
++                libc::mprotect(
++                    region.mapping.as_ptr().cast(),
++                    region.mapping.size(),
++                    libc::PROT_READ,
++                )
++            };
++            if result != 0 {
++                return Err(std::io::Error::last_os_error().into());
++            }
++            region.mapping.madvise_dontneed(0, region.mapping.size())?;
++        }
++        seal.set(replacement)
++            .map_err(|_| anyhow::anyhow!("boot seal already published"))?;
++        Ok(())
++    }
++
 +    /// Seal exactly the selected host mappings. The caller must first make
 +    /// every corresponding KVM slot read-only. There is no unseal operation.
 +    pub fn seal_private_regions(&self, indices: &[usize]) -> anyhow::Result<()> {
@@ -2165,7 +2447,7 @@ index dd6e55d89..55c06b3f3 100644
 +        );
 +        for &index in indices {
 +            anyhow::ensure!(
-+                self.regions.get(index).is_some_and(|region| matches!(
++                self.active_regions().get(index).is_some_and(|region| matches!(
 +                    region.backing,
 +                    BackingObject::PrivateAnonymous
 +                )),
@@ -2173,7 +2455,7 @@ index dd6e55d89..55c06b3f3 100644
 +            );
 +        }
 +        for &index in indices {
-+            let region = &self.regions[index];
++            let region = &self.active_regions()[index];
 +            let mut sealed = region.sealed.lock().unwrap();
 +            if *sealed {
 +                continue;
@@ -2213,7 +2495,7 @@ index dd6e55d89..55c06b3f3 100644
 +            let mut current = addr;
 +            while current < end {
 +                let region = self
-+                    .regions
++                    .active_regions()
 +                    .iter()
 +                    .find(|region| region.contains(current))
 +                    .ok_or(Error::InvalidGuestRange(addr, count))?;
@@ -2260,7 +2542,8 @@ index dd6e55d89..55c06b3f3 100644
 +        let mut current = addr;
 +        while current < end {
              let region = self
-                 .regions
+-                .regions
++                .active_regions()
                  .iter()
 -                .find(|region| region.contains_range(addr, count))
 +                .find(|region| region.contains(current))
@@ -2315,14 +2598,20 @@ index dd6e55d89..55c06b3f3 100644
      }
  
      /// Handles guest memory policy hints/advices.
-@@ -111,6 +241,27 @@ impl GuestMemory {
+@@ -106,11 +359,32 @@ impl GuestMemory {
+     }
+ 
+     pub fn use_dontfork(&self) -> anyhow::Result<()> {
+-        for region in self.regions.iter() {
++        for region in self.active_regions().iter() {
+             region.mapping.use_dontfork()?;
          }
          Ok(())
      }
 +
 +    /// Keeps descriptorless private RAM out of any accidentally-created child process.
 +    pub fn apply_dontfork_to_private_regions(&self) -> anyhow::Result<()> {
-+        for region in self.regions.iter() {
++        for region in self.active_regions().iter() {
 +            if matches!(&region.backing, BackingObject::PrivateAnonymous) {
 +                region.mapping.use_dontfork()?;
 +            }
@@ -2333,7 +2622,7 @@ index dd6e55d89..55c06b3f3 100644
 +    /// Names descriptorless private RAM so host accounting can attribute it as
 +    /// guest memory. Best-effort; see [`base::MappedRegion::set_anon_name`].
 +    pub fn apply_anon_name_to_private_regions(&self, name: &std::ffi::CStr) -> anyhow::Result<()> {
-+        for region in self.regions.iter() {
++        for region in self.active_regions().iter() {
 +            if matches!(&region.backing, BackingObject::PrivateAnonymous) {
 +                region.mapping.set_anon_name(name)?;
 +            }
@@ -2343,7 +2632,7 @@ index dd6e55d89..55c06b3f3 100644
  }
  
  impl FileBackedMappingParameters {
-@@ -133,22 +284,33 @@ impl MemoryRegion {
+@@ -133,22 +407,33 @@ impl MemoryRegion {
      /// For example, if there were three bytes and the second byte was a hole, the return would be
      /// `[1..2]` (in practice these are probably always at least page sized).
      pub(crate) fn find_data_ranges(&self) -> anyhow::Result<Vec<std::ops::Range<usize>>> {

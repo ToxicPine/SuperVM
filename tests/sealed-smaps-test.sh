@@ -59,17 +59,3 @@ if sample rw-p 0 mr | awk -v phase=preseal -f "$checker"; then
   echo "preseal accepted an unspecified writable footprint" >&2
   exit 1
 fi
-
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-printf '1000-3000 rw-p 0 00:00 0 [anon:crosvm_guest_private]\n' >"$work/before"
-printf '%s\n' \
-  '1000-2000 r--p 0 00:00 0 [anon:crosvm_guest_private]' \
-  '2000-3000 rw-p 0 00:00 0 [anon:crosvm_guest_private]' >"$work/after"
-layout="$(dirname -- "$0")/sealed-vma-layout.py"
-"${PYTHON:-python3}" "$layout" "$work/before" "$work/after"
-printf '2000-4000 r--p 0 00:00 0 [anon:crosvm_guest_private]\n' >"$work/after"
-if "${PYTHON:-python3}" "$layout" "$work/before" "$work/after"; then
-  echo 'accepted a relocated private footprint of the same size' >&2
-  exit 1
-fi

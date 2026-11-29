@@ -122,7 +122,7 @@ linux_latest.override {
       KVM_VFIO = lib.mkForce unset;
     }
     // lib.optionalAttrs isX86 {
-      # Keep linked addresses stable for the optional x86 KSM layout.
+      # The x86 direct ELF boot path uses linked physical addresses.
       RANDOMIZE_BASE = lib.mkForce no;
       # retbleed=stuff uses lazily generated core call thunks.
       MITIGATION_CALL_DEPTH_TRACKING = lib.mkForce no;

@@ -38,28 +38,27 @@ virtio-fs DAX aperture keeps its existing mapping protocol.
 
 The staged report is `u32 version = 1`, `u32 count`, and exactly `count`
 pairs of `u64 GPA, u64 length`, all little-endian. Counts are bounded to
-1–64. Seal-only reports can select up to 64 MiB in total. Ranges must
+1–64. A report can select up to 64 MiB in total. Ranges must
 be ordered, disjoint, nonempty and page-aligned. A seal
 range must fit within one ordinary RAM region. x86 delivers 32-bit words
 over port I/O. ARM64 uses an MMIO aperture advertised in the direct kernel
 command line as `supervm_seal_mmio=0x…`. Only the boot device's internal
 control channel can initiate sealing.
 
-## Optional x86_64 KSM
+## Optional KSM for trusted guests
 
-The separate `--private-ram-mergeable` mode uses preapproved kernel-text
-slots and the same read-only ordering before enabling KSM. The x86_64
-layout tool reads the kernel's build configuration and ELF symbols. It
-excludes runtime static-call trampoline pages. The ordinary boot bundle
-uses the kernel directly. Build a KSM-specific kernel with
-`lib.supervm.ksmKernelFor "x86_64-linux"`. On an x86_64 host with the KSM
-scanner running, `tests/native-ksm-transition.sh` checks the transition
-and sharing accounting for a participating VM.
+Use `--private-ram-mergeable` to trust the guest's seal report as the
+selection for KSM. The VMM uses the same direct-boot kernel and sealing
+transition. After the host and KVM have enforced read-only access and
+the old shared backing has been cleared, it applies `MADV_MERGEABLE`
+only to the sealed ranges. It then starts deferred devices and resumes
+the VM. A failed KSM setup terminates the VM.
 
 Read-only enforcement blocks writes and write-triggered KSM
 copy-on-write through protected paths. Page equality, timing and cache
-side channels remain possible. Native KSM convergence and ARM64 feature
-parity are separate release gates.
+side channels remain possible. Use seal-only mode for guests whose
+selection the operator does not trust. Actual merging requires the
+host scanner. Native ARM64 validation remains open.
 
 ## Kernel text policy
 
@@ -80,11 +79,15 @@ fixture=$(nix build --no-link --print-out-paths --impure --expr '
   (builtins.getFlake ("path:" + toString ./.)).lib.supervm.sealFixtureFor builtins.currentSystem')
 vmm=$(nix build --no-link --print-out-paths .#vmm)
 CROSVM="$vmm/bin/crosvm" bash tests/native-seal.sh "$fixture" ./seal-evidence
+# With the host KSM scanner already enabled:
+CROSVM="$vmm/bin/crosvm" bash tests/native-seal.sh --ksm "$fixture" ./ksm-evidence
 ```
 
 The runner checks that private mappings are absent before boot and that
-the guest confirms a read-only seal before userspace. ARM64 also checks
-the core text interval and the MMIO aperture against the DTB.
+the guest confirms a read-only seal before userspace. In KSM mode it
+boots two guests together and checks for merged bytes in each guest's
+sealed mappings. The ARM64 run also checks the core text interval and
+the MMIO aperture against the DTB.
 See [native x86 evidence](native-x86-validation.md).
 
 The configured Linux 7.1.5 seal hook compiled for both architectures on
