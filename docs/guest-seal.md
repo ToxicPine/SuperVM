@@ -327,3 +327,16 @@ against the Linux source selected by the pinned Nixpkgs input. It can
 run without a Linux builder and is also part of the native boot-bundle
 gate. Both patches applied in check mode to Linux 7.1.5; this does not
 compile either kernel or validate the hardware transition.
+
+To build the Image and its matching private map as a single development
+artifact on native ARM64 Linux:
+
+```sh
+fixture=$(nix build --no-link --print-out-paths --impure --expr '
+  (builtins.getFlake ("path:" + toString ./.)).lib.supervm.arm64SealFixture')
+```
+
+Use `"$fixture/kernel"` and `"$fixture/private-map.json"` together with
+`--fdt-position end` and `nokaslr`. The artifact deliberately stays out
+of release outputs. Derivation evaluation and the map generator's
+synthetic tests passed; the artifact still needs a native build and boot.

@@ -128,6 +128,20 @@
         # Explicit development entry point only; not a release package or app.
         supervm.arm64DevelopmentLauncher = supervmLauncherFor "aarch64-linux";
 
+        supervm.arm64DevelopmentKernel =
+          import ./super/arm64-boot-kernel.nix {
+            inherit (nixpkgs.legacyPackages.aarch64-linux) lib linux_latest;
+          };
+
+        # Seal-only hardware fixture; not part of the default ARM64 boot bundle.
+        supervm.arm64SealFixture =
+          let
+            pkgs = nixpkgs.legacyPackages.aarch64-linux;
+          in
+          pkgs.callPackage ./super/kernel-image-ranges/arm64-fixture.nix {
+            guestKernel = self.lib.supervm.arm64DevelopmentKernel;
+          };
+
         supervm.mkBootArtifacts =
           args:
           self.lib.supervm.mkRunner (
@@ -148,10 +162,7 @@
           guestKernelFor =
             system:
             if system == "aarch64-linux" then
-              let
-                pkgs = nixpkgs.legacyPackages.${system};
-              in
-              import ./super/arm64-boot-kernel.nix { inherit (pkgs) lib linux_latest; }
+              self.lib.supervm.arm64DevelopmentKernel
             else
               self.packages.${system}.guest-kernel;
           vmPackagesModule =
