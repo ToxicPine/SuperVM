@@ -62,6 +62,32 @@ export PATH_INFO_SERVICE_ADDR=${BLOB_STORE_ADDR}
 nix path-info --json --json-format 1 --recursive "${allowed}" "${hidden}" |
   "${snix}" store upload reference-graph -
 
+# A malformed or noncanonical root must fail admission, not fall back to
+# an unrestricted store or publish a socket.
+for root in "not-a-store-path" "${alias_path}"; do
+  rejected="${work}/rejected.sock"
+  if "${PYTHON:-python3}" - "${snix}" "${root}" "${rejected}" >"${work}/rejected.log" 2>&1 <<'PYTEST'
+import subprocess
+import sys
+
+result = subprocess.run(
+    [sys.argv[1], "nix-daemon", "-l", sys.argv[3], "--closure-root", sys.argv[2]],
+    timeout=8,
+)
+sys.exit(result.returncode)
+PYTEST
+  then
+    echo "listener accepted invalid closure root ${root}" >&2
+    exit 1
+  fi
+  [[ ! -S ${rejected} ]]
+  if [[ ${root} == "${alias_path}" ]]; then
+    grep -q 'missing closure path' "${work}/rejected.log"
+  else
+    grep -q 'InvalidInput' "${work}/rejected.log"
+  fi
+done
+
 printf '%032d' 1 >"${work}/token"
 printf '%032d' 2 >"${work}/wrong-token"
 printf '%031d' 1 >"${work}/short-token"
