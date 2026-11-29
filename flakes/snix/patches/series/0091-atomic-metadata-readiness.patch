@@ -1,0 +1,77 @@
+From ba8a5d494ed8159338c5bffde91e37cf1c3c3479 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 00:43:29 +0000
+Subject: [PATCH] nix-daemon: atomically publish metadata endpoint readiness
+
+---
+ snix/cli/nix-daemon/src/main.rs           |  8 ++----
+ snix/cli/nix-daemon/src/metadata_ready.rs | 34 +++++++++++++++++++++++
+ 2 files changed, 36 insertions(+), 6 deletions(-)
+ create mode 100644 snix/cli/nix-daemon/src/metadata_ready.rs
+
+diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
+index f50b9e475..d6bbf1338 100644
+--- a/snix/cli/nix-daemon/src/main.rs
++++ b/snix/cli/nix-daemon/src/main.rs
+@@ -1,3 +1,4 @@
++mod metadata_ready;
+ mod control_frame;
+ mod control_hello;
+ #[cfg(test)]
+@@ -237,12 +238,7 @@ async fn serve<IO: NixDaemonIO + Send + 'static>(
+         let port = vsock_port(&listener.local_addr()?).ok_or_else(|| {
+             io::Error::new(io::ErrorKind::InvalidInput, "readiness requires vsock")
+         })?;
+-        let mut file = tokio::fs::OpenOptions::new()
+-            .write(true)
+-            .create_new(true)
+-            .open(path)
+-            .await?;
+-        tokio::io::AsyncWriteExt::write_all(&mut file, format!("{port}\n").as_bytes()).await?;
++        metadata_ready::publish(&path, port)?;
+     }
+     // The listener owns client tasks, including authorized sessions. Dropping
+     // serve() on shutdown aborts them rather than detaching their store context.
+diff --git a/snix/cli/nix-daemon/src/metadata_ready.rs b/snix/cli/nix-daemon/src/metadata_ready.rs
+new file mode 100644
+index 000000000..131d92470
+--- /dev/null
++++ b/snix/cli/nix-daemon/src/metadata_ready.rs
+@@ -0,0 +1,34 @@
++//! Publish complete readiness in a private per-session directory.
++use std::{fs, io, io::Write, path::Path};
++
++pub(crate) fn publish(path: &Path, port: u32) -> io::Result<()> {
++    let mut staging_name = path.as_os_str().to_owned();
++    staging_name.push(".staging");
++    let staging = Path::new(&staging_name);
++    let mut file = fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(staging)?;
++    // The link is atomic and cannot replace an earlier session's marker.
++    let published = writeln!(file, "{port}").and_then(|()| fs::hard_link(staging, path));
++    drop(file);
++    let _ = fs::remove_file(staging);
++    published
++}
++
++#[test]
++fn publishes_complete_port_without_replacing_existing_markers() {
++    let directory =
++        std::env::temp_dir().join(format!("snix-metadata-ready-{}", std::process::id()));
++    fs::create_dir(&directory).unwrap();
++    let path = directory.join("ready");
++    publish(&path, 2048).unwrap();
++    assert_eq!(fs::read_to_string(&path).unwrap(), "2048\n");
++    assert_eq!(
++        publish(&path, 8192).unwrap_err().kind(),
++        io::ErrorKind::AlreadyExists
++    );
++    assert_eq!(fs::read_to_string(&path).unwrap(), "2048\n");
++    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
++    fs::remove_dir_all(directory).unwrap();
++}
+-- 
+2.54.0
+
