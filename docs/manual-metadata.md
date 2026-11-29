@@ -110,3 +110,19 @@ Before running the recipe on Linux, run `bash tests/native-boot-bundle.sh`
 to build the no-DAX bundle and check its realized kernel, range manifest,
 initrd, state-volume requirements, and kernel command line. This gate takes
 no KVM access and does not exercise actual device attachment or sealing.
+
+
+## DAX and ARM64 development
+
+The same `vmm` and `snix` packages are available on both Linux architectures.
+For an ARM64 guest use its kernel `Image`, omit `--private-ram-map` and
+`--private-ram-seal`, and use a matching ARM64 state volume. The separate
+ARM64 seal fixture is not this guest profile.
+
+For `dax=inode` or explicit `dax=always`, use the matching guest bundle,
+provide a private DAX cache root with `--dax-backing-dir`, and configure the
+worker's `--dax-window-size`. For `always`, also pass `--dax-allow-unmarked`.
+Pass `--require-fs-shmem "$work/fs.sock"` to crosvm so boot refuses an
+incompatible backend instead of silently proceeding without a window.
+Use a 4 KiB-page host for this profile. The `never` profile omits the DAX
+cache and the SHMEM requirement. Native ARM64 DAX validation is outstanding.

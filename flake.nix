@@ -3,158 +3,97 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    snix.url = "path:./snix";
-    snix.inputs.nixpkgs.follows = "nixpkgs";
 
+    crosvm-src = {
+      url = "git+https://chromium.googlesource.com/crosvm/crosvm?ref=main&rev=4cfcb4055c6227cfbe57d7002858de58524ba02f&submodules=1";
+      flake = false;
+    };
+    snix-src = {
+      url = "git+https://git.snix.dev/snix/snix.git?rev=1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92";
+      flake = false;
+    };
     microvm-super.url = "github:ToxicPine/microvm.nix/supervm";
     microvm-super.inputs.nixpkgs.follows = "nixpkgs";
-
-    crosvm-super.url = "path:./vmm";
-    crosvm-super.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      snix,
+      crosvm-src,
+      snix-src,
       microvm-super,
-      crosvm-super,
     }:
     let
-      systems = [
+      inherit (nixpkgs) lib;
+      linuxSystems = [
         "x86_64-linux"
+        "aarch64-linux"
       ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
-
-      defaultGuestConfigurationFor =
-        system:
-        import ./nixos/default-guest.nix {
-          inherit nixpkgs system;
+      forLinux = lib.genAttrs linuxSystems;
+      snixBuild = import ./snix/package.nix { inherit nixpkgs snix-src; };
+      components = forLinux (system: {
+        vmm = import ./vmm/package.nix {
+          pkgs = nixpkgs.legacyPackages.${system};
+          inherit crosvm-src;
         };
+        snix = snixBuild.packageFor system;
+      });
 
-      vmPackagesOverlay = _final: prev: {
-        crosvm = crosvm-super.packages.${prev.stdenv.hostPlatform.system}.crosvm-super;
-      };
-
-      templateModules = import ./nixos/template.nix {
-        overlayStoreModule = self.nixosModules.overlayStore;
+      nixos = import ./nixos {
+        inherit nixpkgs;
         microvm = microvm-super;
+        snixPackageFor = system: components.${system}.snix;
       };
 
-
+      commands = {
+        vmm = "crosvm";
+        snix = "snix";
+      };
     in
     {
-      packages = forAllSystems (
+      packages = forLinux (
         system:
-        let
-          pkgs = nixpkgs.legacyPackages.${system};
-          guestKernel = import ./nixos/guest-kernel.nix {
-            inherit (pkgs) lib linux_latest;
-          };
-        in
-        {
-          inherit (snix.packages.${system}) snix;
-
-          guest-boot-artifacts = self.lib.supervm.mkBootArtifacts { inherit system; };
-          guest-boot-artifacts-no-dax = self.lib.supervm.mkBootArtifacts {
+        components.${system}
+        // {
+          guest-boot-artifacts = nixos.lib.mkBootArtifacts { inherit system; };
+          guest-boot-artifacts-no-dax = nixos.lib.mkBootArtifacts {
             inherit system;
             daxMode = "never";
           };
-
-
-
-          # Imported rather than callPackage'd: callPackage would replace the
-          # kernel's own `.override` with its own, and NixOS overrides kernels
-          # with `features` while evaluating `microvm.kernel`.
-          guest-kernel = guestKernel;
-
-          inherit (crosvm-super.packages.${system}) crosvm-super;
-
-          guest-kernel-image-ranges = pkgs.callPackage ./nixos/kernel-image-ranges {
-            inherit guestKernel;
-          };
         }
       );
 
-      # The SuperVM-specific guest wiring: the overlay store's lower layer
-      # served by Snix, and the transport carrying its metadata. This is policy
-      # that deliberately does not belong in microvm.nix, whose equivalent
-      # options stay generic.
-      nixosModules.host =
-        { lib, pkgs, ... }:
-        {
-          imports = [ ./nixos/host.nix ];
-          services.supervm.snixPackage = lib.mkDefault snix.packages.${pkgs.stdenv.hostPlatform.system}.snix;
-        };
-      nixosModules.overlayStore = ./nixos/overlay-store.nix;
-
-      overlays.default = vmPackagesOverlay;
-
-      apps = forAllSystems (system: {
-        vmm = {
+      apps = forLinux (
+        system:
+        lib.mapAttrs (name: binary: {
           type = "app";
-          program = "${self.packages.${system}.crosvm-super}/bin/crosvm";
-          meta.description = "Run the crosvm-based VMM directly";
-        };
-        snix = {
-          type = "app";
-          program = "${self.packages.${system}.snix}/bin/snix";
-          meta.description = "Run the Snix storage and guest-serving CLI directly";
+          program = "${components.${system}.${name}}/bin/${binary}";
+        }) commands
+      );
+
+      checks = lib.genAttrs (linuxSystems ++ [ "aarch64-darwin" ]) (
+        system:
+        (components.${system} or { })
+        // {
+          snix-castore-fs =
+            (snixBuild.checksFor (snixBuild.depotFor system) nixpkgs.legacyPackages.${system}).castore-fs;
+        }
+      );
+
+      devShells = forLinux (system: {
+        default = nixpkgs.legacyPackages.${system}.mkShell {
+          packages = builtins.attrValues components.${system};
         };
       });
 
-      lib = {
-        supervm.arm64DevelopmentKernel =
-          import ./nixos/arm64-boot-kernel.nix {
-            inherit (nixpkgs.legacyPackages.aarch64-linux) lib linux_latest;
-          };
-
-        supervm.x86SealFixtureInitrd =
-          nixpkgs.legacyPackages.x86_64-linux.callPackage ./nixos/kernel-image-ranges/fixture-initrd.nix { };
-
-        # Seal-only hardware fixture; not part of the default ARM64 boot bundle.
-        supervm.arm64SealFixture =
-          let
-            pkgs = nixpkgs.legacyPackages.aarch64-linux;
-          in
-          pkgs.callPackage ./nixos/kernel-image-ranges/arm64-fixture.nix {
-            guestKernel = self.lib.supervm.arm64DevelopmentKernel;
-          };
-
-        supervm.mkBootArtifacts = import ./nixos/mk-boot-artifacts.nix {
-          inherit (nixpkgs) lib;
-          inherit
-            templateModules
-            defaultGuestConfigurationFor
-            ;
-          guestKernelFor =
-            system:
-            if system == "aarch64-linux" then
-              self.lib.supervm.arm64DevelopmentKernel
-            else
-              self.packages.${system}.guest-kernel;
-          vmPackagesModule =
-            { lib, ... }:
-            {
-              nixpkgs.overlays = lib.mkAfter [ vmPackagesOverlay ];
-            };
-        };
+      nixosModules = nixos.modules;
+      overlays.default = _final: prev: {
+        crosvm = self.packages.${prev.stdenv.hostPlatform.system}.vmm;
+        inherit (self.packages.${prev.stdenv.hostPlatform.system}) snix;
       };
-
-      devShells = forAllSystems (
-        system:
-        let
-          pkgs = nixpkgs.legacyPackages.${system};
-        in
-        {
-          default = pkgs.mkShell {
-            packages = [
-              snix.packages.${system}.snix
-              self.packages.${system}.crosvm-super
-            ];
-          };
-        }
-      );
+      lib.supervm = nixos.lib // {
+        inherit snixBuild;
+      };
     };
 }

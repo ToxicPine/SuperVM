@@ -400,7 +400,7 @@ Run the fixture suite from the repository root on Apple Silicon:
 
 ```sh
 nix build --no-link --impure --expr \
-  '((builtins.getFlake ("path:" + toString ./snix)).lib.depotFor "aarch64-darwin").snix.cli.nix-daemon'
+  '((builtins.getFlake ("path:" + toString ./.)).lib.supervm.snixBuild.depotFor "aarch64-darwin").snix.cli.nix-daemon'
 ```
 
 The fixture does not launch real guest endpoints and is not built into the

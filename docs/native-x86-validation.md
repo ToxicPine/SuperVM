@@ -36,7 +36,7 @@ bundle=$(nix build --no-link --print-out-paths .#guest-boot-artifacts-no-dax)
 ranges=$(dirname "$(readlink -f "$bundle/ranges.json")")
 initrd=$(nix build --no-link --print-out-paths --impure --expr '
   (builtins.getFlake ("path:" + toString ./.)).lib.supervm.x86SealFixtureInitrd')
-vmm=$(nix build --no-link --print-out-paths path:./vmm#crosvm-super)
+vmm=$(nix build --no-link --print-out-paths .#vmm)
 CROSVM="$vmm/bin/crosvm" bash tests/native-x86-seal.sh "$ranges" "$initrd" ./x86-seal-evidence
 ```
 

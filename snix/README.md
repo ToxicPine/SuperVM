@@ -1,6 +1,6 @@
 # Snix virtio-fs DAX
 
-This flake packages a pinned Snix with virtio-fs DAX support. It is intended to
+The root flake packages a pinned Snix with virtio-fs DAX support. It is intended to
 share only selected Nix store files across VMs: marked files are materialized
 by content digest and mapped from one host cache, while unmarked files continue
 through ordinary reads.
@@ -12,8 +12,7 @@ Snix revision
 
 ## Behavior
 
-- `--dax-backing-dir DIR` gives `snix store virtiofs` and
-  `snix castore virtiofs` a host-file cache for DAX mappings.
+- `--dax-backing-dir DIR` gives `snix store virtiofs` a host-file cache for DAX mappings.
 - Identical blobs use the same cached file, so VMs map the same page-cache
   pages rather than maintaining per-VM copies.
 - Store paths can declare DAX eligibility and extended attributes in
@@ -41,41 +40,19 @@ The flake exposes one Snix composition: FUSE inode eviction, crosvm's
 metadata index. There are no non-index or alternate-transport package variants.
 
 ```sh
-nix build ./snix#snix
+nix build .#snix
 ```
 
-The flake exposes build candidates for `x86_64-linux` and `aarch64-linux`. It also exposes the Snix
-libraries and `lib.depotFor` for consumers that need the full patched depot.
+Run from the repository root on either Linux architecture. Both use the
+same [recipe](package.nix), lockfile, and patch stack. The root flake's
+`overlays.default` also supplies it as `pkgs.snix`.
 
 ## Checks
 
-Run `nix flake check path:./snix` on the target host, or build a
-specific check with `nix build --no-link path:./snix#checks.<system>.castore-fs`.
-The castore filesystem check includes the pinned CA bundle for HTTPS channel
-tests. On Linux it enables `virtiofs` and uses the same FUSE and vhost ABI
-patches as the CLI; on Apple Silicon it exercises the portable filesystem
-and DAX cache logic only. This check does not boot a VM or test mapping a DAX
-window over vhost-user.
-
-## Overlay use
-
-```nix
-{
-  inputs.snix-super.url = "path:./snix";
-
-  outputs = { nixpkgs, snix-super, ... }: {
-    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
-      modules = [
-        {
-          nixpkgs.overlays = [ snix-super.overlays.default ];
-        }
-      ];
-    };
-  };
-}
-```
-
-The overlay replaces `pkgs.snix` with the default package.
+Use `nix build --no-link .#checks.<system>.snix-castore-fs`. On Linux this
+check enables virtio-fs and uses the package's FUSE and vhost ABI patches.
+On Apple Silicon Darwin it only exercises portable filesystem and DAX cache
+logic. Neither runs a VM or validates guest DAX mappings.
 
 ## Running
 
@@ -101,8 +78,8 @@ virtio-fs command requires at least one closure root and cannot expose the
 whole store by omission.
 
 `SNIX_METADATA_INDEX` supplies the same value without repeating the flag for
-each daemon. SuperVM sets it automatically and keeps the generated index on its
-runtime tmpfs.
+each daemon. Publish a fresh immutable index rather than modifying a file used
+by a running worker.
 
 `--tag` advertises the virtio-fs tag
 that crosvm should mount.
@@ -130,15 +107,16 @@ See [patches/README.md](patches/README.md) for patch ordering, transport details
 the metadata design, and the patch-development workflow.
 
 To inspect a Linux package derivation without a Linux builder, use the
-evaluation-only source-system override from this directory:
+evaluation-only source-system override from the repository root:
 
 ```sh
 nix eval --raw --impure --expr '
   let
     f = builtins.getFlake ("path:" + toString ./.);
     target = "x86_64-linux";
-    depot = f.lib.depotForSourceSystem builtins.currentSystem target;
-  in (f.lib.snixCliFor depot f.inputs.nixpkgs.legacyPackages.${target}).drvPath'
+    build = f.lib.supervm.snixBuild;
+    depot = build.depotForSourceSystem builtins.currentSystem target;
+  in (build.cliFor depot f.inputs.nixpkgs.legacyPackages.${target}).drvPath'
 ```
 
 This applies the patches on the evaluation host. The resulting package

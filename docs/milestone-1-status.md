@@ -67,7 +67,7 @@ a window in `never` mode.
 
 ```sh
 nix eval path:.#packages.x86_64-linux.snix.drvPath
-nix eval path:./vmm#packages.aarch64-linux.crosvm-super.drvPath
+nix eval path:./vmm#packages.aarch64-linux.vmm.drvPath
 bash -n super/cli/launch.sh
 git diff --check HEAD
 ```

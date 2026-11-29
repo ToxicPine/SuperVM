@@ -5,8 +5,10 @@ a crosvm-based VMM and a Snix tool/daemon.
 
 > [!WARNING]
 > Experimental. Production endpoint registration and native KVM release
-> gates are not complete. The ARM64 boot profile is an opt-in development
-> path without sealing or DAX; a separate ARM64 seal fixture is available.
+> gates are not complete. Both Linux architectures expose the same VMM and
+> Snix packages, including DAX-capable guest profiles. ARM64 native boot and
+> DAX remain unvalidated. ARM64 sealing is a separate fixture; the ordinary
+> ARM64 guest bundle does not claim kernel-text sealing.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -16,9 +18,10 @@ a crosvm-based VMM and a Snix tool/daemon.
 | [`tests/`](tests/) | Component, protocol, and native Linux/KVM validation |
 | [`docs/`](docs/) | Design, verification evidence, and migration |
 
-On x86_64 Linux with Nix flakes enabled:
+On x86_64 or ARM64 Linux with Nix flakes enabled:
 
 ```console
+nix build .#vmm .#snix
 nix run .#vmm -- --help
 nix run .#snix -- --help
 nix build .#guest-boot-artifacts-no-dax --out-link boot-artifacts
@@ -47,7 +50,7 @@ production boundary for mutually untrusted guests.
 
 ## Build and boot a guest
 
-On x86_64 Linux, build the default guest bundle with
+On either Linux architecture, build the default `dax=inode` guest bundle with
 `nix build .#guest-boot-artifacts --out-link boot-artifacts`. This builds
 boot inputs only; it does not prepare a state image or start any services.
 
@@ -56,7 +59,11 @@ boot inputs only; it does not prepare a state image or start any services.
 builds a guest bundle with `system`, `kernel`, `base-initrd`, `cmdline`, and a versioned
 `boot.json` descriptor. Drop `profile` for the default guest. On x86_64 the
 bundle includes `ranges.json` from the same derivation as the direct-boot
-kernel. ARM64 requires `system = "aarch64-linux"; daxMode = "never";`.
+kernel. Set `system = "aarch64-linux"` for ARM64 when using the library.
+Choose `daxMode = "never"` (or `.#guest-boot-artifacts-no-dax`) for ordinary
+reads, or `daxMode = "always"` to explicitly allow all eligible regular files.
+Both DAX profiles specify 4 KiB host and guest pages, and a 64 KiB guest
+allocation unit; these are configured requirements, not parity evidence.
 
 Pass the command line as one argument to crosvm: `-p "$(cat "$bundle/cmdline")"`.
 

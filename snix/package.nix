@@ -1,0 +1,100 @@
+{ nixpkgs, snix-src }:
+
+let
+  inherit (nixpkgs) lib;
+
+  patches = map (name: ./patches/series + "/${name}") (
+    builtins.filter (lib.hasSuffix ".patch") (builtins.attrNames (builtins.readDir ./patches/series))
+  );
+
+  patchedSource =
+    pkgs:
+    pkgs.applyPatches {
+      name = "snix-source-patched";
+      src = snix-src;
+      inherit patches;
+    };
+
+  # Applying textual source patches does not require a target-system
+  # builder. A separate source system allows inspecting Linux derivations
+  # from Darwin; production package outputs retain their native defaults.
+  depotForSourceSystem =
+    sourceSystem: system:
+    import (patchedSource nixpkgs.legacyPackages.${sourceSystem}) {
+      localSystem = system;
+    };
+
+  depotFor = system: depotForSourceSystem system system;
+
+  # fuse-backend-rs 0.14.0 already implements the FUSE 7.36 INIT_EXT
+  # layout and per-inode DAX bits, but advertises protocol 7.33. Apply the
+  # compatibility correction as a patch to that dependency rather than
+  # modifying Snix's crate override machinery.
+  fuseBackendRsAbiPatch = ./patches/fuse-backend-rs/0001-fix-linux-advertise-FUSE-protocol-7.36.patch;
+
+  withVirtioFsAbiPatches =
+    package:
+    package.override (old: {
+      crateOverrides =
+        old.crateOverrides
+        // (lib.mapAttrs
+          (
+            crate: patch: prev:
+            let
+              inherited = (old.crateOverrides.${crate} or (_: { })) prev;
+            in
+            inherited // { patches = (inherited.patches or [ ]) ++ [ patch ]; }
+          )
+          {
+            fuse-backend-rs = fuseBackendRsAbiPatch;
+            vhost = ./patches/vhost/0001-vhost_user-fix-SHMEM-protocol-feature-bit-to-22.patch;
+          }
+        );
+    });
+
+  checksFor =
+    depot: pkgs:
+    let
+      linux = pkgs.stdenv.hostPlatform.isLinux;
+      castoreFs = depot.snix.crates.workspaceMembers.snix-castore.build.override {
+        runTests = true;
+        features = [
+          "fs"
+          "mocks"
+        ]
+        ++ lib.optional linux "virtiofs";
+        testPreRun = ''
+          export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+        '';
+      };
+    in
+    {
+      castore-fs = if linux then withVirtioFsAbiPatches castoreFs else castoreFs;
+    };
+
+  cliFor =
+    depot: pkgs:
+    let
+      linux = pkgs.stdenv.hostPlatform.isLinux;
+      direct = depot.snix.crates.workspaceMembers.snix-cli-store.build.override (old: {
+        runTests = true;
+        features = old.features ++ [ "supervm" ] ++ lib.optional linux "virtiofs";
+      });
+      built = if linux then withVirtioFsAbiPatches direct else direct;
+    in
+    pkgs.runCommand "supervm-snix" { } ''
+      install -Dm755 ${built}/bin/snix "$out/bin/snix"
+    '';
+in
+{
+  packageFor = system: cliFor (depotFor system) nixpkgs.legacyPackages.${system};
+
+  # These operate on the same patched source and dependency ABI as the CLI.
+  inherit
+    checksFor
+    cliFor
+    depotFor
+    depotForSourceSystem
+    patches
+    ;
+}

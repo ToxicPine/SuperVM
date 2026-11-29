@@ -4,9 +4,6 @@ cd -- "$(dirname -- "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-nix eval --impure --json --expr '
-  let f = builtins.getFlake ("path:" + toString ./.);
-  in assert !(f.packages ? aarch64-linux); true' | grep -Fxq true
 
 artifacts() {
   SYSTEM=$1 MODE=${2:-never} nix eval --impure --raw --expr '
@@ -35,9 +32,7 @@ ranges=$(awk '/\/ranges.json / { print $3 }' "$work/boot-x86")
 ! grep -Fq '"$out/ranges.json"' "$work/boot-arm"
 
 for mode in inode always; do
-  if artifacts aarch64-linux "$mode" >"$work/rejection" 2>&1; then
-    echo "ARM64 unexpectedly accepted DAX policy $mode" >&2
-    exit 1
-  fi
-  grep -Fq 'ARM64 development boot requires explicit' "$work/rejection"
+  artifacts aarch64-linux "$mode" >"$work/boot-arm-$mode"
+  grep -Fq '"$out/boot.json"' "$work/boot-arm-$mode"
+  ! grep -Fq '"$out/ranges.json"' "$work/boot-arm-$mode"
 done

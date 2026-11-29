@@ -36,11 +36,22 @@ nix eval --impure --expr '
     assert state.initialSizeMiB == 4096 && state.fsType == "ext4";
     assert !state.readOnly && !(state ? image);
     assert builtins.attrNames apps == [ "snix" "vmm" ];
-    assert !(pkgs ? supervm);
-    assert apps.vmm.type == "app";
-    assert apps.snix.type == "app";
-    assert apps.vmm.program == "${pkgs.crosvm-super}/bin/crosvm";
-    assert builtins.currentSystem != "x86_64-linux" || apps.snix.program == "${pkgs.snix}/bin/snix";
-    assert !(f.apps ? aarch64-linux);
+    assert builtins.attrNames pkgs == [ "guest-boot-artifacts" "guest-boot-artifacts-no-dax" "snix" "vmm" ];
+    assert builtins.attrNames f.checks.aarch64-linux == [ "snix" "snix-castore-fs" "vmm" ];
+    assert builtins.all (system:
+      let
+        packages = f.packages.${system};
+        apps = f.apps.${system};
+      in builtins.attrNames apps == [ "snix" "vmm" ] &&
+        builtins.attrNames packages == builtins.attrNames pkgs &&
+        apps.vmm.type == "app" && apps.vmm.program == "${packages.vmm}/bin/crosvm" &&
+        apps.snix.type == "app" &&
+        (builtins.currentSystem != system || apps.snix.program == "${packages.snix}/bin/snix")
+    ) [ "x86_64-linux" "aarch64-linux" ];
+    assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.daxMode == "inode";
+    assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.daxAllocationBytes == 65536;
+    assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.requiredHostPageBytes == 4096;
+    assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.sealing == "none";
+    assert pkgs.vmm.version == f.packages.aarch64-linux.vmm.version;
     true
 '

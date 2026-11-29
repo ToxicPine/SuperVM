@@ -9,22 +9,10 @@ if [[ $(uname -s) != Linux ]]; then
 fi
 bash tests/guest-kernel-patches.sh
 case $(uname -m) in
-  x86_64)
-    system=x86_64-linux
-    bundle=$(nix build --no-link --print-out-paths .#guest-boot-artifacts-no-dax)
-    ;;
-  aarch64)
-    system=aarch64-linux
-    # Explicit development entry point: not exported as a release package.
-    bundle=$(nix build --no-link --print-out-paths --impure --expr '
-      let f = builtins.getFlake ("path:" + toString ./.);
-      in f.lib.supervm.mkBootArtifacts {
-        system = "aarch64-linux";
-        daxMode = "never";
-      }')
-    ;;
+  x86_64|aarch64) system=$(uname -m)-linux ;;
   *) echo 'native-boot-bundle: unsupported architecture' >&2; exit 2 ;;
 esac
+bundle=$(nix build --no-link --print-out-paths .#guest-boot-artifacts-no-dax)
 python3 - "$bundle" "$system" <<'PY'
 import json
 from pathlib import Path

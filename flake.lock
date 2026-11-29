@@ -20,23 +20,6 @@
         "url": "https://chromium.googlesource.com/crosvm/crosvm"
       }
     },
-    "crosvm-super": {
-      "inputs": {
-        "crosvm-src": "crosvm-src",
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "path": "./vmm",
-        "type": "path"
-      },
-      "original": {
-        "path": "./vmm",
-        "type": "path"
-      },
-      "parent": []
-    },
     "microvm-super": {
       "inputs": {
         "nixpkgs": [
@@ -77,28 +60,11 @@
     },
     "root": {
       "inputs": {
-        "crosvm-super": "crosvm-super",
+        "crosvm-src": "crosvm-src",
         "microvm-super": "microvm-super",
         "nixpkgs": "nixpkgs",
-        "snix": "snix"
-      }
-    },
-    "snix": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ],
         "snix-src": "snix-src"
-      },
-      "locked": {
-        "path": "./snix",
-        "type": "path"
-      },
-      "original": {
-        "path": "./snix",
-        "type": "path"
-      },
-      "parent": []
+      }
     },
     "snix-src": {
       "flake": false,

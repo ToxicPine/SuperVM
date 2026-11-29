@@ -1,6 +1,6 @@
 # crosvm private RAM maps and boot memory sealing
 
-This flake packages a crosvm patch set intended to make KSM mergeability safe
+The root flake builds `.#vmm` for both x86_64 and ARM64 Linux from one crosvm patch set intended to make KSM mergeability safe
 and explicit for selected guest kernel text pages. It maps chosen
 guest-physical ranges as private anonymous memory, seals them read-only in both
 KVM and host mappings after a one-way guest-to-VMM boot handshake, and only
@@ -41,26 +41,11 @@ therefore submit a private text address; the backend cannot service it through
 the vhost-user memory table and completes the failed descriptor cleanly without
 affecting other VMs.
 
-## Overlay use
+## Build
 
-```nix
-{
-  inputs.crosvm-super.url = "path:./vmm";
-
-  outputs = { nixpkgs, crosvm-super, ... }: {
-    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
-      modules = [
-        {
-          nixpkgs.overlays = [ crosvm-super.overlays.default ];
-        }
-      ];
-    };
-  };
-}
-```
-
-The overlay replaces `pkgs.crosvm` and exposes the same derivation as
-`pkgs.crosvm-super`.
+Run `nix build .#vmm` from the repository root. The package installs
+`bin/crosvm`; `nix run .#vmm -- --help` runs it directly. The root flake's
+`overlays.default` also supplies it as `pkgs.crosvm`.
 
 ## Running
 
@@ -83,8 +68,9 @@ virtio-fs (`--shared-dir ...:type=fs`, which forks a base minijail even without
 sandboxing), huge pages, locked guest memory, GPU udmabuf, virtio-video,
 virtio-media, and non-filesystem vhost-user frontends. In-process devices and
 vhost-user filesystem frontends remain supported. Boot memory sealing currently
-requires a fresh x86-64 direct kernel boot; portable MMIO sealing for x86-64
-and ARM64 is planned in Milestone 4.
+with the packaged kernel-text manifest requires a fresh x86-64 direct
+kernel boot. ARM64 has a separate single-page MMIO seal fixture, not a
+general kernel-text sealing profile.
 
 Schema version 1 requires only a page size and absolute GPA ranges:
 
@@ -107,17 +93,10 @@ compatibility.
 
 ## Patch set
 
-1. `base: add private anonymous mappings`
-2. `vm_memory: support private anonymous regions`
-3. `vm_memory: span adjacent regions`
-4. `x86_64: coalesce adjacent E820 entries`
-5. `crosvm: add selective private RAM`
-6. `crosvm: name private guest RAM regions for host accounting`
-7. `crosvm: seal direct boot memory before enabling KSM`
-
-(The earlier built-in virtio-fs in-process patch was dropped in the `4cfcb4055`
-rebase because SuperVM exclusively uses vhost-user virtio-fs; Patch 5 now
-explicitly rejects built-in virtio-fs when `--private-ram-map` is set.)
+The numbered patches in [`patches/`](patches/) are applied in lexical
+order by [`package.nix`](package.nix) on both architectures. The earlier
+in-process virtio-fs patch was dropped in the rebase: the supported Snix
+path uses vhost-user virtio-fs instead.
 
 Patch 6 names each private range `crosvm_guest_private` with
 `PR_SET_VMA_ANON_NAME`, so it shows as `[anon:crosvm_guest_private]` in
