@@ -456,3 +456,12 @@ release CLI. The live control probe still allocates no leases and never
 returns `ready`. The next integration step is a supervisor for the real
 per-VM endpoints that retains storage leases and can prove worker teardown;
 only then can the probe's unconditional failure be replaced by admission.
+
+The standalone metadata command now uses the same two-stage endpoint prepared
+for registration. Binding owns the socket and can report its kernel-assigned
+vsock port, but has no store handle and cannot negotiate with queued peers.
+Activation consumes that socket and requires a `ReadOnlyDaemon` backed by a
+closure snapshot. On stop or listener failure, it closes admission and joins
+its connection tasks. This does not drain independent storage work or activate
+any production registration by itself. A Unix-socket test checks that staged
+peers receive no handshake and are disconnected if startup drops the socket.
