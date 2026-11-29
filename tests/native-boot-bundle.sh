@@ -7,6 +7,7 @@ if [[ $(uname -s) != Linux ]]; then
   echo 'native-boot-bundle: requires a native Linux build host' >&2
   exit 2
 fi
+bash tests/guest-kernel-patches.sh
 case $(uname -m) in
   x86_64)
     system=x86_64-linux

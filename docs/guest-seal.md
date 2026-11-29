@@ -321,3 +321,9 @@ The test snapshots the same process before and after resume. It requires
 the guest to confirm the exact provisioned GPA within two minutes and
 verifies that the single host VMA became read-only without KSM advice.
 It does not attempt guest writes or establish ARM64 KSM parity.
+
+`bash tests/guest-kernel-patches.sh` checks both guest seal patches
+against the Linux source selected by the pinned Nixpkgs input. It can
+run without a Linux builder and is also part of the native boot-bundle
+gate. Both patches applied in check mode to Linux 7.1.5; this does not
+compile either kernel or validate the hardware transition.
