@@ -337,3 +337,36 @@ with the identified backing inode fails, even a partial, private, or
 writable mapping. Keep the known backing file in place for the comparison.
 Use this for `dax=never` or after a confirmed DAX reclaim event; guest
 `munmap` by itself need not immediately reclaim the virtio-fs window.
+
+### Direct Snix executable (November 29, 2026)
+
+Patch 0093 links the store and Nix-daemon command implementations into the
+same `snix` executable on the existing Snix pin. Regenerating `Cargo.lock`
+and `Cargo.nix` added one workspace dependency and no third-party version
+changes. The SuperVM package no longer installs the upstream dispatcher or
+its libexec programs. This changes executable packaging, not the service
+model: independently invoked commands still own separate service instances.
+
+On `aarch64-darwin`, the package installed exactly one Mach-O executable.
+The store crate passed 15 tests and the separately tested Nix-daemon CLI
+crate passed 19. The packaged executable passed live host-control and scoped
+Nix-protocol tests, NAR and signature validation, deterministic offline
+index generation, DAX policy inspection, and offline cache pruning:
+
+```sh
+out=$(nix build --no-link --print-out-paths --impure --expr '
+  let f = builtins.getFlake ("path:" + toString ./flakes/snix);
+  in f.lib.snixCliFor (f.lib.depotFor "aarch64-darwin")
+    f.inputs.nixpkgs.legacyPackages.aarch64-darwin')
+export PATH="$out/bin:$PATH"
+python3 tests/control-probe.py "$out/bin/snix"
+bash tests/scoped-store.sh "$out/bin/snix"
+for test in upload-nar-verification upload-signature-policy offline-index \
+  dax-policy dax-cache-prune; do
+  bash "tests/$test.sh"
+done
+```
+
+No Linux virtio-fs/vsock or KVM behavior was exercised by these tests. See
+`tests/native-components.sh` for the Linux component gate. Host control is
+still probe-only; it does not start or lease live endpoints.

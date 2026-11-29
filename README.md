@@ -189,8 +189,11 @@ and private initrd steps.
 
 On x86_64 Linux, `nix run .#vmm -- --help` and
 `nix run .#snix -- --help` invoke the packaged crosvm and Snix binaries
-directly, without the prototype launcher. Snix can run independently of
-a VM; crosvm takes explicit boot inputs and device endpoints. These entry
+directly, without the prototype launcher. The Snix package installs one
+executable: `snix store` handles storage preparation and virtio-fs, and
+`snix nix-daemon` serves guest metadata. They are subcommands of the same
+binary, not wrapper-dispatched programs. Snix can run independently of a
+VM; crosvm takes explicit boot inputs and device endpoints. These entry
 points do not yet automate registration, state volume setup, or metadata
 credentials.
 

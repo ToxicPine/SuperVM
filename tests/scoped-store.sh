@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (($# != 2)); then
-  echo "usage: $0 PATH_TO_SNIX_STORE PATH_TO_SNIX_NIX_DAEMON" >&2
+if (($# != 1)); then
+  echo "usage: $0 PATH_TO_SNIX" >&2
   exit 2
 fi
 
-store_cli=$1
-metadata_cli=$2
+snix=$1
 test_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 umask 077
 work=$(mktemp -d /tmp/svm-store.XXXXXX)
@@ -48,7 +47,7 @@ hidden=$(nix store add-file "${work}/hidden")
 alias_path="${allowed%-allowed}-alias"
 mkdir "${work}/blobs" "${work}/chunks"
 
-"${store_cli}" daemon -l "${work}/store.sock" \
+"${snix}" store daemon -l "${work}/store.sock" \
   --blob-store-addr "objectstore+file:${work}/blobs" \
   --chunk-store-addr "objectstore+file:${work}/chunks" \
   --directory-service-addr "redb:${work}/dirs.redb" \
@@ -61,7 +60,7 @@ export CHUNK_STORE_ADDR=${BLOB_STORE_ADDR}
 export DIRECTORY_SERVICE_ADDR=${BLOB_STORE_ADDR}
 export PATH_INFO_SERVICE_ADDR=${BLOB_STORE_ADDR}
 nix path-info --json --json-format 1 --recursive "${allowed}" "${hidden}" |
-  "${store_cli}" upload reference-graph -
+  "${snix}" store upload reference-graph -
 
 printf '%032d' 1 >"${work}/token"
 printf '%032d' 2 >"${work}/wrong-token"
@@ -70,7 +69,7 @@ printf '%033d' 1 >"${work}/long-token"
 for invalid in short-token long-token; do
   # The daemon may not bind an endpoint with an invalid credential. Running
   # with an invalid socket parent also prevents a regression from hanging here.
-  if "${metadata_cli}" -l "${work}/missing/meta.sock" --closure-root "${allowed}" \
+  if "${snix}" nix-daemon -l "${work}/missing/meta.sock" --closure-root "${allowed}" \
     --metadata-token-file "${work}/${invalid}" >"${work}/${invalid}.log" 2>&1; then
     echo "listener accepted ${invalid}" >&2
     exit 1
@@ -78,7 +77,7 @@ for invalid in short-token long-token; do
   grep -q 'metadata token must be 32 bytes' "${work}/${invalid}.log"
 done
 
-RUST_LOG=error "${metadata_cli}" -l "${work}/meta.sock" --closure-root "${allowed}" \
+RUST_LOG=error "${snix}" nix-daemon -l "${work}/meta.sock" --closure-root "${allowed}" \
   --metadata-token-file "${work}/token" >"${work}/metadata.log" 2>&1 &
 metadata_pid=$!
 wait_for_socket "${work}/meta.sock" "${metadata_pid}"

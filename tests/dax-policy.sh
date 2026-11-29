@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-snix_store=${SNIX_STORE:-snix-store}
+snix_store=("${SNIX:-snix}" store)
+if [[ -n ${SNIX_STORE:-} ]]; then
+  snix_store=("$SNIX_STORE")
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 digest="blake3-$(printf '%043d' 0 | tr '0' A)="
 printf '{"version":1,"deny":["%s"]}\n' "$digest" >"$work/deny.json"
 
 explain() {
-  "$snix_store" dax-policy-explain "$digest" "$@"
+  "${snix_store[@]}" dax-policy-explain "$digest" "$@"
 }
 [[ $(explain) == 'eligible=false reason=Unmarked' ]]
 [[ $(explain --marked) == 'eligible=true reason=Declared' ]]

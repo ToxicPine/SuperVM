@@ -107,37 +107,28 @@
         };
 
       snixCliFor =
-        depot:
-        depot.snix.cli.default-cli.override (old: {
-          # Only these two command crates enable the virtiofs feature. Reuse
-          # upstream's CLI composition so additions there flow through without
-          # duplicating its package list here.
-          paths = map (
-            package:
-            if
-              builtins.elem package.crateName [
-                "snix-cli-castore"
-                "snix-cli-store"
-              ]
-            then
-              withVirtioFsAbiPatches package
-            else
-              package
-          ) old.paths;
-        });
+        depot: pkgs:
+        let
+          linux = pkgs.stdenv.hostPlatform.isLinux;
+          direct = depot.snix.crates.workspaceMembers.snix-cli-store.build.override (old: {
+            runTests = true;
+            features = old.features ++ [ "supervm" ] ++ lib.optional linux "virtiofs";
+          });
+          built = if linux then withVirtioFsAbiPatches direct else direct;
+        in
+        pkgs.runCommand "supervm-snix" { } ''
+          install -Dm755 ${built}/bin/snix "$out/bin/snix"
+        '';
     in
     {
       packages = forAllSystems (
         system:
         let
           depot = depotFor system;
-          snixCli = snixCliFor depot;
+          snixCli = snixCliFor depot nixpkgs.legacyPackages.${system};
         in
         lib.genAttrs libraries (name: depot.snix.${name})
         // {
-          # `virtiofs` is not a default feature of snix-cli-store; the combined
-          # CLI is what enables it on Linux, and hence what provides
-          # `snix store virtiofs`.
           default = snixCli;
           snix = snixCli;
         }

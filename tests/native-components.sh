@@ -23,16 +23,17 @@ store=$(nix build --no-link --print-out-paths "path:./flakes/snix#packages.$syst
 printf 'crosvm: %s\nSnix: %s\n' "$vmm" "$store"
 
 python3 tests/vmm-cid-reservation.py "$vmm/bin/crosvm"
-python3 tests/control-probe.py "$store/libexec/snix-nix-daemon" "$vmm/bin/crosvm"
-SNIX_STORE="$store/libexec/snix-store" bash tests/upload-nar-verification.sh
-SNIX_STORE="$store/libexec/snix-store" bash tests/upload-signature-policy.sh
-SNIX_STORE="$store/libexec/snix-store" bash tests/offline-index.sh
-SNIX_STORE="$store/libexec/snix-store" bash tests/dax-policy.sh
-
-
-PATH="$store/bin:$PATH" bash tests/dax-cache-prune.sh
+test "$(ls "$store/bin")" = snix
+export PATH="$store/bin:$PATH"
+python3 tests/control-probe.py "$store/bin/snix" "$vmm/bin/crosvm"
+bash tests/scoped-store.sh "$store/bin/snix"
+bash tests/upload-nar-verification.sh
+bash tests/upload-signature-policy.sh
+bash tests/offline-index.sh
+bash tests/dax-policy.sh
+bash tests/dax-cache-prune.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 printf 'SuperVM native component fixture\n' >"$work/content"
 root=$(nix --extra-experimental-features nix-command store add-path "$work/content")
-PATH="$store/bin:$PATH" bash tests/direct-sandbox-store.sh "$root"
+bash tests/direct-sandbox-store.sh "$root"

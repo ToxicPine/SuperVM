@@ -184,7 +184,7 @@ Darwin. The Unix-socket smoke test with a real Nix client verified that:
   path, to a same-digest path alias, or to uploads.
 
 ```sh
-bash tests/scoped-store.sh /path/to/snix-store /path/to/snix-nix-daemon
+bash tests/scoped-store.sh /path/to/bin/snix
 ```
 
 The test needs Nix and Python 3.8 or later (`PYTHON` can select the
@@ -251,14 +251,14 @@ fail at KVM/vsock setup, and registration leases and retry are not implemented.
 
 ### Live handshake probe
 
-The patched Snix Nix-daemon binary accepts
+The `snix nix-daemon` subcommand accepts
 `--control-probe-socket PATH --control-probe-uid UID` in place of running
 the Nix protocol daemon. Use a new path in an operator-controlled directory.
 The probe authenticates the Unix peer, negotiates v1, and replies
 `endpoint_failed` to every registration without allocating a CID lease
 or starting endpoints. It is not a VM-serving mode.
 
-Run `python3 tests/control-probe.py /path/to/bin/snix-nix-daemon` against
+Run `python3 tests/control-probe.py /path/to/bin/snix` against
 the built binary to check negotiation, registration denial, and wrong-UID
 disconnect over real Unix sockets. This passed on ARM64 macOS.
 

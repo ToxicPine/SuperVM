@@ -79,6 +79,14 @@ The overlay replaces `pkgs.snix` with the default package.
 
 ## Running
 
+The SuperVM package installs one native executable, `bin/snix`. `snix store`
+(ingestion, indexing, storage services, and Linux virtio-fs) and `snix nix-daemon`
+(the Nix protocol and host control probe) dispatch in-process without
+`SNIX_LIBEXEC_PATH` or an executable wrapper. Running two serving commands
+still starts two processes; this does not unify their service instances or make
+host control registration create endpoints. Unrelated upstream CLI commands
+are not included in this package.
+
 ```sh
 snix store virtiofs \
   --dax-backing-dir /var/cache/snix/dax \

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box check against the packaged Snix Nix daemon executable."""
+"""Black-box check against the packaged SuperVM Snix executable."""
 import json
 import os
 from pathlib import Path
@@ -24,7 +24,7 @@ def receive(stream):
 def exercise(binary, allowed_uid, authorized, crosvm=None, registry=None, expected="endpoint_failed"):
     with tempfile.TemporaryDirectory(prefix="svm-ctl-", dir="/tmp") as work:
         path = str(Path(work) / "control.sock")
-        args = [binary, "--control-probe-socket", path, "--control-probe-uid", str(allowed_uid)]
+        args = [binary, "nix-daemon", "--control-probe-socket", path, "--control-probe-uid", str(allowed_uid)]
         if registry is not None:
             config = Path(work) / "registry.json"
             config.write_text(json.dumps(registry))
@@ -79,6 +79,13 @@ def exercise(binary, allowed_uid, authorized, crosvm=None, registry=None, expect
 
 
 if __name__ == "__main__":
+    for args, expected in [
+        (["--help"], "nix-daemon"),
+        (["store", "--help"], "upload"),
+        (["store", "upload", "reference-graph", "--help"], "Usage:"),
+        (["nix-daemon", "--help"], "--control-probe-socket"),
+    ]:
+        assert expected in subprocess.check_output([sys.argv[1], *args], text=True, timeout=5)
     exercise(sys.argv[1], os.getuid(), authorized=True, crosvm=next(iter(sys.argv[2:]), None))
     exercise(sys.argv[1], os.getuid() ^ 1, authorized=False)
     uid = os.getuid()

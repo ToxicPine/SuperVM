@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Use the CLI crate's snix-store executable, or set SNIX_STORE explicitly.
+# Use the packaged Snix executable, or set SNIX_STORE for a crate-local build.
 set -euo pipefail
-snix_store=${SNIX_STORE:-snix-store}
+snix_store=("${SNIX:-snix}" store)
+if [[ -n ${SNIX_STORE:-} ]]; then
+  snix_store=("$SNIX_STORE")
+fi
 umask 077
 work=$(mktemp -d /tmp/supervm-upload-signatures.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
@@ -41,7 +44,7 @@ trusted_key=$(cat "$work/trusted-key")
 other_key=$(cat "$work/other-key")
 expect_denied() {
   local key=$1 manifest=$2
-  if "$snix_store" upload --require-signature-key "$key" reference-graph "$manifest" >"$work/error" 2>&1; then
+  if "${snix_store[@]}" upload --require-signature-key "$key" reference-graph "$manifest" >"$work/error" 2>&1; then
     echo "incorrectly accepted signature for ${manifest##*/}" >&2
     exit 1
   fi
@@ -50,7 +53,7 @@ expect_denied() {
 expect_denied "$trusted_key" "$work/unsigned.json"
 expect_denied "$other_key" "$work/signed.json"
 expect_denied "$trusted_key" "$work/tampered.json"
-"$snix_store" upload --require-signature-key "$trusted_key" reference-graph "$work/signed.json"
-"$snix_store" upload --require-signature-key "$trusted_key" reference-graph "$work/signed.json"
+"${snix_store[@]}" upload --require-signature-key "$trusted_key" reference-graph "$work/signed.json"
+"${snix_store[@]}" upload --require-signature-key "$trusted_key" reference-graph "$work/signed.json"
 # A PathInfo hit must not bypass the policy even if all non-signature fields match.
 expect_denied "$trusted_key" "$work/unsigned.json"

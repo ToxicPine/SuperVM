@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Use the CLI crate's snix-store executable, or set SNIX_STORE explicitly.
+# Use the packaged Snix executable, or set SNIX_STORE for a crate-local build.
 set -euo pipefail
-snix_store=${SNIX_STORE:-snix-store}
+snix_store=("${SNIX:-snix}" store)
+if [[ -n ${SNIX_STORE:-} ]]; then
+  snix_store=("$SNIX_STORE")
+fi
 umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -26,11 +29,11 @@ for metadata in (manifest if isinstance(manifest, list) else manifest.values()):
 json.dump(manifest, sys.stdout)
 PY
 
-if "$snix_store" upload reference-graph "$work/invalid.json" >"$work/error" 2>&1; then
+if "${snix_store[@]}" upload reference-graph "$work/invalid.json" >"$work/error" 2>&1; then
   echo 'incorrectly accepted NAR size mismatch' >&2
   exit 1
 fi
 grep -F 'ingested NAR size or hash does not match metadata' "$work/error"
 # A wrong PathInfo would block the corrected upload as a metadata conflict.
-"$snix_store" upload reference-graph "$work/valid.json"
-"$snix_store" upload reference-graph "$work/valid.json"
+"${snix_store[@]}" upload reference-graph "$work/valid.json"
+"${snix_store[@]}" upload reference-graph "$work/valid.json"
