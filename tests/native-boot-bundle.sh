@@ -37,7 +37,11 @@ if sys.argv[2] == "x86_64-linux":
     assert boot["requiredHostPageBytes"] == 4096
     assert boot["sealing"] == "x86-precomputed-ranges"
     assert ranges.stat().st_size > 0
-    assert (bundle / "kernel").resolve().parent == ranges.resolve().parent
+    # Follow only the bundle links: kernel-image in turn links to vmlinux.
+    kernel_image = bundle / (bundle / "kernel").readlink()
+    manifest = bundle / ranges.readlink()
+    assert kernel_image.parent.resolve() == manifest.parent.resolve()
+    assert kernel_image.name == "kernel-image" and manifest.name == "ranges.json"
 else:
     assert boot["requiredHostPageBytes"] is None
     assert boot["sealing"] == "none"

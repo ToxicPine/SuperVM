@@ -46,6 +46,17 @@ if [[ $arch == x86_64 && -n ${X86_GUEST_LOG:-} ]]; then
     exit 2
   fi
 fi
+# An explicit lower-evidence mode for the storage-independent x86 fixture
+# on a host lacking CONFIG_ANON_VMA_NAME. Never use this for KSM validation.
+case ${SUPERVM_SEAL_VMAS:-named} in
+  named) vmas=named ;;
+  unnamed-dontfork)
+    [[ $arch == x86_64 && $6 == seal-only && -n ${X86_GUEST_LOG:-} && $4 == 0 ]]
+    vmas=unnamed-dontfork
+    ;;
+  *) echo 'invalid SUPERVM_SEAL_VMAS selection' >&2; exit 2 ;;
+esac
+
 pid=$1 socket=$2 sealed=$3 unselected=$4 evidence=$5
 checker="$(dirname -- "$0")/sealed-smaps.awk"
 case $6 in
@@ -65,13 +76,23 @@ umask 077
 mkdir -- "$evidence"
 test -S "$socket"
 {
-  printf 'mode=%s\npid=%s\narchitecture=%s\n' "$6" "$pid" "$arch"
+  printf 'mode=%s\npid=%s\narchitecture=%s\nvma_selection=%s\n' "$6" "$pid" "$arch" "$vmas"
   printf 'kernel=%s\npage_size=%s\n' "$(uname -r)" "$(getconf PAGESIZE)"
   printf 'expected_sealed_kib=%s\nexpected_unselected_kib=%s\n' "$sealed" "$unselected"
 } >"$evidence/host.txt"
+smaps_for_check() {
+  if [[ $vmas == unnamed-dontfork ]]; then
+    "${PYTHON:-python3}" "$(dirname -- "$0")/unnamed-seal-smaps.py" "$evidence/$1.smaps" \
+      >"$evidence/$1.projected.smaps"
+    printf '%s\n' "$evidence/$1.projected.smaps"
+  else
+    printf '%s\n' "$evidence/$1.smaps"
+  fi
+}
 exec 9<"/proc/$pid/smaps"
 cat <&9 >"$evidence/before.smaps"
-awk -v phase=preseal -v expected_writable_kib="$before" -f "$checker" "$evidence/before.smaps"
+before_check=$(smaps_for_check before)
+awk -v phase=preseal -v expected_writable_kib="$before" -f "$checker" "$before_check"
 # Open the post-resume snapshot before resuming, so a later PID reuse cannot
 # change which process supplies the evidence.
 
@@ -102,7 +123,8 @@ else
 fi
 if [[ $arch == x86_64 && -z ${X86_GUEST_LOG:-} ]]; then IFS= read -r _; fi
 cat <&8 >"$evidence/after.smaps"
+after_check=$(smaps_for_check after)
 awk -v expect_ksm="$expect_ksm" -v expected_sealed_kib="$sealed" \
-  -v expected_writable_kib="$unselected" -f "$checker" "$evidence/after.smaps"
+  -v expected_writable_kib="$unselected" -f "$checker" "$after_check"
 "${PYTHON:-python3}" "$(dirname -- "$0")/sealed-vma-layout.py" \
-  "$evidence/before.smaps" "$evidence/after.smaps"
+  "$before_check" "$after_check"
