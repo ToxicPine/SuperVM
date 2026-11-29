@@ -200,3 +200,10 @@ The host private-RAM map is an operator input, separate from the guest
 report. crosvm reads at most 64 KiB plus one overflow byte and rejects
 more than 1024 candidate ranges before sorting or splitting RAM. These
 are parser bounds, not a promise that KVM can install that many slots.
+
+The crosvm control loop accepts a seal-transition request only on the
+boot device's dedicated in-process tube. The public VM control socket
+and ordinary device control tubes cannot request the transition, and
+the dedicated tube rejects other VM commands. This keeps slot and KSM
+selection on the guest-report path. Native control-loop validation is
+still required.
