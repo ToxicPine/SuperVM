@@ -117,10 +117,10 @@ index 5d4950301..e08aaae46 100644
          // If the device is already asleep, we should not request it to sleep again.
          if self.sleep_state.is_some() {
 diff --git a/hypervisor/src/kvm/mod.rs b/hypervisor/src/kvm/mod.rs
-index cf073943f..5c5a0ca78 100644
+index cf073943f..032f17b28 100644
 --- a/hypervisor/src/kvm/mod.rs
 +++ b/hypervisor/src/kvm/mod.rs
-@@ -829,6 +829,66 @@ impl Vm for KvmVm {
+@@ -829,6 +829,74 @@ impl Vm for KvmVm {
          Ok(())
      }
  
@@ -130,20 +130,28 @@ index cf073943f..5c5a0ca78 100644
 +            self.check_capability(VmCap::ReadOnlyMemoryRegion),
 +            "KVM read-only memory is unavailable"
 +        );
-+        // Dynamic slots may use indices above the boot inventory. Devices are
-+        // still gated, so there must be no such mappings in this boot mode.
++        // Platform devices can register slots even before PCI queues start.
++        // Keep those slots and assign split RAM slots from the same inventory.
 +        let dynamic = self.mem_regions.lock();
-+        let gaps = self.mem_slot_gaps.lock();
-+        anyhow::ensure!(dynamic.is_empty() && gaps.is_empty(), "KVM RAM layout already changed");
++        let mut gaps = self.mem_slot_gaps.lock();
++        let initial_count = self.guest_mem.num_regions() as usize;
 +        let (replacement, selected) = self.guest_mem.prepare_boot_seal(ranges)?;
 +        // SAFETY: The VM descriptor is open and accepts the scalar cap ID.
 +        let max_slots = unsafe {
 +            ioctl_with_val(self, KVM_CHECK_EXTENSION, KvmCap::NrMemslots as c_ulong)
 +        };
-+        anyhow::ensure!(
-+            max_slots > 0 && replacement.num_regions() <= max_slots as u64,
-+            "reported ranges exceed the KVM memory slot limit"
-+        );
++        anyhow::ensure!(max_slots > 0, "KVM did not report a memory slot limit");
++        let mut slots = Vec::new();
++        for index in 0..replacement.num_regions() as usize {
++            let slot = if index < initial_count {
++                index as MemSlot
++            } else {
++                // Once all holes have been reused, occupied slots are dense.
++                gaps.pop().map_or((index + dynamic.len()) as MemSlot, |gap| gap.0)
++            };
++            anyhow::ensure!(slot < max_slots as MemSlot, "reported ranges exceed the KVM memory slot limit");
++            slots.push(slot);
++        }
 +
 +        for region in self.guest_mem.regions() {
 +            // SAFETY: The caller stopped vCPUs and devices. Any failure after
@@ -162,14 +170,14 @@ index cf073943f..5c5a0ca78 100644
 +            }?;
 +        }
 +        replacement.seal_private_regions(&selected)?;
-+        for region in replacement.regions() {
++        for (region, slot) in replacement.regions().zip(slots) {
 +            let read_only = matches!(region.backing, vm_memory::BackingObject::PrivateAnonymous);
 +            // SAFETY: The new inventory is aligned and nonoverlapping, and
 +            // the mappings remain alive in GuestMemory after publication.
 +            unsafe {
 +                set_user_memory_region(
 +                    self,
-+                    region.index as MemSlot,
++                    slot,
 +                    read_only,
 +                    false,
 +                    MemCacheType::CacheCoherent,
