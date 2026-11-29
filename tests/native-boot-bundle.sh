@@ -35,17 +35,18 @@ assert state["initialSizeMiB"] == 4096 and "image" not in state
 for name in ("kernel", "base-initrd"):
     assert (bundle / name).stat().st_size > 0, name
 assert not (bundle / "ranges.json").exists()
+assert boot["requiredHostPageBytes"] == 4096
+kernel = bundle / "kernel"
+with kernel.open("rb") as stream:
+    header = stream.read(64)
+    stream.seek(-8, 2)
+    assert stream.read(8) != b"SVMSEAL1"
 if sys.argv[2] == "x86_64-linux":
-    import subprocess
-    assert boot["requiredHostPageBytes"] == 4096
-    assert boot["sealing"] == "embedded-layout-v1"
-    layout = json.loads(subprocess.check_output(
-        [sys.executable, "nixos/sealing/image.py", str(bundle / "kernel")]))
-    assert layout["schemaVersion"] == 1 and layout["pageSize"] == 4096
-    assert layout["ranges"]
+    assert boot["sealing"] == "guest-report-text-v1"
+    assert header.startswith(b"\x7fELF")
 else:
-    assert boot["requiredHostPageBytes"] is None
-    assert boot["sealing"] == "none"
+    assert boot["sealing"] == "guest-report-fixture-v1"
+    assert header[56:60] == b"ARM\x64"
 system = (bundle / "system").resolve()
 assert (system / "init").is_file()
 assert f"init={system}/init" in boot["kernelParams"]

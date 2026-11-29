@@ -5,7 +5,7 @@ import json
 import tempfile
 from pathlib import Path
 
-source = Path(__file__).resolve().parents[1] / "nixos/sealing/image.py"
+source = Path(__file__).resolve().parents[1] / "nix/tooling/ksm-layout/image.py"
 spec = importlib.util.spec_from_file_location("seal_image", source)
 image = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(image)

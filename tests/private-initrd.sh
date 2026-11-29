@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 printf 'abc' >"$tmp/base"
 printf '%032d' 1 >"$tmp/token"
-"${PYTHON:-python3}" "$root/nixos/boot/private-initrd.py" "$tmp/base" "$tmp/initrd" "$tmp/token" 5000
+"${PYTHON:-python3}" "$root/nix/tooling/private-initrd.py" "$tmp/base" "$tmp/initrd" "$tmp/token" 5000
 "${PYTHON:-python3}" - "$tmp/initrd" <<'PY'
 from pathlib import Path
 import sys
@@ -32,7 +32,7 @@ for name, mode, contents in [
     offset += -offset % 4
 assert offset == len(data)
 PY
-if "${PYTHON:-python3}" "$root/nixos/boot/private-initrd.py" "$tmp/base" "$tmp/initrd" "$tmp/token" 5001 2>/dev/null; then
+if "${PYTHON:-python3}" "$root/nix/tooling/private-initrd.py" "$tmp/base" "$tmp/initrd" "$tmp/token" 5001 2>/dev/null; then
   echo 'credential image was replaced' >&2
   exit 1
 fi

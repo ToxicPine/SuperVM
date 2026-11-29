@@ -29,21 +29,21 @@ linux_latest.override {
   kernelPatches =
     lib.optional isX86 {
       name = "supervm-direct-boot-sealing";
-      patch = ./guest-kernel-patches/0003-supervm-direct-boot-sealing.patch;
+      patch = ./patches/0003-supervm-direct-boot-sealing.patch;
     }
     ++ [
       {
         name = "fuse-dax-configurable-range-size";
-        patch = ./guest-kernel-patches/0001-fuse-dax-make-the-mapping-range-size-configurable.patch;
+        patch = ./patches/0001-fuse-dax-make-the-mapping-range-size-configurable.patch;
       }
       {
         name = "virtiofs-dynamic-dax-memmap";
-        patch = ./guest-kernel-patches/0002-virtiofs-populate-DAX-memmap-on-demand.patch;
+        patch = ./patches/0002-virtiofs-populate-DAX-memmap-on-demand.patch;
       }
     ]
     ++ lib.optional isArm64 {
       name = "supervm-arm64-seal-fixture";
-      patch = ./guest-kernel-patches/0004-arm64-seal-fixture.patch;
+      patch = ./patches/0004-arm64-seal-fixture.patch;
     };
 
   structuredExtraConfig =
@@ -65,13 +65,11 @@ linux_latest.override {
       # the dynamic-memmap patch releases them when their last range is freed.
       FUSE_DAX_SHIFT = freeform "16";
 
-      # Drivers every SuperVM guest loads at boot. Built in, their text sits in
-      # the kernel image ranges that are shared between guests; as modules each
-      # guest would hold its own copy in vmalloc, and the initrd would have to
-      # carry and load them.
+      # The block driver scans partitions during probe and must run after the
+      # seal. The example initrd loads it before mounting the state volume.
       VIRTIO_PCI = yes;
       VIRTIO_MMIO = yes;
-      VIRTIO_BLK = yes;
+      VIRTIO_BLK = module;
       VIRTIO_BALLOON = yes;
       VIRTIO_CONSOLE = yes;
       VSOCKETS = yes;

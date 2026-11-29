@@ -7,7 +7,7 @@
 BEGIN {
     if (phase == "") phase = "sealed"
     if (phase != "preseal" && phase != "sealed") bad = 1
-    if (phase == "preseal" && expected_writable_kib !~ /^[1-9][0-9]*$/) bad = 1
+    if (phase == "preseal" && expected_writable_kib !~ /^[0-9]+$/) bad = 1
     if (expect_ksm == "") expect_ksm = 1
     else if (expect_ksm !~ /^[01]$/) bad = 1
 }
@@ -49,7 +49,7 @@ END {
     printf "private boot VMAs=%d sealed=%d KiB writable=%d KiB KSM=%d KiB\n",
         regions, sealed_kib, writable_kib, merged
     if (phase == "preseal") {
-        if (!regions || bad || sealed_kib || merged ||
+        if (bad || sealed_kib || merged ||
             writable_kib != expected_writable_kib + 0) exit 1
         exit 0
     }

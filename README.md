@@ -7,14 +7,16 @@ a crosvm-based VMM and a Snix tool/daemon.
 > Experimental. Production endpoint registration and native KVM release
 > gates are not complete. Both Linux architectures expose the same VMM and
 > Snix packages, including DAX-capable guest profiles. ARM64 native boot and
-> DAX remain unvalidated. ARM64 sealing is a separate fixture; the ordinary
-> ARM64 guest bundle does not claim kernel-text sealing.
+> DAX remain unvalidated. The ARM64 guest reports one dedicated read-only
+> page while the x86_64 guest reports core text.
 
 | Directory | Responsibility |
 | --- | --- |
 | [`vmm/`](vmm/) | crosvm build, virtual devices, guest memory, boot, and sealing |
 | [`snix/`](snix/) | Snix build, closure ingestion, storage, virtio-fs, and Nix protocol service |
-| [`nixos/`](nixos/) | NixOS host and guest modules, boot artifacts, guest kernel patches |
+| [`guest/`](guest/) | Guest kernel configuration, patches, and guest-side Nix store integration |
+| [`nix/`](nix/) | Host NixOS module and host tooling |
+| [`example/`](example/) | Sample NixOS configuration and direct-boot image builder |
 | [`tests/`](tests/) | Component, protocol, and native Linux/KVM validation |
 | [`docs/`](docs/) | Design, verification evidence, and migration |
 
@@ -34,10 +36,11 @@ or `supervm launch` wrapper on this branch.
 
 ## What is shared
 
-On the x86_64 path, crosvm excludes the selected boot-kernel text
-ranges from KSM until the guest requests sealing and the VMM makes them
-read-only. SuperVM does not mark arbitrary guest RAM mergeable. Successful
-deduplication still depends on host KSM and matching page contents.
+With `--private-ram-seal`, crosvm boots with ordinary RAM, freezes the
+guest-reported ranges in private read-only mappings, and then activates
+virtio devices. This mode leaves KSM disabled. The separate x86_64 KSM
+mode can merge approved kernel text only after the seal. See the
+[sealing contract](docs/guest-seal.md).
 
 In the default `dax=inode` mode, in-NAR `nix-support/fsmeta` declarations
 select files eligible for DAX. Authorized mappings of the same blob can
@@ -57,7 +60,8 @@ boot inputs only; it does not prepare a state image or start any services.
 
 `lib.supervm.mkBootArtifacts { profile = { flakeRef = "..."; attribute = "..."; }; }`
 builds a guest bundle with `system`, `kernel`, `base-initrd`, `cmdline`, and a versioned
-`boot.json` descriptor. Drop `profile` for the default guest. The x86_64 kernel carries its seal placement layout; no separate map is needed. Set `system = "aarch64-linux"` for ARM64 when using the library.
+`boot.json` descriptor. Drop `profile` for the default guest. The standard bundle uses the kernel directly. Set `system = "aarch64-linux"`
+for ARM64 when using the library.
 Choose `daxMode = "never"` in `mkBootArtifacts` for ordinary
 reads, or `daxMode = "always"` to explicitly allow all eligible regular files.
 Both DAX profiles specify 4 KiB host and guest pages, and a 64 KiB guest

@@ -22,7 +22,7 @@ nix eval --impure --expr '
     assert (f.lib.supervm.mkBootArtifacts {
       system = "aarch64-linux";
       daxMode = "never";
-    }).bootDescriptor.requiredHostPageBytes == null;
+    }).bootDescriptor.requiredHostPageBytes == 4096;
     assert (f.lib.supervm.mkBootArtifacts {
       system = "aarch64-linux";
       daxMode = "never";
@@ -52,7 +52,7 @@ nix eval --impure --expr '
     assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.daxMode == "inode";
     assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.daxAllocationBytes == 65536;
     assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.requiredHostPageBytes == 4096;
-    assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.sealing == "none";
+    assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.sealing == "guest-report-fixture-v1";
     assert pkgs.vmm.version == f.packages.aarch64-linux.vmm.version;
     true
 '

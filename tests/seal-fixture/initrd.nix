@@ -1,4 +1,8 @@
-{ cpio, pkgsStatic, runCommand }:
+{
+  cpio,
+  pkgsStatic,
+  runCommand,
+}:
 
 runCommand "supervm-seal-fixture-initrd" { nativeBuildInputs = [ cpio ]; } ''
   mkdir -p root/bin root/dev

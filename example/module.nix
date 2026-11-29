@@ -12,14 +12,15 @@
   boot = {
     loader.grub.enable = lib.mkDefault false;
     kernelPackages = lib.mkForce (pkgs.linuxPackagesFor guestKernel);
-    # Keep the kernel and the range manifest paired after NixOS overrides.
+    # Use the kernel configured for the VMM boot handshake.
     kernelPatches = lib.mkForce [ ];
     kernel.features = lib.mkForce { };
     kernel.randstructSeed = lib.mkForce "";
 
-    # Storage drivers are built into the guest kernel. Guest profiles can
-    # still add their own modules without pulling in the bare-metal defaults.
+    # Load the block driver from the initrd after the seal. Probing it earlier
+    # can wait for partition I/O while the VMM is still deferring queues.
     initrd.includeDefaultModules = lib.mkDefault false;
+    initrd.kernelModules = [ "virtio_blk" ];
     initrd.systemd.tpm2.enable = lib.mkDefault false;
 
     kernelParams = [

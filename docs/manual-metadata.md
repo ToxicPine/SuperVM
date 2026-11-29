@@ -1,11 +1,26 @@
 # Manual Snix metadata handoff
 
-This is the metadata part of a manual boot, not a complete boot recipe.
-It requires Linux vsock, the patched Snix CLI, and a realized guest boot
-bundle. Ingest the bundle's system closure before starting the listener.
-Use the same closure root for the virtio-fs worker and metadata listener.
-If running both against a shared store, point both at the same host storage
-services; do not open a database exclusively held by another process.
+The guest reads store files over virtio-fs and queries store metadata over
+the Nix daemon protocol. The host initrd tool and guest relay connect that protocol
+to the host's scoped Snix listener.
+
+1. At launch, `private-initrd.py` copies the reusable base initrd and appends
+   the listener port and the VM's 32-byte token. crosvm boots this private
+   copy.
+2. During boot, an initrd systemd unit moves the credential into
+   `/run/supervm-private/metadata` with mode `0400` and removes the initrd
+   copy before switching root.
+3. In the running guest, the lower store URL points to a Unix socket.
+   systemd starts `metadata-relay.py` for each connection. The relay
+   connects to the host over vsock, sends the token, and copies Nix
+   protocol traffic in both directions. Snix checks the peer CID and
+   token and serves the authorized closure.
+
+This procedure requires Linux vsock, the patched Snix CLI, and a realized
+guest boot bundle. Ingest the bundle's system closure before starting
+the listener. Use the same closure root for virtio-fs and metadata.
+Point both workers at the same host storage services when they share
+the store.
 
 Before starting the metadata listener, ensure the host's `vhost_vsock`
 transport is loaded. A device node alone is not evidence that the module is
@@ -38,7 +53,7 @@ ready, stop it and do not boot. From the SuperVM source checkout:
 
 ```sh
 IFS= read -r port <"$work/port"
-python3 nixos/boot/private-initrd.py \
+python3 nix/tooling/private-initrd.py \
   "$bundle/base-initrd" "$work/initrd" "$work/token" "$port"
 rm -- "$work/token"
 ```
@@ -52,8 +67,8 @@ during execution, the old token and readiness file are not valid for a
 new deployment. Start a fresh instance instead.
 
 The initrd archive format and exclusive output creation are covered by
-`bash tests/private-initrd.sh`. This procedure has not been exercised with
-an actual Linux guest here.
+`bash tests/private-initrd.sh`. The handoff also passed the
+[native x86_64 guest test](native-x86-validation.md).
 
 ## Attach the default x86_64 guest
 
@@ -116,16 +131,16 @@ see the [native evidence](native-x86-validation.md) for the scoped
 metadata and upper-store persistence checks.
 
 Before running the recipe on Linux, run `bash tests/native-boot-bundle.sh`
-to build the no-DAX bundle and check its realized kernel, range manifest,
-initrd, state-volume requirements, and kernel command line. This gate takes
+to build the no-DAX bundle and check its realized kernel, initrd, state-volume requirements, and kernel command line. This gate takes
 no KVM access and does not exercise actual device attachment or sealing.
 
 
 ## DAX and ARM64 development
 
 The same `vmm` and `snix` packages are available on both Linux architectures.
-For an ARM64 guest use its kernel `Image`, omit `--private-ram-seal`, and use a matching ARM64 state volume. The separate
-ARM64 seal fixture is not this guest profile.
+Use the same launch command with the ARM64 bundle and a matching state
+volume. The ARM64 guest's seal report covers one dedicated read-only
+page. Native ARM64 validation remains open.
 
 For `dax=inode` or explicit `dax=always`, use the matching guest bundle,
 provide a private DAX cache root with `--dax-backing-dir`, and configure the

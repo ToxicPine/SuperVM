@@ -19,7 +19,7 @@
 
 let
   guestConfiguration =
-    if profile == null then defaultGuestConfigurationFor system else import ./guest-profile.nix profile;
+    if profile == null then defaultGuestConfigurationFor system else import ./profile.nix profile;
 
   isArm64 = system == "aarch64-linux";
   baseInitrd = "${sys.config.system.build.initialRamdisk}/${sys.config.system.boot.loader.initrdFile}";
@@ -27,7 +27,7 @@ let
   sys = guestConfiguration.extendModules {
     modules = [
       overlayStoreModule
-      (import ./template.nix {
+      (import ./module.nix {
         inherit daxMode;
         guestKernel = guestKernelFor system;
       })
@@ -50,11 +50,7 @@ let
       kernel = cfg.boot.kernelPackages.kernel;
       kernelParams = cfg.boot.kernelParams ++ [ "init=${cfg.system.build.toplevel}/init" ];
       linuxTarget = pkgs.linux.target or pkgs.stdenv.hostPlatform.linux-kernel.target;
-      image =
-        if isArm64 then
-          "${kernel.out}/${linuxTarget}"
-        else
-          pkgs.callPackage ./sealing { guestKernel = kernel; };
+      image = if isArm64 then "${kernel.out}/${linuxTarget}" else "${kernel.dev}/vmlinux";
       cmdline = pkgs.writeText "supervm-kernel-cmdline" (
         "console=ttyS0 reboot=k panic=1 ${toString kernelParams}\n"
       );
@@ -64,12 +60,12 @@ let
         architecture = system;
         daxMode = cfg.supervm.dax.mode;
         # Requirements of this boot profile, not a native-validation claim.
-        requiredHostPageBytes = if isArm64 && cfg.supervm.dax.mode == "never" then null else 4096;
+        requiredHostPageBytes = 4096;
         guestPageBytes = 4096;
         daxAllocationBytes = if cfg.supervm.dax.mode == "never" then null else 65536;
         virtiofsTag = cfg.supervm.lowerTag;
         inherit kernelParams;
-        sealing = if isArm64 then "none" else "embedded-layout-v1";
+        sealing = if isArm64 then "guest-report-fixture-v1" else "guest-report-text-v1";
         storeOnDisk = false;
         volumes = [
           {

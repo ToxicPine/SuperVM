@@ -38,7 +38,7 @@
         snix = snixBuild.packageFor system;
       });
 
-      nixos = import ./nixos {
+      integration = import ./nix {
         inherit nixpkgs;
         snixPackageFor = system: components.${system}.snix;
       };
@@ -53,8 +53,7 @@
         system:
         components.${system}
         // {
-          guest-boot-artifacts = nixos.lib.mkBootArtifacts { inherit system; };
-
+          guest-boot-artifacts = integration.lib.mkBootArtifacts { inherit system; };
         }
       );
 
@@ -81,12 +80,12 @@
         };
       });
 
-      nixosModules = nixos.modules;
+      nixosModules = integration.modules;
       overlays.default = _final: prev: {
         crosvm = self.packages.${prev.stdenv.hostPlatform.system}.vmm;
         inherit (self.packages.${prev.stdenv.hostPlatform.system}) snix;
       };
-      lib.supervm = nixos.lib // {
+      lib.supervm = integration.lib // {
         inherit snixBuild;
       };
     };

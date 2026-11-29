@@ -28,23 +28,20 @@ These are build results, not VM results.
 
 ### Storage-independent seal test
 
-Build the no-DAX boot bundle and minimal fixture initrd, then run the
-disposable, two-vCPU VM:
+Build the seal kernel and minimal initrd as one fixture. The runner
+starts a disposable two-vCPU VM.
 
 ```sh
-bundle=$(nix build --no-link --print-out-paths --impure --expr '
-  let f = builtins.getFlake ("path:" + toString ./.);
-  in f.lib.supervm.mkBootArtifacts { system = "x86_64-linux"; daxMode = "never"; }')
-initrd=$(nix build --no-link --print-out-paths --impure --expr '
-  (builtins.getFlake ("path:" + toString ./.)).lib.supervm.x86SealFixtureInitrd')
+fixture=$(nix build --no-link --print-out-paths --impure --expr '
+  (builtins.getFlake ("path:" + toString ./.)).lib.supervm.sealFixtureFor "x86_64-linux"')
 vmm=$(nix build --no-link --print-out-paths .#vmm)
-CROSVM="$vmm/bin/crosvm" bash tests/native-x86-seal.sh "$bundle/kernel" "$initrd" ./x86-seal-evidence
+CROSVM="$vmm/bin/crosvm" bash tests/native-seal.sh "$fixture" ./x86-seal-evidence
 ```
 
 The test starts with vCPUs suspended, captures labeled host mapping
-permissions before and after the guest's seal acknowledgement, checks
-the exact protected footprint and unchanged VMA addresses, and requires
-the fixture to reach userspace. It does not start networking, a writable
+permissions before and after the guest's seal acknowledgement, checks that
+private mappings only appear at sealing, and requires the fixture to
+reach userspace. It does not start networking, a writable
 guest disk, or a Snix endpoint. It explicitly selects seal-only mode,
 so neither passing this test nor an accessible KVM device demonstrates
 KSM merging, virtio-fs DAX, or device isolation. The full two-component
@@ -114,3 +111,19 @@ the embedded seal change, both VMM series produced
 `24ec25f3183cbb4ac1b89376eb833898062273cb`; both Snix series produced
 `0b05e0da36847d5306ce9ae7970f99a3e4d92afa`. The ARM64 bundle and fixture
 evaluate, but no native ARM64 seal run was performed.
+
+### Guest-reported remap
+
+The IdeaPad built and ran the first deferred-sealing prototype. With two
+vCPUs and the unwrapped x86_64 ELF, the fixture reached the seal report
+without a private RAM mapping at startup. That run stopped at the generic
+device-suspend path because the seal device has no suspend handler. The
+full NixOS boot stopped earlier in the built-in virtio block driver's
+partition scan, while the queues were still held.
+
+The follow-up starts deferred queues using a dedicated device command,
+and the example initrd loads the block driver after sealing. Local
+evaluation covers both Linux architectures. The IdeaPad went offline
+before a native rerun could verify the corrected transitions. The
+standalone fixture and the manual Snix boot above are the two runtime
+checks for this revision.

@@ -187,7 +187,7 @@ binding, registration and revocation, or worker isolation.
 
 ### Private boot-data fixture
 
-`nixos/boot/private-initrd.py BASE OUTPUT TOKEN_FILE PORT` writes an
+`nix/tooling/private-initrd.py BASE OUTPUT TOKEN_FILE PORT` writes an
 exclusive mode-0600 image for a single launch. It preserves the base
 initrd and appends an aligned newc archive containing the root-only
 `/supervm-private/metadata` file (four-byte big-endian port followed by

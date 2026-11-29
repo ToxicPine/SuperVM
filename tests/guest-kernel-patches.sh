@@ -11,7 +11,7 @@ trap 'rm -rf -- "$work"' EXIT
 prefix=$(basename "$source_path" | sed -E 's/^[a-z0-9]{32}-//; s/\.tar\.xz$//')
 tar -xf "$source_path" -C "$work" --strip-components=1 \
   "$prefix/init/main.c" "$prefix/arch/x86/Kconfig" "$prefix/arch/x86/kernel/alternative.c"
-for patch in nixos/guest-kernel-patches/000{3,4}-*.patch; do
+for patch in guest/patches/000{3,4}-*.patch; do
   git -C "$work" apply --check "$PWD/$patch"
   printf 'Applies to %s: %s\n' "$prefix" "$patch"
 done

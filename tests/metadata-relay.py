@@ -4,7 +4,7 @@ import runpy
 import socket
 from threading import Thread
 
-relay = runpy.run_path(str(Path(__file__).resolve().parents[1] / "nixos/boot/metadata-relay.py"))["relay"]
+relay = runpy.run_path(str(Path(__file__).resolve().parents[1] / "guest/metadata-relay.py"))["relay"]
 token = bytes(range(32))
 
 client, relay_client = socket.socketpair()

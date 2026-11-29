@@ -229,7 +229,7 @@ in
       serviceConfig = {
         ExecStart = lib.escapeShellArgs [
           (lib.getExe pkgs.python3)
-          "${./boot/metadata-relay.py}"
+          "${./metadata-relay.py}"
           metadataCredential
         ];
         StandardInput = "socket";
