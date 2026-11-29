@@ -87,8 +87,13 @@ test "$(cat "$state/occupied.sock")" = keep
 test ! -e "$state/occupied.ready"
 
 printf keep >"$state/existing.ready"
-if snix store virtiofs --closure-root "$root" --ready-file "$state/existing.ready"   "$state/unpublished.sock" >"$state/marker-collision.log" 2>&1; then
-  echo "virtio-fs accepted an occupied readiness path" >&2
+status=0
+timeout --kill-after=2s 8s snix store virtiofs --closure-root "$root" \
+  --ready-file "$state/existing.ready" "$state/unpublished.sock" \
+  >"$state/marker-collision.log" 2>&1 || status=$?
+if [[ $status != 1 ]]; then
+  cat "$state/marker-collision.log" >&2
+  echo "expected virtio-fs to promptly reject an occupied marker, got status $status" >&2
   exit 1
 fi
 test "$(cat "$state/existing.ready")" = keep
