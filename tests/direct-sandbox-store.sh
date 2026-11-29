@@ -21,6 +21,22 @@ export CHUNK_STORE_ADDR="objectstore+file:$state/chunks"
 export DIRECTORY_SERVICE_ADDR="redb:$state/dirs.redb"
 export PATH_INFO_SERVICE_ADDR="redb:$state/paths.redb"
 
+# Reject an omitted closure before publishing an endpoint or touching DAX.
+"${PYTHON:-python3}" - "$state" <<'PYTEST'
+from pathlib import Path
+import subprocess
+import sys
+
+state = Path(sys.argv[1])
+socket, ready, cache = (state / name for name in ("unscoped.sock", "unscoped.ready", "unscoped-dax"))
+result = subprocess.run(
+    ["snix", "store", "virtiofs", "--ready-file", ready, "--dax-backing-dir", cache, socket],
+    capture_output=True, text=True, timeout=8,
+)
+assert result.returncode == 2 and "--closure-root" in result.stderr, result.stderr
+assert not any(p.exists() for p in (socket, ready, cache))
+PYTEST
+
 # These commands are intentionally sequential: the serving process owns the
 # local database handles once it starts.
 nix path-info --json --json-format 1 --recursive "$root" |

@@ -89,11 +89,16 @@ are not included in this package.
 
 ```sh
 snix store virtiofs \
+  --closure-root "$root" \
   --dax-backing-dir /var/cache/snix/dax \
   --metadata-index /run/user/1000/supervm-v2/metadata.v1.index \
   --tag snix \
   /run/snix-store.sock
 ```
+
+`$root` must be an ingested, host-authorized `/nix/store/…` path. The
+virtio-fs command requires at least one closure root and cannot expose the
+whole store by omission.
 
 `SNIX_METADATA_INDEX` supplies the same value without repeating the flag for
 each daemon. SuperVM sets it automatically and keeps the generated index on its
