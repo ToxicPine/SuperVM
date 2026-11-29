@@ -207,3 +207,9 @@ and ordinary device control tubes cannot request the transition, and
 the dedicated tube rejects other VM commands. This keeps slot and KSM
 selection on the guest-report path. Native control-loop validation is
 still required.
+
+crosvm now gives the seal transition a single five-second deadline for
+collecting vCPU state acknowledgements before and after requesting
+suspension. A missing acknowledgement terminates that VM without
+starting the protection change. This is not a watchdog for a blocked
+KVM or host memory syscall, or for VM startup before the seal request.

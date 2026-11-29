@@ -1,0 +1,112 @@
+From 757d50b2867058170cb01c3f8eb1826fdef50850 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 00:20:03 +0000
+Subject: [PATCH] Bound the vCPU acknowledgement phase of boot sealing
+
+---
+ vm_control/src/lib.rs | 54 +++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/vm_control/src/lib.rs b/vm_control/src/lib.rs
+index fdc5266d4..cd329b2e6 100644
+--- a/vm_control/src/lib.rs
++++ b/vm_control/src/lib.rs
+@@ -1943,6 +1943,14 @@ fn map_descriptor(
+ // as they transition from one state to the other. This is expected, and the final result
+ // should be all vCPUs holding the same state.
+ fn get_vcpu_state(kick_vcpus: impl Fn(VcpuControl), vcpu_num: usize) -> anyhow::Result<VmRunMode> {
++    get_vcpu_state_until(kick_vcpus, vcpu_num, None)
++}
++
++fn get_vcpu_state_until(
++    kick_vcpus: impl Fn(VcpuControl),
++    vcpu_num: usize,
++    deadline: Option<Instant>,
++) -> anyhow::Result<VmRunMode> {
+     let (send_chan, recv_chan) = mpsc::channel();
+     kick_vcpus(VcpuControl::GetStates(send_chan));
+     if vcpu_num == 0 {
+@@ -1950,12 +1958,13 @@ fn get_vcpu_state(kick_vcpus: impl Fn(VcpuControl), vcpu_num: usize) -> anyhow::
+     }
+     let mut current_mode_vec: Vec<VmRunMode> = Vec::new();
+     for _ in 0..vcpu_num {
+-        match recv_chan.recv() {
+-            Ok(state) => current_mode_vec.push(state),
+-            Err(e) => {
+-                bail!("Failed to get vCPU state: {}", e);
+-            }
++        let state = match deadline {
++            Some(deadline) => recv_chan
++                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
++                .context("vCPU state acknowledgement deadline")?,
++            None => recv_chan.recv().context("failed to get vCPU state")?,
+         };
++        current_mode_vec.push(state);
+     }
+     let first_state = current_mode_vec[0];
+     if first_state == VmRunMode::Exiting {
+@@ -1987,15 +1996,22 @@ impl<'a> VcpuSuspendGuard<'a> {
+     ///   them.
+     /// * `vcpu_num` - The number of vCPUs.
+     pub fn new(kick_vcpus: &'a impl Fn(VcpuControl), vcpu_num: usize) -> anyhow::Result<Self> {
+-        // get initial vcpu state
+-        let saved_run_mode = get_vcpu_state(kick_vcpus, vcpu_num)?;
++        Self::new_with_deadline(kick_vcpus, vcpu_num, None)
++    }
++
++    fn new_with_deadline(
++        kick_vcpus: &'a impl Fn(VcpuControl),
++        vcpu_num: usize,
++        deadline: Option<Instant>,
++    ) -> anyhow::Result<Self> {
++        let saved_run_mode = get_vcpu_state_until(kick_vcpus, vcpu_num, deadline)?;
+         match saved_run_mode {
+             VmRunMode::Running => {
+                 kick_vcpus(VcpuControl::RunState(VmRunMode::Suspending));
+                 // Blocking call, waiting for response to ensure vCPU state was updated.
+                 // In case of failure, where a vCPU still has the state running, start up vcpus and
+                 // abort operation.
+-                let current_mode = get_vcpu_state(kick_vcpus, vcpu_num)?;
++                let current_mode = get_vcpu_state_until(kick_vcpus, vcpu_num, deadline)?;
+                 if current_mode != VmRunMode::Suspending {
+                     kick_vcpus(VcpuControl::RunState(saved_run_mode));
+                     bail!("vCPUs failed to all suspend. Kicking back all vCPUs to their previous state: {saved_run_mode}");
+@@ -2156,7 +2172,13 @@ impl VmRequest {
+             }
+             VmRequest::SealBootMemory { slots, enable_ksm } => {
+                 // Never drop the guard and resume a partially protected VM on failure.
+-                let guard = VcpuSuspendGuard::new(&kick_vcpus, vcpu_size).unwrap_or_else(|e| {
++                let deadline = Instant::now() + std::time::Duration::from_secs(5);
++                let guard = VcpuSuspendGuard::new_with_deadline(
++                    &kick_vcpus,
++                    vcpu_size,
++                    Some(deadline),
++                )
++                .unwrap_or_else(|e| {
+                     error!("cannot stop vCPUs for boot memory sealing: {e:#}");
+                     std::process::exit(1);
+                 });
+@@ -3106,6 +3128,20 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn timed_vcpu_state_query_does_not_wait_for_missing_acknowledgement() {
++        let retained = std::cell::RefCell::new(None);
++        let report = |request| {
++            if let VcpuControl::GetStates(sender) = request {
++                sender.send(VmRunMode::Running).unwrap();
++                retained.replace(Some(sender));
++            }
++        };
++        let deadline = Instant::now() + std::time::Duration::from_millis(10);
++        let error = get_vcpu_state_until(report, 2, Some(deadline)).unwrap_err();
++        assert!(error.to_string().contains("acknowledgement deadline"));
++    }
++
+     #[test]
+     fn vm_memory_response_error_should_serialize_and_deserialize_correctly() {
+         let source_error: VmMemoryResponseError = anyhow!("root cause")
+-- 
+2.54.0
+

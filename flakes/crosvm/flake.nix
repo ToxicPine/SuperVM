@@ -70,6 +70,8 @@
             ./patches/0020-bound-private-ram-map-input.patch
             ./patches/0021-preflight-kvm-private-slot-limit.patch
             ./patches/0022-private-boot-seal-control-channel.patch
+            ./patches/0023-bound-seal-vcpu-acknowledgements.patch
+
 
 
 
