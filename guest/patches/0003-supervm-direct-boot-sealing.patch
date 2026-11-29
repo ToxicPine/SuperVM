@@ -95,7 +95,7 @@ index 826a7d7..39cda5e 100644
  	string
  	default "$(CC_VERSION_TEXT)"
 diff --git a/init/main.c b/init/main.c
-index 96f93bb..41a4a74 100644
+index 96f93bb..f96f748 100644
 --- a/init/main.c
 +++ b/init/main.c
 @@ -25,6 +25,15 @@
@@ -114,7 +114,7 @@ index 96f93bb..41a4a74 100644
  #include <linux/init.h>
  #include <linux/initrd.h>
  #include <linux/memblock.h>
-@@ -1553,6 +1562,164 @@ static int __init set_debug_rodata(char *str)
+@@ -1553,6 +1562,165 @@ static int __init set_debug_rodata(char *str)
  early_param("rodata", set_debug_rodata);
  #endif
  
@@ -143,7 +143,7 @@ index 96f93bb..41a4a74 100644
 +#ifdef CONFIG_X86_64
 +#define SUPERVM_SEAL_PORT 0x5050
 +extern char __static_call_text_start[], __static_call_text_end[];
-+static bool supervm_seal_requested __initdata;
++static bool supervm_seal_requested __ro_after_init;
 +
 +static int __init supervm_seal_setup(char *unused)
 +{
@@ -152,17 +152,17 @@ index 96f93bb..41a4a74 100644
 +}
 +__setup("supervm_seal", supervm_seal_setup);
 +
-+static u32 __init supervm_read_status(void __iomem *regs)
++static u32 supervm_read_status(void __iomem *regs)
 +{
 +	return inl(SUPERVM_SEAL_PORT);
 +}
 +
-+static void __init supervm_write(void __iomem *regs, u32 offset, u32 value)
++static void supervm_write(void __iomem *regs, u32 offset, u32 value)
 +{
 +	outl(value, SUPERVM_SEAL_PORT + offset);
 +}
 +
-+static unsigned int __init supervm_text_ranges(struct supervm_text_range *ranges)
++static unsigned int supervm_text_ranges(struct supervm_text_range *ranges)
 +{
 +	unsigned long first = PAGE_ALIGN((unsigned long)_text);
 +	unsigned long last = (unsigned long)_etext & PAGE_MASK;
@@ -177,7 +177,7 @@ index 96f93bb..41a4a74 100644
 +	return count;
 +}
 +#else
-+static phys_addr_t supervm_seal_mmio __initdata;
++static phys_addr_t supervm_seal_mmio __ro_after_init;
 +
 +static int __init supervm_seal_mmio_setup(char *arg)
 +{
@@ -190,17 +190,17 @@ index 96f93bb..41a4a74 100644
 +}
 +__setup("supervm_seal_mmio=", supervm_seal_mmio_setup);
 +
-+static u32 __init supervm_read_status(void __iomem *regs)
++static u32 supervm_read_status(void __iomem *regs)
 +{
 +	return readl(regs + SUPERVM_SEAL_STATUS);
 +}
 +
-+static void __init supervm_write(void __iomem *regs, u32 offset, u32 value)
++static void supervm_write(void __iomem *regs, u32 offset, u32 value)
 +{
 +	writel(value, regs + offset);
 +}
 +
-+static unsigned int __init supervm_text_ranges(struct supervm_text_range *ranges)
++static unsigned int supervm_text_ranges(struct supervm_text_range *ranges)
 +{
 +	ranges[0].first = PAGE_ALIGN((unsigned long)_stext);
 +	ranges[0].last = (unsigned long)_etext & PAGE_MASK;
@@ -208,7 +208,7 @@ index 96f93bb..41a4a74 100644
 +}
 +#endif
 +
-+static void __init supervm_report_range(void __iomem *regs,
++static void supervm_report_range(void __iomem *regs,
 +				       const struct supervm_text_range *range)
 +{
 +	u64 addr = __pa_symbol(range->first);
@@ -220,7 +220,8 @@ index 96f93bb..41a4a74 100644
 +	supervm_write(regs, SUPERVM_SEAL_REPORT, upper_32_bits(length));
 +}
 +
-+static void __init supervm_seal_boot_memory(void)
++/* kernel_init calls this after freeing the init sections. */
++static void supervm_seal_boot_memory(void)
 +{
 +	struct supervm_text_range ranges[2];
 +	void __iomem *regs = NULL;
@@ -279,7 +280,7 @@ index 96f93bb..41a4a74 100644
  static void mark_readonly(void)
  {
  	if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) && rodata_enabled) {
-@@ -1607,6 +1774,7 @@ static int __ref kernel_init(void *unused)
+@@ -1607,6 +1775,7 @@ static int __ref kernel_init(void *unused)
  	 * to finalize PTI.
  	 */
  	pti_finalize();

@@ -121,9 +121,21 @@ device-suspend path because the seal device has no suspend handler. The
 full NixOS boot stopped earlier in the built-in virtio block driver's
 partition scan, while the queues were still held.
 
-The follow-up starts deferred queues using a dedicated device command,
-and the example initrd loads the block driver after sealing. Local
-evaluation covers both Linux architectures. The IdeaPad went offline
-before a native rerun could verify the corrected transitions. The
-standalone fixture and the manual Snix boot above are the two runtime
-checks for this revision.
+The follow-up starts deferred queues with a dedicated device command and
+preserves platform KVM slots during RAM splitting. The standalone
+fixture passed on the IdeaPad with crosvm from `dd10df3` and the original
+x86 guest reporter. Its two vCPUs entered userspace. Host accounting
+showed 0 KiB private boot RAM before resume and 15,912 KiB read-only
+private RAM after sealing, with 0 KiB KSM.
+
+A second KVM fixture boot used a Snix virtio-fs endpoint scoped to one
+store path. The VMM logged read-only protection before sending the
+memory table and omitted the sealed region from that table. The guest
+mounted the endpoint with `dax=never` and read the expected bytes.
+
+```sh
+snix=$(nix build --no-link --print-out-paths .#snix)
+python3 tests/native-seal-fs.py "$vmm/bin/crosvm" "$snix/bin/snix" "$fixture" ./fs-seal-evidence
+```
+
+This test also requires `cpio` and Nix on PATH.

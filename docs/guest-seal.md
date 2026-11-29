@@ -64,10 +64,11 @@ parity are separate release gates.
 ## Kernel text policy
 
 Both profiles disable jump labels, ftrace, kprobes, and KGDB for
-the immutable text configuration. ARM64 also disables guest CPU hotplug
-and CFI static-call patch sites. Its boot alternatives run during CPU
-capability setup, before the seal hook. Module alternatives operate on
-module text outside the reported interval.
+the immutable text configuration. ARM64 also disables CFI static-call
+patch sites and in-guest KVM. Its boot alternatives run during CPU
+capability setup, before the seal hook. Later CPU bring-up verifies the
+finalized system capabilities. Module alternatives operate on module
+text outside the reported interval.
 
 ## Run the shared fixture
 

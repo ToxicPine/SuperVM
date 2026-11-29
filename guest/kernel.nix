@@ -116,8 +116,10 @@ linux_latest.override {
       ARM64_4K_PAGES = yes;
       BLK_DEV_INITRD = yes;
       DEVTMPFS = yes;
-      HOTPLUG_CPU = lib.mkForce no;
       KVM = lib.mkForce no;
+      KVM_GENERIC_DIRTYLOG_READ_PROTECT = lib.mkForce unset;
+      KVM_MMIO = lib.mkForce unset;
+      KVM_VFIO = lib.mkForce unset;
     }
     // lib.optionalAttrs isX86 {
       # Keep linked addresses stable for the optional x86 KSM layout.
