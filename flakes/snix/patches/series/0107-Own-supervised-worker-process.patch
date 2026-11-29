@@ -1,0 +1,253 @@
+From 1212142e603790b4cddbec5f813ccd1aba52c268 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 01:56:44 +0000
+Subject: [PATCH] Own and reap a supervised Snix child from the native
+ supervisor
+
+---
+ snix/Cargo.nix                   |   1 +
+ snix/cli/base/Cargo.toml         |   2 +
+ snix/cli/base/src/worker_gate.rs | 180 ++++++++++++++++++++++++++++++-
+ 3 files changed, 179 insertions(+), 4 deletions(-)
+
+diff --git a/snix/Cargo.nix b/snix/Cargo.nix
+index e45a3a640..101ae0f17 100644
+--- a/snix/Cargo.nix
++++ b/snix/Cargo.nix
+@@ -23817,6 +23817,7 @@ rec {
+               "signal"
+               "rt-multi-thread"
+               "process"
++              "time"
+             ];
+           }
+           {
+diff --git a/snix/cli/base/Cargo.toml b/snix/cli/base/Cargo.toml
+index c22b52777..d89611043 100644
+--- a/snix/cli/base/Cargo.toml
++++ b/snix/cli/base/Cargo.toml
+@@ -17,6 +17,8 @@ tokio = { workspace = true, features = [
+   "signal",
+   "rt-multi-thread",
+   "process",
++  "time",
++
+ ] }
+ tokio-listener = { workspace = true, optional = true }
+ tracing.workspace = true
+diff --git a/snix/cli/base/src/worker_gate.rs b/snix/cli/base/src/worker_gate.rs
+index 19fc9a908..519878845 100644
+--- a/snix/cli/base/src/worker_gate.rs
++++ b/snix/cli/base/src/worker_gate.rs
+@@ -12,7 +12,7 @@ impl WorkerGate {
+         thread::Builder::new()
+             .name("snix-supervisor".into())
+             .spawn(move || {
+-                let _ = watch(io::stdin().lock(), activated);
++                let _ = watch(io::stdin().lock(), &activated);
+                 // Do not leave a server or accepted guest connection alive if
+                 // the supervisor vanishes after the activation byte.
+                 std::process::exit(1);
+@@ -25,7 +25,7 @@ impl WorkerGate {
+     }
+ }
+ 
+-fn watch(mut pipe: impl io::Read, activated: mpsc::SyncSender<()>) -> io::Result<()> {
++fn watch(mut pipe: impl io::Read, activated: &mpsc::SyncSender<()>) -> io::Result<()> {
+     let mut byte = [0];
+     pipe.read_exact(&mut byte)?;
+     if byte != [1] {
+@@ -53,7 +53,7 @@ mod tests {
+         let (mut supervisor, worker) = UnixStream::pair().unwrap();
+         let (ready, event) = mpsc::sync_channel(1);
+         let (done, result) = mpsc::sync_channel(1);
+-        let thread = thread::spawn(move || done.send(watch(worker, ready)).unwrap());
++        let thread = thread::spawn(move || done.send(watch(worker, &ready)).unwrap());
+         assert_eq!(event.try_recv(), Err(mpsc::TryRecvError::Empty));
+         supervisor.write_all(&[1]).unwrap();
+         event.recv_timeout(Duration::from_secs(2)).unwrap();
+@@ -77,8 +77,180 @@ mod tests {
+             (&[0][..], io::ErrorKind::InvalidData),
+         ] {
+             let (ready, event) = mpsc::sync_channel(1);
+-            assert_eq!(watch(input, ready).unwrap_err().kind(), error);
++            assert_eq!(watch(input, &ready).unwrap_err().kind(), error);
++            drop(ready);
++
+             assert_eq!(event.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+         }
+     }
+ }
++
++/// The supervisor's exclusive ownership of a direct child and its pipe.
++/// This is not worker sandboxing. Do not attach this to arbitrary process
++/// trees: `stop` proves only that the direct child has been reaped.
++pub struct SupervisedChild {
++    child: tokio::process::Child,
++    pipe: Option<tokio::process::ChildStdin>,
++    activated: bool,
++}
++
++impl SupervisedChild {
++    pub fn spawn(command: &mut tokio::process::Command) -> io::Result<Self> {
++        let mut child = command
++            .stdin(std::process::Stdio::piped())
++            .kill_on_drop(true)
++            .spawn()?;
++        // Command::spawn with Stdio::piped always supplies this handle.
++        let pipe = child.stdin.take().expect("piped child stdin");
++        Ok(Self {
++            child,
++            pipe: Some(pipe),
++            activated: false,
++        })
++    }
++
++    /// Call only after the owner has validated worker readiness. Keep the
++    /// write end open after activation; never clone or pass it to another process.
++    pub async fn activate(&mut self) -> io::Result<()> {
++        use tokio::io::AsyncWriteExt;
++        if self.activated {
++            return Err(io::Error::new(
++                io::ErrorKind::AlreadyExists,
++                "worker already activated",
++            ));
++        }
++        let pipe = self.pipe.as_mut().ok_or_else(|| {
++            io::Error::new(io::ErrorKind::BrokenPipe, "worker control pipe closed")
++        })?;
++        // A single-byte write is cancellation-safe: Pending has not sent it.
++        if pipe.write(&[1]).await? != 1 {
++            return Err(io::Error::new(
++                io::ErrorKind::WriteZero,
++                "worker activation not sent",
++            ));
++        }
++        self.activated = true;
++        Ok(())
++    }
++
++    /// Cancel-safe wait; the owner keeps the pipe while racing worker failure
++    /// against other lifecycle events. An exit status does not require success.
++    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
++        self.child.wait().await
++    }
++
++    /// Revoke liveness, give the worker a bounded opportunity to leave, then
++    /// force-stop if needed. A cancelled stop cannot reactivate the child.
++    pub async fn stop(
++        &mut self,
++        grace: std::time::Duration,
++    ) -> io::Result<std::process::ExitStatus> {
++        self.pipe.take();
++        match tokio::time::timeout(grace, self.wait()).await {
++            Ok(result) => result,
++            Err(_) => {
++                if let Err(err) = self.child.start_kill()
++                    && self.child.try_wait()?.is_none()
++                {
++                    return Err(err);
++                }
++                self.wait().await
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod supervisor_tests {
++    use super::*;
++    use std::time::Duration;
++    use tokio::io::{AsyncBufReadExt, BufReader};
++
++    const DEADLINE: Duration = Duration::from_secs(5);
++
++    #[test]
++    fn child_fixture() {
++        if std::env::var_os("SNIX_TEST_SUPERVISED_CHILD").is_none() {
++            return;
++        }
++        WorkerGate::from_stdin().unwrap().activate().unwrap();
++        println!("worker-activated");
++        loop {
++            thread::park();
++        }
++    }
++
++    fn spawn_fixture() -> (SupervisedChild, BufReader<tokio::process::ChildStdout>) {
++        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
++        cmd.args([
++            "--exact",
++            "worker_gate::supervisor_tests::child_fixture",
++            "--nocapture",
++        ])
++        .env("SNIX_TEST_SUPERVISED_CHILD", "1")
++        .stdout(std::process::Stdio::piped());
++        let mut worker = SupervisedChild::spawn(&mut cmd).unwrap();
++        let stdout = BufReader::new(worker.child.stdout.take().unwrap());
++        (worker, stdout)
++    }
++
++    #[test]
++    fn reaps_with_and_without_activation() {
++        tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap()
++            .block_on(async {
++                tokio::time::timeout(DEADLINE * 3, async {
++                    let (mut worker, _stdout) = spawn_fixture();
++                    assert_eq!(worker.stop(DEADLINE).await.unwrap().code(), Some(1));
++                    assert_eq!(
++                        worker.activate().await.unwrap_err().kind(),
++                        io::ErrorKind::BrokenPipe
++                    );
++
++                    let (mut worker, stdout) = spawn_fixture();
++                    let mut lines = stdout.lines();
++                    assert!(
++                        tokio::time::timeout(Duration::from_millis(10), worker.wait())
++                            .await
++                            .is_err()
++                    );
++                    worker.activate().await.unwrap();
++                    while !lines
++                        .next_line()
++                        .await
++                        .unwrap()
++                        .unwrap()
++                        .contains("worker-activated")
++                    {}
++                    assert_eq!(
++                        worker.activate().await.unwrap_err().kind(),
++                        io::ErrorKind::AlreadyExists
++                    );
++                    assert_eq!(worker.stop(DEADLINE).await.unwrap().code(), Some(1));
++                })
++                .await
++                .unwrap();
++            });
++    }
++
++    #[test]
++    fn force_stops_a_noncooperating_direct_child() {
++        tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap()
++            .block_on(async {
++                let mut worker =
++                    SupervisedChild::spawn(tokio::process::Command::new("/bin/sleep").arg("60"))
++                        .unwrap();
++                let status = tokio::time::timeout(DEADLINE, worker.stop(Duration::ZERO))
++                    .await
++                    .unwrap()
++                    .unwrap();
++                assert!(!status.success());
++                assert_eq!(worker.wait().await.unwrap(), status);
++            });
++    }
++}
+-- 
+2.54.0
+

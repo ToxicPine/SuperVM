@@ -482,3 +482,11 @@ EOF or invalid input terminates the worker, including after activation;
 this is a liveness mechanism for a cooperating process, not isolation from
 an untrusted worker or proof of descendant teardown. Standalone use does
 not opt into the pipe and keeps its existing behavior.
+
+The supervisor-side `SupervisedChild` API owns the child and the exclusive
+pipe write end together. It sends one activation byte after the caller
+confirms readiness. To drain, it closes the pipe, waits for a bounded grace
+period, then force-stops if needed and waits for reaping. Cancelling an exit
+wait does not drop the child or pipe. A successful drain is evidence only
+for the direct child; a registration still needs worker isolation and a
+separate accounting of storage users and descriptors.
