@@ -340,3 +340,19 @@ Use `"$fixture/kernel"` and `"$fixture/private-map.json"` together with
 `--fdt-position end` and `nokaslr`. The artifact deliberately stays out
 of release outputs. Derivation evaluation and the map generator's
 synthetic tests passed; the artifact still needs a native build and boot.
+
+The fixture artifact also ships a minimal initramfs with a static
+BusyBox and an init that confirms userspace was reached. With the
+standalone patched crosvm on `PATH`, run the complete native fixture:
+
+```sh
+bash tests/native-arm64-seal.sh "$fixture" ./arm64-seal-evidence
+```
+
+The harness boots directly on KVM with no Snix, writable disk, or network.
+It records the guest DTB, crosvm and serial logs, private map, and before
+and after RAM mapping snapshots. It checks both the seal confirmation
+at the expected GPA and that init runs afterward. It intentionally
+uses the development-only unsandboxed private-RAM mode and checks no
+KSM behavior beyond the absence of merge eligibility. Neither the
+initramfs nor this harness is required by the release boot profile.
