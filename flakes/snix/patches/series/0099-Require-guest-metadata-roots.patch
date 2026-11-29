@@ -1,0 +1,116 @@
+From 3d53771c8d46d9b1960724bf2507191e553af538 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 01:16:58 +0000
+Subject: [PATCH] Require explicit roots for the guest metadata daemon
+
+---
+ snix/cli/nix-daemon/src/lib.rs | 70 +++++++++-------------------------
+ 1 file changed, 19 insertions(+), 51 deletions(-)
+
+diff --git a/snix/cli/nix-daemon/src/lib.rs b/snix/cli/nix-daemon/src/lib.rs
+index ec8eade7b..8334a010e 100644
+--- a/snix/cli/nix-daemon/src/lib.rs
++++ b/snix/cli/nix-daemon/src/lib.rs
+@@ -10,8 +10,7 @@ mod metadata_ready;
+ 
+ use clap::Parser;
+ use nix_compat::nix_daemon::{NixDaemonIO, handler::NixDaemon, worker_protocol::Trust};
+-use nix_daemon::{ReadOnlyDaemon, SnixDaemon};
+-use snix_build::buildservice;
++use nix_daemon::ReadOnlyDaemon;
+ use snix_cli::make_listener;
+ use snix_store::{
+     pathinfoservice::ClosureSnapshot,
+@@ -37,23 +36,12 @@ pub struct Cli {
+     #[clap(flatten)]
+     tracing_args: snix_tracing::TracingArgs,
+ 
+-    /// Build service URI.
+-    ///
+-    /// The following schemes are supported by the following services:
+-    ///
+-    /// * dummy: for a dummy build service
+-    ///
+-    /// * oci:/path/to/bundle for a OCI build service
+-    ///
+-    /// * bwrap:/path/to/bundle for a bubblewrap service
+-    ///
+-    /// * grpc+http://[::1]:8000, grpc+https://[::1]:8000 or grpc+unix:/path/to/socket
+-    ///   for a GRPC remote builder.
+-    #[arg(long, env, default_value = "dummy:")]
+-    build_service_addr: String,
+-
+     /// Serve an untrusted, read-only view of these host-authorized closure roots.
+-    #[arg(long = "closure-root", value_name = "STORE_PATH")]
++    #[arg(
++        long = "closure-root",
++        value_name = "STORE_PATH",
++        required_unless_present = "control_probe_socket"
++    )]
+     closure_roots: Vec<String>,
+ 
+     /// Accept this guest CID on a native vsock listener.
+@@ -147,7 +135,7 @@ async fn run(
+         blob_engine,
+         directory_service,
+         path_info_service,
+-        nar_calculation_service,
++        _nar_calculation_service,
+     ) = construct_services(cli.service_addrs).await?;
+ 
+     let token = if let Some(path) = cli.metadata_token_file {
+@@ -166,39 +154,19 @@ async fn run(
+     } else {
+         None
+     };
+-    if !cli.closure_roots.is_empty() {
+-        let snapshot =
+-            ClosureSnapshot::from_guest_roots(path_info_service.as_ref(), &cli.closure_roots)
+-                .await?;
+-        return serve_guest(
+-            ReadOnlyDaemon::new(snapshot, blob_engine, directory_service),
+-            GuestListener {
+-                address: cli.listen_args,
+-                peer_cid: cli.peer_cid,
+-                token,
+-                ready_file: cli.ready_file,
+-            },
+-            stopping,
+-        )
+-        .await;
+-    }
+-
+-    let build_service = buildservice::from_addr(
+-        &cli.build_service_addr,
+-        blob_engine.clone(),
+-        directory_service.clone(),
++    let snapshot =
++        ClosureSnapshot::from_guest_roots(path_info_service.as_ref(), &cli.closure_roots).await?;
++    serve_guest(
++        ReadOnlyDaemon::new(snapshot, blob_engine, directory_service),
++        GuestListener {
++            address: cli.listen_args,
++            peer_cid: cli.peer_cid,
++            token,
++            ready_file: cli.ready_file,
++        },
++        stopping,
+     )
+-    .await?;
+-
+-    let io = SnixDaemon::new(
+-        blob_engine,
+-        directory_service,
+-        path_info_service,
+-        nar_calculation_service,
+-        build_service,
+-        Vec::new(),
+-    );
+-    serve(io, cli.listen_args, true, None, None, None, stopping).await
++    .await
+ }
+ 
+ /// Listener settings for an already authorized guest store view.
+-- 
+2.54.0
+

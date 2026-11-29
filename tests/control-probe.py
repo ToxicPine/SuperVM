@@ -86,6 +86,14 @@ if __name__ == "__main__":
         (["nix-daemon", "--help"], "--control-probe-socket"),
     ]:
         assert expected in subprocess.check_output([sys.argv[1], *args], text=True, timeout=5)
+    with tempfile.TemporaryDirectory(prefix="svm-meta-", dir="/tmp") as work:
+        path = Path(work) / "unscoped.sock"
+        result = subprocess.run(
+            [sys.argv[1], "nix-daemon", "-l", path],
+            capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode == 2 and "--closure-root" in result.stderr, result.stderr
+        assert not path.exists(), "unscoped metadata listener published a socket"
     exercise(sys.argv[1], os.getuid(), authorized=True, crosvm=next(iter(sys.argv[2:]), None))
     exercise(sys.argv[1], os.getuid() ^ 1, authorized=False)
     uid = os.getuid()

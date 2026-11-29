@@ -154,8 +154,8 @@ snapshot directly as its root node provider. A requested shared-index
 configuration must fail if authorization cannot be established.
 
 The development CLI accepts repeated `--closure-root /nix/store/…` on
-both `snix store virtiofs` and `snix nix-daemon`. Virtio-fs requires at least
-one root and applies the resulting scope even with a shared index. The metadata daemon
+both `snix store virtiofs` and `snix nix-daemon`. Both guest endpoints require at least
+one root. Virtio-fs applies this scope even with a shared index. The metadata daemon
 accepts `--metadata-token-file` on a scoped Unix socket for local tests.
 On a native vsock listener, the CLI also requires `--peer-cid` and
 checks the accepted peer before reading the token.
