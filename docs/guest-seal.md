@@ -292,3 +292,19 @@ assume that Image and ELF placement are identical. A mismatched map
 must not broaden the selected ranges. Bundle generation does not yet
 automate this fixture map, and the ARM64 development bundle still
 defaults to no sealing.
+
+For the pinned crosvm end-of-RAM FDT placement, generate the fixture
+map with the matching build's uncompressed Image and unstripped vmlinux:
+
+```sh
+python3 super/kernel-image-ranges/arm64-fixture-map.py Image vmlinux \
+  --payload-base 0x80000000 > arm64-private-map.json
+```
+
+Pass the map to crosvm with `--fdt-position end --private-ram-map
+arm64-private-map.json --private-ram-seal --disable-sandbox` in a
+disposable trusted development VM. The generator adds the Image
+header's text offset and checks for the complete fixture page at the
+symbol-derived file offset. This check catches placement mistakes; it
+does not authenticate the artifacts. The synthetic test is
+`python3 tests/arm64-fixture-map.py`.
