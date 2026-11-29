@@ -178,3 +178,9 @@ The ARM64 development kernel selects 4 KiB guest pages explicitly, but
 its required host page-size field remains null until native combinations
 are qualified. Null does not mean that every size is supported. Neither
 descriptor is evidence that a native gate passed.
+
+On either native Linux architecture, `bash tests/native-boot-bundle.sh`
+realizes and checks the no-DAX boot bundle. On ARM64 it uses the explicit
+development-only build API and requires no sealing ranges in the result.
+This gate is separate from boot and does not require KVM. Its Linux runs
+remain unverified here.
