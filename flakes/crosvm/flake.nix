@@ -75,6 +75,7 @@
             ./patches/0025-test-native-kvm-slot-seal.patch
             ./patches/0026-test-arm64-image-private-ram.patch
             ./patches/0027-arm64-seal-mmio.patch
+            ./patches/0028-vsock-cid-pool.patch
 
 
 

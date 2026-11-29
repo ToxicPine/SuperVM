@@ -1,0 +1,119 @@
+From 684a683089e5c24a9ecb4e4da9b83f3d1cb06a4c Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 00:42:20 +0000
+Subject: [PATCH] crosvm: hold an operator-pool vsock CID reservation during
+ run
+
+---
+ src/crosvm/cmdline.rs   | 15 +++++++++++++++
+ src/crosvm/config.rs    |  4 ++++
+ src/crosvm/sys/linux.rs | 37 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 56 insertions(+)
+
+diff --git a/src/crosvm/cmdline.rs b/src/crosvm/cmdline.rs
+index e540988bf..5a709d3d4 100644
+--- a/src/crosvm/cmdline.rs
++++ b/src/crosvm/cmdline.rs
+@@ -2315,6 +2315,11 @@ pub struct RunCommand {
+     ///         virtio queue.
+     pub vsock: Option<VsockConfig>,
+ 
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[argh(option, arg_name = "DIRECTORY")]
++    /// hold an exclusive reservation for the configured vsock CID in a trusted host pool.
++    pub vsock_cid_pool: Option<PathBuf>,
++
+     #[cfg(feature = "vtpm")]
+     #[argh(switch)]
+     /// enable the virtio-tpm connection to vtpm daemon
+@@ -2822,6 +2827,16 @@ impl TryFrom<RunCommand> for super::config::Config {
+             vsock = Some(legacy_vsock_config);
+         }
+ 
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        if let Some(pool) = cmd.vsock_cid_pool {
++            let cid = vsock.as_ref().ok_or("`vsock-cid-pool` requires a built-in vsock device")?.cid;
++            let cid = u32::try_from(cid).map_err(|_| "vsock CID exceeds 32 bits")?;
++            if cid <= 2 || cid == u32::MAX {
++                return Err("cannot reserve a protocol-reserved vsock CID".into());
++            }
++            cfg.vsock_cid_reservation = Some((pool, cid));
++        }
++
+         // Windows enabled vsock with CID=3 by default.
+         #[cfg(windows)]
+         vsock.get_or_insert(VsockConfig::new(3));
+diff --git a/src/crosvm/config.rs b/src/crosvm/config.rs
+index 326cbbe83..abd55ffb8 100644
+--- a/src/crosvm/config.rs
++++ b/src/crosvm/config.rs
+@@ -705,6 +705,8 @@ pub struct Config {
+ 
+     #[cfg(any(target_os = "android", target_os = "linux"))]
+     pub private_ram_seal: bool,
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    pub vsock_cid_reservation: Option<(PathBuf, u32)>,
+     #[cfg(feature = "process-invariants")]
+     pub process_invariants_data_handle: Option<u64>,
+     #[cfg(feature = "process-invariants")]
+@@ -947,6 +949,8 @@ impl Default for Config {
+             private_ram_mergeable: false,
+             #[cfg(any(target_os = "android", target_os = "linux"))]
+             private_ram_seal: false,
++            #[cfg(any(target_os = "android", target_os = "linux"))]
++            vsock_cid_reservation: None,
+             #[cfg(feature = "process-invariants")]
+             process_invariants_data_handle: None,
+             #[cfg(feature = "process-invariants")]
+diff --git a/src/crosvm/sys/linux.rs b/src/crosvm/sys/linux.rs
+index 686431834..d1eb6e21c 100644
+--- a/src/crosvm/sys/linux.rs
++++ b/src/crosvm/sys/linux.rs
+@@ -2077,7 +2077,44 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
+     None
+ }
+ 
++// The pool directory and entries are provisioned by the host administrator.
++fn reserve_vsock_cid(pool: &Path, cid: u32) -> Result<File> {
++    use std::os::unix::fs::OpenOptionsExt;
++    let path = pool.join(cid.to_string());
++    let file = OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(&path)
++        .with_context(|| format!("open vsock CID reservation {}", path.display()))?;
++    anyhow::ensure!(
++        file.metadata()?.is_file(),
++        "vsock CID reservation is not a regular file"
++    );
++    base::flock(&file, base::FlockOperation::LockExclusive, true)
++        .with_context(|| format!("cannot exclusively reserve vsock CID {cid}"))?;
++    Ok(file)
++}
++
++#[test]
++fn vsock_cid_reservation_excludes_other_openers_until_drop() {
++    let pool = tempfile::tempdir().unwrap();
++    let path = pool.path().join("1024");
++    assert!(reserve_vsock_cid(pool.path(), 1024).is_err());
++    File::create(&path).unwrap();
++    let lease = reserve_vsock_cid(pool.path(), 1024).unwrap();
++    assert!(reserve_vsock_cid(pool.path(), 1024).is_err());
++    drop(lease);
++    assert!(reserve_vsock_cid(pool.path(), 1024).is_ok());
++    std::os::unix::fs::symlink(&path, pool.path().join("1025")).unwrap();
++    assert!(reserve_vsock_cid(pool.path(), 1025).is_err());
++}
++
+ pub fn run_config(cfg: Config) -> Result<ExitState> {
++    let _vsock_cid_reservation = cfg
++        .vsock_cid_reservation
++        .as_ref()
++        .map(|(pool, cid)| reserve_vsock_cid(pool, *cid))
++        .transpose()?;
+     // validate_config catches an explicitly selected non-KVM hypervisor. Resolve the implicit
+     // default here as well, before any VM state is created.
+     let hypervisor = cfg
+-- 
+2.54.0
+

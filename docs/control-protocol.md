@@ -417,3 +417,12 @@ does not unlink an existing file or another listener. Use a private
 per-session directory and remove stale paths only after verifying the
 previous worker is gone. The native component gate checks that an
 occupied endpoint path is preserved and does not publish readiness.
+
+Standalone crosvm can opt into the operator-provisioned host pool with
+`--vsock 1024 --vsock-cid-pool /run/supervm-cids`. All cooperating
+launchers must use the same stable files in a directory they cannot
+modify. crosvm opens the existing CID file without following a symlink
+and holds an exclusive, nonblocking lock through VM execution. An
+absent or busy entry fails startup. This is explicit CID selection,
+not a pool search, and the lock is not guest authorization or a Snix
+lease. Do not simultaneously pre-lock the same entry in a launcher.
