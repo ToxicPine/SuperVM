@@ -404,3 +404,10 @@ cancelling all client tasks, and joining them before giving up its
 storage context. The CLI allows up to two seconds for this path, then
 reports a shutdown timeout. This does not guarantee drainage of
 independent storage jobs or cover abrupt process termination.
+
+Both Snix virtio-fs entry points pass the advertised DAX window into
+the filesystem request handler. Setup requests outside that window
+are rejected before opening or materializing a blob. Unmap batches are
+checked in full before forwarding any operation. This checks host-page
+alignment and window overflow; it does not establish guest page-size
+compatibility or replace the VMM's independent mapping checks.
