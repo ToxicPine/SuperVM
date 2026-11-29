@@ -490,3 +490,10 @@ period, then force-stops if needed and waits for reaping. Cancelling an exit
 wait does not drop the child or pipe. A successful drain is evidence only
 for the direct child; a registration still needs worker isolation and a
 separate accounting of storage users and descriptors.
+
+In the registration fixture, preparing endpoints and activating them are
+distinct steps. The CID is reserved during preparation and marked active
+before the activation call. The wire `ready` reply is sent only after
+activation succeeds; failure drains the prepared endpoints before replying
+`endpoint_failed`. This ordering is tested, but the live probe still does
+not activate guest endpoints.
