@@ -22,7 +22,7 @@ checks, ARM64 shutdown ordering, and ARM64 seccomp updates.
   and arms the one-way boot sealing protocol. Selected ranges remain writable
   and **not** KSM-eligible during early kernel initialization.
 - When the guest kernel finishes early initialization and triggers the seal
-  handshake, crosvm stops all vCPUs, re-registers every private RAM KVM slot
+  handshake, crosvm stops all vCPUs, re-registers the selected private RAM KVM slots
   with `KVM_MEM_READONLY`, installs an MMIO write-trap over those GPAs, calls
   `mprotect(PROT_READ)` on the host mappings, rejects discard/zero/restore on
   sealed ranges, and only then applies `MADV_MERGEABLE`.
