@@ -19,6 +19,8 @@ boot = json.loads((bundle / "boot.json").read_text())
 assert boot["version"] == 1
 assert boot["architecture"] == "x86_64-linux"
 assert boot["daxMode"] == "never"
+assert boot["requiredHostPageBytes"] == boot["guestPageBytes"] == 4096
+assert boot["daxAllocationBytes"] is None
 assert boot["sealing"] == "x86-precomputed-ranges"
 assert boot["virtiofsTag"]
 assert not boot["storeOnDisk"]

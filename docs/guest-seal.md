@@ -171,3 +171,9 @@ already running and does not change its configuration. Capture evidence
 for both compatible guests after convergence. Positive KSM accounting
 proves that the tested private VMAs have merged pages, but does not
 identify which process shares those pages.
+
+The boot descriptor records the x86 profile's 4 KiB host and guest page
+requirements, and the 64 KiB allocation unit when DAX is enabled.
+The ARM64 boot-only descriptor has null page-size fields until its
+native combinations are qualified. Null does not mean that every size
+is supported. Neither descriptor is evidence that a native gate passed.
