@@ -3,7 +3,8 @@
 Initial test host: NixOS, Linux 6.18.62 x86_64, 4 KiB host pages,
 Determinate Nix 3.24.2 (Nix 2.35.3), 20 logical CPUs and 15 GiB RAM.
 The unprivileged launch account opened `/dev/kvm` read/write and
-`KVM_GET_API_VERSION` returned 12. The host also exposed
+`KVM_GET_API_VERSION` returned 12. Creating an empty VM succeeded, and
+KVM advertised read-only memory and 32,764 memslots. The host also exposed
 `/dev/vhost-vsock`; the KSM scanner reported `run=0` and was left unchanged.
 
 ## Reproduce
