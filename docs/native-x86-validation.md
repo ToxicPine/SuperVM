@@ -71,5 +71,33 @@ boot remains a separate test described in the [manual handoff](manual-metadata.m
   fixture, keeping raw smaps alongside the filtered check inputs. This
   verifies the seal transition and guest progress, not VMA-label accounting.
 
-Native two-component NixOS boot, guest DAX mappings, KSM merging, and ARM64
-hardware parity are still separate gates.
+### Direct guest without microvm.nix
+
+The replacement no-DAX NixOS guest booted on the same IdeaPad with the
+packaged crosvm and Snix binaries. The guest mounted the first ext4 disk
+at `/data`, the scoped virtio-fs lower store read-only with `dax=never`,
+and the merged Nix store as OverlayFS. It authenticated to the Snix
+metadata endpoint over vsock, queried its system closure, rejected a
+same-digest path alias, and added a file to its private writable store.
+After a clean power-off and a second boot using the same state image,
+the local Nix daemon still recognized the path and returned the same
+file bytes. Both VMM runs exited successfully. Both emitted a
+virtio-fs short-response warning on shutdown; broader shutdown and
+FORGET validation remain separate work. KSM was disabled; these were
+seal-only boots.
+
+To repeat, use the [manual boot procedure](manual-metadata.md) with a
+disposable state image and run `bash tests/native-guest-smoke.sh never`
+inside the guest. To check private upper-store persistence separately, run:
+
+```sh
+printf supervm-persistence > /tmp/svm-probe
+nix --extra-experimental-features nix-command store add-path /tmp/svm-probe
+```
+
+Record the printed path, shut the guest down normally, boot again with the
+same state image, and check both `nix path-info` and the file contents.
+Use no public network attachment with the development guest's root console.
+
+Guest DAX mappings, KSM merging, worker isolation, and ARM64 hardware
+parity are still separate gates.

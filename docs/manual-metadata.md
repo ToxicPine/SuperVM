@@ -111,8 +111,9 @@ crosvm run -m 1024 -c 2 --serial type=stdout,console=true,stdin=true \
 This selects sealing without KSM and requests no DAX window. It is not
 a parity test for either sharing mechanism. If crosvm returns, stop both
 listeners and wait for both before cleaning up or releasing the CID.
-The flags were checked against the pinned runner and seal patches; the
-full command sequence still needs a native Linux boot.
+The direct no-DAX guest has booted on the IdeaPad with these attachments;
+see the [native evidence](native-x86-validation.md) for the scoped
+metadata and upper-store persistence checks.
 
 Before running the recipe on Linux, run `bash tests/native-boot-bundle.sh`
 to build the no-DAX bundle and check its realized kernel, range manifest,

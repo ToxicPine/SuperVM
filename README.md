@@ -77,7 +77,8 @@ The bundle does not start a VM or provision storage. Use its `system` as
 the Snix closure root. A direct VMM invocation still needs a private state
 volume, virtio-fs and metadata endpoints, and a per-launch metadata credential
 appended to the base initrd. The bundle makes NixOS build outputs independent
-of those runtime inputs; the wrapper-free boot flow is not validated yet.
+of those runtime inputs. The direct no-DAX x86_64 boot passed on the
+IdeaPad; other profiles still have open validation gates.
 See the [manual metadata handoff](docs/manual-metadata.md) for the listener
 and private initrd steps.
 

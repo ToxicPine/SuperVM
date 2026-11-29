@@ -16,6 +16,9 @@ system=$(readlink -f /run/current-system)
 guest_page_size=$(getconf PAGESIZE)
 printf 'guest architecture: %s\nguest page size: %s\n' "$(uname -m)" "$guest_page_size"
 [[ $guest_page_size == 4096 ]]
+[[ $(findmnt -rn -M /data -o SOURCE,FSTYPE) == "/dev/vda ext4" ]]
+# There can be a second, read-only NixOS bind of the underlying overlay.
+[[ $(findmnt -n -f -M /nix/store -o FSTYPE) == overlay ]]
 [[ $(findmnt -n -M "$lower" -o FSTYPE) == virtiofs ]]
 findmnt -n -M "$lower" -o SOURCE,FSTYPE,OPTIONS
 options=$(findmnt -n -M "$lower" -o OPTIONS)
