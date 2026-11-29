@@ -245,3 +245,16 @@ outside all RAM and existing devices. Reuse report v1 without changing
 its byte format. Before enabling sharing, verify the actual loaded GPAs,
 FDT reservations, runtime text mutability, and KVM/host write protection
 on native ARM64. Passing the FDT regression alone proves none of these.
+
+Before wiring the ARM64 seal device, run the transport-independent KVM
+slot transition test from the applied crosvm source on native Linux:
+
+```sh
+cargo test --locked -p hypervisor --test boot_memory_seal
+```
+
+This exercises deletion and read-only re-registration of one of two
+adjacent private slots, retaining the original bytes and leaving the
+other host mapping writable. It deliberately creates no vCPU and
+disables KSM. It does not prove the behavior of guest writes, vCPU
+quiescence, the ARM64 MMIO transport, or page merging.
