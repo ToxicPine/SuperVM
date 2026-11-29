@@ -10,7 +10,7 @@ I/O device. An operator-provided map provisions the private candidate
 slots before boot; the guest chooses which whole slots to freeze. The
 launcher currently derives that map from the kernel range artifact, but
 crosvm does not compare the reported pages' contents with the artifact.
-ARM64 does not yet expose a seal device.
+ARM64 has an experimental VMM-only MMIO transport; no guest uses it yet.
 
 ## Candidate memory and policy
 
@@ -265,3 +265,13 @@ at the direct-boot RAM base. Run on Linux in the applied source with
 `cargo test --locked -p kernel_loader load_arm64_image_across_private_slot_boundaries`.
 It exercises the uncompressed Image loader without KVM, not the booted
 kernel, compressed or ELF paths, or FDT placement.
+
+Patch 0027 adds the VMM side of an explicit ARM64 `--private-ram-seal`
+fixture. It reserves a 4 KiB aperture from the architecture's platform
+MMIO pool before building devices and passes the address to the directly
+booted kernel as `supervm_seal_mmio=0x...`. This is development discovery,
+not an FDT binding. The little-endian 32-bit registers are status/submit
+at offset 0 and report words at offset 4, with the same values as x86.
+The fixture requires a 4 KiB host and is intended for a 4 KiB guest.
+ARM64 KSM mode is rejected. The current guest has no ARM64 reporter, so
+this is not a boot-sealing profile and no release outputs are enabled.
