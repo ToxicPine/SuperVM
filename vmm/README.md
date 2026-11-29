@@ -45,7 +45,7 @@ affecting other VMs.
 
 ```nix
 {
-  inputs.crosvm-super.url = "path:./flakes/crosvm";
+  inputs.crosvm-super.url = "path:./vmm";
 
   outputs = { nixpkgs, crosvm-super, ... }: {
     nixosConfigurations.host = nixpkgs.lib.nixosSystem {

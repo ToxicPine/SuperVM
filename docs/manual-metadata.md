@@ -32,7 +32,7 @@ ready, stop it and do not boot. From the SuperVM source checkout:
 
 ```sh
 IFS= read -r port <"$work/port"
-python3 super/boot/private-initrd.py \
+python3 nixos/boot/private-initrd.py \
   "$bundle/base-initrd" "$work/initrd" "$work/token" "$port"
 rm -- "$work/token"
 ```

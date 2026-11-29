@@ -1,7 +1,7 @@
 # crosvm and Snix control protocol
 
-Proposed version 1. The current shell launcher and per-VM scoped metadata
-listener do not implement the registration and lease contract below.
+Proposed version 1. Standalone guest endpoints and the probe do not implement
+production registration or the lease contract below.
 
 ## Ownership and authorization
 
@@ -160,17 +160,9 @@ accepts `--metadata-token-file` on a scoped Unix socket for local tests.
 On a native vsock listener, the CLI also requires `--peer-cid` and
 checks the accepted peer before reading the token.
 
-The development launcher passes the prepared system closure to both
-guest-facing workers. It starts a CID- and token-scoped metadata listener,
-waits for the kernel-assigned vsock port, and supplies the credential via
-the private initrd before launching crosvm. The guest relay sends the
-token on every connection. There is no shared-bridge fallback. Prepare
-guests again before launching, and shut down any previous deployment that
-still exposes the old shared bridge before testing isolation.
-
-This development path still uses shell ownership and a runtime-local CID reservation.
-It does not implement the registration/lease contract or establish
-crash-safe CID allocation and revocation described above.
+For direct composition, pass the prepared system closure to both workers
+and supply the CID and token via the [manual metadata handoff](manual-metadata.md).
+There is no shared-bridge fallback.
 
 ## Local protocol verification
 
@@ -195,60 +187,20 @@ binding, registration and revocation, or worker isolation.
 
 ### Private boot-data fixture
 
-`super/boot/private-initrd.py BASE OUTPUT TOKEN_FILE PORT` writes an
+`nixos/boot/private-initrd.py BASE OUTPUT TOKEN_FILE PORT` writes an
 exclusive mode-0600 image for a single launch. It preserves the base
 initrd and appends an aligned newc archive containing the root-only
 `/supervm-private/metadata` file (four-byte big-endian port followed by
 32 token bytes). The launch supervisor must keep the output in a private
 runtime directory, outside the Nix store, and remove it on teardown.
 The guest initrd must transfer the credential to root-only volatile
-storage before switching root. The launcher and guest module use this format. `bash tests/private-initrd.sh` verifies the layout and output
+storage before switching root. The direct boot recipe and guest module use this format. `bash tests/private-initrd.sh` verifies the layout and output
 permissions on Darwin, not Linux extraction or guest service startup.
 
-The development launcher now assigns the CID at launch and holds a
-nonblocking lock on a stable file in its private runtime directory. This
-coordinates launches using that directory. It is not a host-wide
-allocator: external or other-user collisions rely on the kernel's device
-reservation, and a failed device bind fails that launch. The production
-contract above still requires host-wide allocation and managed retry.
-
-The shell launcher applies a Linux parent-death signal to the directly
-launched crosvm runner and both per-VM Snix workers. It no longer scans
-all host processes for orphaned VMs. The upper-store lock serializes
-socket cleanup and is inherited by per-VM workers, not the shared
-castore. This does not supervise crosvm descendants as a group or replace
-the production control connection. The Linux process test is
-`python3 tests/owned-worker.py`; crash/restart and descriptor inheritance
-still require Linux validation.
-
-After opening the generated initrd, the launcher unlinks it before
-starting crosvm. Only the runner inherits the read descriptor (FD 5);
-the shell closes its copy after spawning the runner. The pinned Linux
-crosvm initrd loader uses `open_file_or_duplicate` for
-`/proc/self/fd/5`. The guest boot test must confirm the descriptor
-survives the actual runner/device setup. Re-prepare guests for
-the `private-boot-v1` runner contract.
-
-The development launcher now publishes an index on demand after ingestion.
-It uses two slots: the published slot and a slot available for rebuilding
-only when no filesystem worker holds its shared lock. Publication occurs
-after writing both index and coverage. Running workers retain their
-selected file and lock; when both slots are occupied, an uncovered
-closure cannot launch until a slot is released. This bounds generation
-count. Each build also limits individual output files to 256 MiB; this
-does not bound the index compiler’s in-memory graph or total castore size. `bash tests/index-generations.sh` exercises
-rotation and backpressure with a synthetic index on a host with GNU find
-and flock; native worker lock inheritance remains a separate test.
-
-The NixOS host module now optionally provides the managed CID pool:
+The NixOS host module can provision 256 stable root-owned CID lock files:
 import `nixosModules.host` and set `services.supervm.sharedCidPool = true`.
-Launchers reserve one of 256 stable root-owned files under
-`/run/supervm-cids`. When the pool exists, misconfiguration or exhaustion
-fails launch rather than falling back. Without it, the prototype explicitly
-reports that it is using runtime-local reservations outside the pool range.
-This coordinates participating launchers; external device collisions still
-fail at KVM/vsock setup, and registration leases and retry are not implemented.
-`bash tests/cid-pool.sh` checks lock contention, exhaustion, and reuse.
+Point crosvm at the pool with `--vsock-cid-pool /run/supervm-cids`.
+This does not replace the lease or vsock peer credentials.
 
 ### Live handshake probe
 
@@ -448,7 +400,7 @@ Run the fixture suite from the repository root on Apple Silicon:
 
 ```sh
 nix build --no-link --impure --expr \
-  '((builtins.getFlake ("path:" + toString ./flakes/snix)).lib.depotFor "aarch64-darwin").snix.cli.nix-daemon'
+  '((builtins.getFlake ("path:" + toString ./snix)).lib.depotFor "aarch64-darwin").snix.cli.nix-daemon'
 ```
 
 The fixture does not launch real guest endpoints and is not built into the

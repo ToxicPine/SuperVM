@@ -18,8 +18,8 @@ export NIX_CONFIG="${NIX_CONFIG:-}"$'\nextra-experimental-features = nix-command
 bash tests/crosvm-patch-stack.sh
 
 printf 'host: %s\npage size: %s\n' "$(uname -a)" "$(getconf PAGESIZE)"
-vmm=$(nix build --no-link --print-out-paths "path:./flakes/crosvm#packages.$system.crosvm-super")
-store=$(nix build --no-link --print-out-paths "path:./flakes/snix#packages.$system.snix")
+vmm=$(nix build --no-link --print-out-paths "path:./vmm#packages.$system.crosvm-super")
+store=$(nix build --no-link --print-out-paths "path:./snix#packages.$system.snix")
 printf 'crosvm: %s\nSnix: %s\n' "$vmm" "$store"
 
 python3 tests/vmm-cid-reservation.py "$vmm/bin/crosvm"

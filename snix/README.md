@@ -41,7 +41,7 @@ The flake exposes one Snix composition: FUSE inode eviction, crosvm's
 metadata index. There are no non-index or alternate-transport package variants.
 
 ```sh
-nix build ./flakes/snix#snix
+nix build ./snix#snix
 ```
 
 The flake exposes build candidates for `x86_64-linux` and `aarch64-linux`. It also exposes the Snix
@@ -49,8 +49,8 @@ libraries and `lib.depotFor` for consumers that need the full patched depot.
 
 ## Checks
 
-Run `nix flake check path:./flakes/snix` on the target host, or build a
-specific check with `nix build --no-link path:./flakes/snix#checks.<system>.castore-fs`.
+Run `nix flake check path:./snix` on the target host, or build a
+specific check with `nix build --no-link path:./snix#checks.<system>.castore-fs`.
 The castore filesystem check includes the pinned CA bundle for HTTPS channel
 tests. On Linux it enables `virtiofs` and uses the same FUSE and vhost ABI
 patches as the CLI; on Apple Silicon it exercises the portable filesystem
@@ -61,7 +61,7 @@ window over vhost-user.
 
 ```nix
 {
-  inputs.snix-super.url = "path:./flakes/snix";
+  inputs.snix-super.url = "path:./snix";
 
   outputs = { nixpkgs, snix-super, ... }: {
     nixosConfigurations.host = nixpkgs.lib.nixosSystem {

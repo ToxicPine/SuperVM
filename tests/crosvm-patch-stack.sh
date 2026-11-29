@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify the standalone package actually consumes all checked-in patches in order.
 set -euo pipefail
-cd "$(dirname -- "$0")/../flakes/crosvm"
+cd "$(dirname -- "$0")/../vmm"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 for patch in patches/*.patch; do basename -- "$patch"; done | LC_ALL=C sort >"$work/expected"

@@ -1,5 +1,10 @@
 # Rebased baseline status
 
+> Historical notes below describe increments of the rebase, including the
+> now-removed shell launcher. Use the [README](../README.md) and
+> [manual setup](manual-metadata.md) for current commands.
+
+
 The root lock records crosvm `4cfcb4055c6227cfbe57d7002858de58524ba02f`
 and Snix `1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92`. This is a candidate pair.
 
@@ -35,7 +40,7 @@ fuse-backend-rs 0.14.0 and the SHMEM bit correction on vhost 0.16.0.
 
 ```sh
 src=$(nix build --impure --no-link --print-out-paths --expr '
-  let f = builtins.getFlake ("path:" + toString ./flakes/snix);
+  let f = builtins.getFlake ("path:" + toString ./snix);
   in f.inputs.nixpkgs.legacyPackages.${builtins.currentSystem}.applyPatches {
     name = "snix-source-patched";
     src = f.inputs.snix-src;
@@ -43,7 +48,7 @@ src=$(nix build --impure --no-link --print-out-paths --expr '
   }')
 for system in x86_64-linux aarch64-linux; do
   drv=$(SNIX_PATCHED_SRC="$src" SNIX_TARGET="$system" nix eval --impure --raw --expr '
-    let f = builtins.getFlake ("path:" + toString ./flakes/snix);
+    let f = builtins.getFlake ("path:" + toString ./snix);
         system = builtins.getEnv "SNIX_TARGET";
         depot = import (builtins.toPath (builtins.getEnv "SNIX_PATCHED_SRC")) {
           localSystem = system;
@@ -62,7 +67,7 @@ a window in `never` mode.
 
 ```sh
 nix eval path:.#packages.x86_64-linux.snix.drvPath
-nix eval path:./flakes/crosvm#packages.aarch64-linux.crosvm-super.drvPath
+nix eval path:./vmm#packages.aarch64-linux.crosvm-super.drvPath
 bash -n super/cli/launch.sh
 git diff --check HEAD
 ```
@@ -118,7 +123,7 @@ page-size pair. `bash tests/boot-profile.sh` exercises both policy gates.
 ## Castore filesystem regression check
 
 ```sh
-nix build --no-link path:./flakes/snix#checks.aarch64-darwin.castore-fs
+nix build --no-link path:./snix#checks.aarch64-darwin.castore-fs
 ```
 
 The flake check includes the pinned CA bundle as `SSL_CERT_FILE` in
@@ -220,7 +225,7 @@ the CLI test build (substitute the desired host system) with:
 
 ```sh
 nix build --no-link --impure --expr '
-  ((builtins.getFlake ("path:" + toString ./flakes/snix)).lib.depotFor "aarch64-darwin")
+  ((builtins.getFlake ("path:" + toString ./snix)).lib.depotFor "aarch64-darwin")
     .snix.crates.workspaceMembers.snix-cli-store.build.override { runTests = true; }
 '
 ```
@@ -355,7 +360,7 @@ index generation, DAX policy inspection, and offline cache pruning:
 
 ```sh
 out=$(nix build --no-link --print-out-paths --impure --expr '
-  let f = builtins.getFlake ("path:" + toString ./flakes/snix);
+  let f = builtins.getFlake ("path:" + toString ./snix);
   in f.lib.snixCliFor (f.lib.depotFor "aarch64-darwin")
     f.inputs.nixpkgs.legacyPackages.aarch64-darwin')
 export PATH="$out/bin:$PATH"

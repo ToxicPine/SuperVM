@@ -1,15 +1,15 @@
 {
-  description = "Boot a NixOS microVM from one directory of persistent state.";
+  description = "crosvm and Snix components for memory-efficient NixOS guests.";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    snix.url = "path:./flakes/snix";
+    snix.url = "path:./snix";
     snix.inputs.nixpkgs.follows = "nixpkgs";
 
     microvm-super.url = "github:ToxicPine/microvm.nix/supervm";
     microvm-super.inputs.nixpkgs.follows = "nixpkgs";
 
-    crosvm-super.url = "path:./flakes/crosvm";
+    crosvm-super.url = "path:./vmm";
     crosvm-super.inputs.nixpkgs.follows = "nixpkgs";
   };
 
@@ -22,7 +22,6 @@
       crosvm-super,
     }:
     let
-      sourceFlake = nixpkgs.lib.cleanSource ./.;
       systems = [
         "x86_64-linux"
       ];
@@ -30,7 +29,7 @@
 
       defaultGuestConfigurationFor =
         system:
-        import ./super/default-guest.nix {
+        import ./nixos/default-guest.nix {
           inherit nixpkgs system;
         };
 
@@ -38,18 +37,11 @@
         crosvm = crosvm-super.packages.${prev.stdenv.hostPlatform.system}.crosvm-super;
       };
 
-      templateModules = import ./super/template.nix {
+      templateModules = import ./nixos/template.nix {
         overlayStoreModule = self.nixosModules.overlayStore;
         microvm = microvm-super;
       };
 
-      supervmLauncherFor =
-        system:
-        nixpkgs.legacyPackages.${system}.callPackage ./super/supervm.nix {
-          inherit (snix.packages.${system}) snix;
-          crosvm = crosvm-super.packages.${system}.crosvm-super;
-          self = sourceFlake;
-        };
 
     in
     {
@@ -57,14 +49,13 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          guestKernel = import ./super/guest-kernel.nix {
+          guestKernel = import ./nixos/guest-kernel.nix {
             inherit (pkgs) lib linux_latest;
           };
         in
         {
           inherit (snix.packages.${system}) snix;
 
-          supervm = supervmLauncherFor system;
           guest-boot-artifacts = self.lib.supervm.mkBootArtifacts { inherit system; };
           guest-boot-artifacts-no-dax = self.lib.supervm.mkBootArtifacts {
             inherit system;
@@ -80,7 +71,7 @@
 
           inherit (crosvm-super.packages.${system}) crosvm-super;
 
-          guest-kernel-image-ranges = pkgs.callPackage ./super/kernel-image-ranges {
+          guest-kernel-image-ranges = pkgs.callPackage ./nixos/kernel-image-ranges {
             inherit guestKernel;
           };
         }
@@ -93,43 +84,29 @@
       nixosModules.host =
         { lib, pkgs, ... }:
         {
-          imports = [ ./super/host.nix ];
-          services.supervm.launcherPackage = lib.mkDefault (
-            supervmLauncherFor pkgs.stdenv.hostPlatform.system
-          );
+          imports = [ ./nixos/host.nix ];
           services.supervm.snixPackage = lib.mkDefault snix.packages.${pkgs.stdenv.hostPlatform.system}.snix;
         };
-      nixosModules.overlayStore = ./super/overlay-store.nix;
+      nixosModules.overlayStore = ./nixos/overlay-store.nix;
 
       overlays.default = vmPackagesOverlay;
 
       apps = forAllSystems (system: {
-        default = self.apps.${system}.supervm;
         vmm = {
           type = "app";
           program = "${self.packages.${system}.crosvm-super}/bin/crosvm";
-          meta.description = "Run crosvm directly, without the SuperVM launcher";
+          meta.description = "Run the crosvm-based VMM directly";
         };
         snix = {
           type = "app";
           program = "${self.packages.${system}.snix}/bin/snix";
           meta.description = "Run the Snix storage and guest-serving CLI directly";
         };
-        supervm = {
-          type = "app";
-          program = "${self.packages.${system}.supervm}/bin/supervm";
-          meta.description = "Boot a SuperVM with persistent private state";
-        };
       });
 
-      # The prepare commands use this narrow evaluation API at run time so
-      # runner construction stays pinned to this flake's inputs.
       lib = {
-        # Explicit development entry point only; not a release package or app.
-        supervm.arm64DevelopmentLauncher = supervmLauncherFor "aarch64-linux";
-
         supervm.arm64DevelopmentKernel =
-          import ./super/arm64-boot-kernel.nix {
+          import ./nixos/arm64-boot-kernel.nix {
             inherit (nixpkgs.legacyPackages.aarch64-linux) lib linux_latest;
           };
 
@@ -138,22 +115,11 @@
           let
             pkgs = nixpkgs.legacyPackages.aarch64-linux;
           in
-          pkgs.callPackage ./super/kernel-image-ranges/arm64-fixture.nix {
+          pkgs.callPackage ./nixos/kernel-image-ranges/arm64-fixture.nix {
             guestKernel = self.lib.supervm.arm64DevelopmentKernel;
           };
 
-        supervm.mkBootArtifacts =
-          args:
-          self.lib.supervm.mkRunner (
-            args
-            // {
-              bootArtifactsOnly = true;
-              upperStoreDir = "/unused-supervm-state";
-              lowerStoreFsSocket = "/unused-supervm-fs.sock";
-            }
-          );
-
-        supervm.mkRunner = import ./super/mk-runner.nix {
+        supervm.mkBootArtifacts = import ./nixos/mk-boot-artifacts.nix {
           inherit (nixpkgs) lib;
           inherit
             templateModules
@@ -177,17 +143,12 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          crosvmSuper = crosvm-super.packages.${system}.crosvm-super;
-          crosvmSuperCli = pkgs.runCommand "crosvm-super-cli" { } ''
-            mkdir -p "$out/bin"
-            ln -s ${crosvmSuper}/bin/crosvm "$out/bin/crosvm-super"
-          '';
         in
         {
           default = pkgs.mkShell {
             packages = [
               snix.packages.${system}.snix
-              crosvmSuperCli
+              self.packages.${system}.crosvm-super
             ];
           };
         }

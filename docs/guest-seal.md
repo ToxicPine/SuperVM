@@ -297,7 +297,7 @@ For the pinned crosvm end-of-RAM FDT placement, generate the fixture
 map with the matching build's uncompressed Image and unstripped vmlinux:
 
 ```sh
-python3 super/kernel-image-ranges/arm64-fixture-map.py Image vmlinux \
+python3 nixos/kernel-image-ranges/arm64-fixture-map.py Image vmlinux \
   --payload-base 0x80000000 > arm64-private-map.json
 ```
 

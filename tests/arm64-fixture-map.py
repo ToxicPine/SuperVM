@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 
 module = runpy.run_path(str(Path(__file__).resolve().parents[1] /
-                            "super/kernel-image-ranges/arm64-fixture-map.py"))
+                            "nixos/kernel-image-ranges/arm64-fixture-map.py"))
 fixture_map = module["fixture_map"]
 page = module["PAGE"]
 symbols = {"_text": 0x100000, "supervm_fixture_page": 0x102000}

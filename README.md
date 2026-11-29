@@ -1,17 +1,33 @@
 # SuperVM
 
-> [!WARNING]
-> Experimental. The rebased stack has not passed native KVM release gates.
-> ARM64 is an opt-in development path with sealing and DAX disabled.
+SuperVM runs NixOS guests using two independently runnable binaries:
+a crosvm-based VMM and a Snix tool/daemon.
 
-SuperVM is a memory-optimized runner for heterogeneous NixOS guests.
-It shares authorized package data through Snix and gives each guest its own
-writable upper store and state image.
+> [!WARNING]
+> Experimental. Production endpoint registration and native KVM release
+> gates are not complete. The ARM64 boot profile is an opt-in development
+> path without sealing or DAX; a separate ARM64 seal fixture is available.
+
+| Directory | Responsibility |
+| --- | --- |
+| [`vmm/`](vmm/) | crosvm build, virtual devices, guest memory, boot, and sealing |
+| [`snix/`](snix/) | Snix build, closure ingestion, storage, virtio-fs, and Nix protocol service |
+| [`nixos/`](nixos/) | NixOS host and guest modules, boot artifacts, guest kernel patches |
+| [`tests/`](tests/) | Component, protocol, and native Linux/KVM validation |
+| [`docs/`](docs/) | Design, verification evidence, and migration |
+
+On x86_64 Linux with Nix flakes enabled:
 
 ```console
-nix run .#supervm -- prepare ./my-vm
-nix run .#supervm -- launch ./my-vm
+nix run .#vmm -- --help
+nix run .#snix -- --help
+nix build .#guest-boot-artifacts-no-dax --out-link boot-artifacts
 ```
+
+`snix store` prepares storage and serves virtio-fs; `snix nix-daemon` serves
+guest metadata. Both are subcommands of the same binary. Run the VMM with
+explicit boot inputs and device endpoints. There is no `supervm prepare`
+or `supervm launch` wrapper on this branch.
 
 ## What is shared
 
@@ -29,135 +45,7 @@ against timing or cache side channels. The x86_64 prototype also disables
 crosvm sandboxing for its private boot memory path; do not deploy it as a
 production boundary for mutually untrusted guests.
 
-## Run it
-
-Use an x86_64 Linux host with Nix flakes and KVM to exercise the experimental
-sealed-boot profile. See the [integration status](docs/milestone-1-status.md)
-for verification and the opt-in ARM64 procedure.
-
-Preparation builds the guest and adds its packages to the shared store.
-Launching boots that prepared guest with the state folder as its private layer.
-
-Prepare first:
-
-```console
-nix run .#supervm -- prepare ./vm-a
-nix run .#supervm -- prepare ./vm-b
-```
-
-Then, start the VMs in two terminals:
-
-```console
-nix run .#supervm -- launch ./vm-a
-nix run .#supervm -- launch ./vm-b
-```
-
-The optional `--profile` flag selects a NixOS configuration:
-
-```console
-nix run .#supervm -- prepare --profile ./machines#web ./vm-web
-nix run .#supervm -- launch ./vm-web
-```
-
-`launch` boots the last successfully prepared runner without evaluating the
-guest again.
-
-A guest profile can also set deployment sizing before preparation:
-
-```nix
-{
-  microvm.mem = 1024; # MiB of guest RAM
-  microvm.vcpu = 2;
-  supervm.stateVolumeMiB = 8192; # initial capacity of state.img
-}
-```
-
-The private state volume defaults to 4096 MiB. Re-preparing changes the
-runner but does not resize an existing image. Use a fresh state directory
-to test a new capacity without modifying the existing VM's data.
-
-For networking, attach a pre-created Linux TAP device by name:
-
-```nix
-microvm.interfaces = [{
-  type = "tap";
-  id = "svm-web";
-  mac = "02:00:00:00:00:01";
-}];
-```
-
-Create the TAP on the host for the account running SuperVM, attach it to
-an existing bridge, and bring it up before launch. SuperVM does not create
-the bridge or configure addressing. Use a distinct TAP and MAC per guest
-and configure guest addressing in the profile. Test on an isolated bridge
-before exposing the guest to another network.
-
-`launch --dax-window=BYTES` sets the DAX window size (default 1 GiB). It
-costs the guest 16 MiB of RAM per GiB, so size it to the files a guest maps at
-once, not to the store:
-
-```console
-nix run .#supervm -- launch --dax-window=536870912 ./vm-a
-```
-
-Select `--dax=never`, `--dax=inode` (the default), or `--dax=always` while
-preparing:
-
-```console
-nix run .#supervm -- prepare --dax=always ./vm-a
-nix run .#supervm -- launch ./vm-a
-```
-
-### Run the shared Snix store as a NixOS user service
-
-Import `nixosModules.host` and set `services.supervm.managedStore = true`.
-After stopping any existing local SuperVM launches, start the service as
-the same user who runs SuperVM:
-
-```console
-systemctl --user start supervm-store.service
-export SUPERVM_STORE_MODE=managed
-supervm prepare ./my-vm
-supervm launch ./my-vm
-```
-
-The service owns the default `~/.local/state/supervm-v2` store and exposes
-its administrative socket only to that user. Managed mode does not fall
-back to starting a local daemon; don't mix both modes against the same
-database. It changes shared store process ownership only: per-VM metadata
-and filesystem workers still launch with the VM, and local gRPC is still
-used. Native systemd and KVM runtime validation is pending.
-
-To run an already prepared guest in its own user-service cgroup, add
-`services.supervm.guests.web.stateDirectory = "/absolute/path/to/my-vm";`
-to the host configuration. Then run
-`systemctl --user start supervm-guest-web.service`. The unit starts the
-store dependency and stops if that dependency goes away. It never prepares
-or rebuilds the guest. Use `journalctl --user -u supervm-guest-web.service`
-for console output; the unit does not provide an interactive console.
-
-Guest user units enable memory, CPU, I/O, and task accounting. Limits are
-optional and unset by default. For example:
-
-```nix
-services.supervm.guests.web = {
-  stateDirectory = "/absolute/path/to/my-vm";
-  memoryMaxMiB = 1536;
-  cpuQuotaPercent = 175;
-  tasksMax = 128;
-};
-```
-
-These limits apply to the whole guest unit, including crosvm and its per-VM
-Snix workers, not to guest RAM alone. The managed shared store is a different
-unit. Inspect both with `systemctl --user show UNIT -p ControlGroup -p MemoryCurrent -p CPUUsageNSec -p TasksCurrent`.
-Cgroup memory numbers report charges, not a fair division of shared pages:
-a shared cache page can be charged to one unit while other guests use it.
-Do not sum per-process RSS or treat a guest's cgroup charge as its private
-memory; measure the whole deployment separately. Test limits on the target
-host before enabling them, especially when starting several guests together.
-
-### Build boot artifacts without a launcher
+## Build and boot a guest
 
 On x86_64 Linux, build the default guest bundle with
 `nix build .#guest-boot-artifacts --out-link boot-artifacts`. This builds
@@ -187,15 +75,18 @@ See the [manual metadata handoff](docs/manual-metadata.md) for the listener
 and private initrd steps.
 
 
-On x86_64 Linux, `nix run .#vmm -- --help` and
-`nix run .#snix -- --help` invoke the packaged crosvm and Snix binaries
-directly, without the prototype launcher. The Snix package installs one
-executable: `snix store` handles storage preparation and virtio-fs, and
-`snix nix-daemon` serves guest metadata. They are subcommands of the same
-binary, not wrapper-dispatched programs. Snix can run independently of a
-VM; crosvm takes explicit boot inputs and device endpoints. These entry
-points do not yet automate registration, state volume setup, or metadata
-credentials.
+Native boot instructions are in the [manual handoff](docs/manual-metadata.md).
+For an optional private administrative store service or shared CID pool,
+import `nixosModules.host` and enable `services.supervm.managedStore` or
+`services.supervm.sharedCidPool` respectively. Start the administrative
+store with `systemctl --user start supervm-store.service`. This does not
+start a VMM or provision per-VM guest endpoints.
+
+## Verify the components
+
+Run `bash tests/native-components.sh` on native Linux. See the
+[integration status](docs/milestone-1-status.md) for what has and has not
+been verified.
 
 To smoke-test Snix preparation without crosvm, put the patched `snix` and
 `nix` on PATH and run
@@ -213,4 +104,3 @@ for key rotation; each entry must verify against at least one supplied key.
 This command reads the realized paths from the local Nix store; it does not
 fetch NARs from the cache. Without the flag, it verifies newly ingested NAR
 bytes against the supplied metadata but does not authenticate the manifest.
-The prototype launcher does not currently set a signature policy.

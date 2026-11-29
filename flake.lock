@@ -28,11 +28,11 @@
         ]
       },
       "locked": {
-        "path": "./flakes/crosvm",
+        "path": "./vmm",
         "type": "path"
       },
       "original": {
-        "path": "./flakes/crosvm",
+        "path": "./vmm",
         "type": "path"
       },
       "parent": []
@@ -91,11 +91,11 @@
         "snix-src": "snix-src"
       },
       "locked": {
-        "path": "./flakes/snix",
+        "path": "./snix",
         "type": "path"
       },
       "original": {
-        "path": "./flakes/snix",
+        "path": "./snix",
         "type": "path"
       },
       "parent": []

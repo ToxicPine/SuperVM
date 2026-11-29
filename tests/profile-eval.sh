@@ -13,30 +13,18 @@ cat >"$work/flake.nix" <<PROFILE
         system = "x86_64-linux";
         modules = [ {
           system.stateVersion = "24.05";
-          microvm.mem = 1024;
-          microvm.vcpu = 2;
           supervm.stateVolumeMiB = 8192;
-          microvm.interfaces = [ {
-            type = "tap";
-            id = "svm-test";
-            mac = "02:00:00:00:00:01";
-          } ];
         } ];
       };
   };
 }
 PROFILE
-drv=$(PROFILE="path:$work" nix eval --impure --raw --expr '
+PROFILE="path:$work" nix eval --impure --json --expr '
   let f = builtins.getFlake ("path:" + toString ./.);
-  in (f.lib.supervm.mkRunner {
-    upperStoreDir = "/var/lib/supervm/fixture";
-    lowerStoreFsSocket = "/run/supervm/fixture.sock";
+  in (f.lib.supervm.mkBootArtifacts {
+    daxMode = "never";
     profile = { flakeRef = builtins.getEnv "PROFILE"; attribute = "fixture"; };
-  }).drvPath')
-script=$(nix derivation show "$drv" | jq -er '
-  .derivations[] | (.inputs.drvs // .inputDrvs) | keys[] | select(endswith("-microvm-run.drv"))')
-[[ $script == /* ]] || script="/nix/store/$script"
-nix derivation show "$script" | jq -er '.derivations[].env.text' >"$work/run"
-grep -Fq 'truncate -s 8192M' "$work/run"
-grep -Fq 'tap-name=svm-test' "$work/run"
-grep -Fq -- 'run -m 1024 -c 2' "$work/run"
+  }).bootDescriptor' | jq -e '
+    .architecture == "x86_64-linux" and .daxMode == "never" and
+    (.volumes | length) == 1 and .volumes[0].initialSizeMiB == 8192 and
+    (.volumes[0] | has("image") | not)'

@@ -35,6 +35,8 @@ nix eval --impure --expr '
     assert builtins.length boot.volumes == 1;
     assert state.initialSizeMiB == 4096 && state.fsType == "ext4";
     assert !state.readOnly && !(state ? image);
+    assert builtins.attrNames apps == [ "snix" "vmm" ];
+    assert !(pkgs ? supervm);
     assert apps.vmm.type == "app";
     assert apps.snix.type == "app";
     assert apps.vmm.program == "${pkgs.crosvm-super}/bin/crosvm";

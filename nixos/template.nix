@@ -11,21 +11,10 @@
 }:
 
 {
-  # Host directory holding this VM's upper store: the paths it writes, their
-  # database, and its profiles. The counterpart to the shared castore that
-  # backs the lower store. Its contents are our business, not the caller's -
-  # the command-line contract is only that the directory holds one VM's state
-  # as a unit.
-  upperStoreDir,
-
-  # Host-side socket serving this VM's view of the lower store's contents.
-  lowerStoreFsSocket,
-
-  # Architecture-specific boot kernel selected by the runner. The ARM64
-  # development kernel is only allowed with an ordinary-read mount.
+  # Architecture-specific boot kernel.
   guestKernel,
 
-  # DAX policy selected by the wrapper.
+  # DAX policy selected when building the guest.
   daxMode,
 }:
 
@@ -49,22 +38,13 @@
       lib,
       ...
     }:
-    let
-      isX86_64 = pkgs.stdenv.hostPlatform.system == "x86_64-linux";
-      guestKernelImageRanges = pkgs.callPackage ./kernel-image-ranges {
-        guestKernel = config.microvm.kernel;
-      };
-    in
     {
       supervm = {
         enable = true;
 
-        # The share itself is declared by the guest module; all this supplies
-        # is where to reach the server the wrapper is running.
-        inherit lowerStoreFsSocket;
+        # The direct host command supplies the real backend endpoint.
+        lowerStoreFsSocket = "/unused-supervm-fs.sock";
 
-        # Crosvm asks the vhost-user backend for its shared-memory window.
-        # Supplying the VMM-sized Alioth value is rejected by its runner.
         dax = {
           mode = daxMode;
           window = null;
@@ -111,37 +91,16 @@
         # asking. Reporting is on by default for the same reason DAX is: a
         # guest that keeps every page it ever touched defeats the point.
         balloon = true;
-        # The wrapper starts each runner in a private per-VM runtime directory,
-        # making this relative control-socket name unique without embedding a
-        # host runtime path in the Nix derivation.
-        socket = "crosvm.sock";
-
-        crosvm.extraArgs = [
-          "--balloon-page-reporting"
-        ]
-        ++ lib.optionals (config.supervm.dax.mode != "never") [
-          "--require-fs-shmem"
-          lowerStoreFsSocket
-        ]
-        ++ lib.optionals isX86_64 [
-          "--disable-sandbox"
-          "--private-ram-map"
-          "${guestKernelImageRanges}/ranges.json"
-          "--private-ram-mergeable"
-        ];
-
-        # Carries the Nix daemon protocol to the shared lower store. A unix
-        # socket cannot be reached across virtio-fs, since connect() resolves
-        # to an inode and the guest kernel has no listener bound to the host's.
-        vsock.cid = 2147483647; # Placeholder replaced in the generated runner.
+        # Set the guest's vsock transport up; the actual CID is selected by crosvm.
+        vsock.cid = 2147483647;
 
         # The overlay's upper layer, on a real filesystem. OverlayFS needs an
         # upper supporting trusted.*/user.* xattrs and valid d_type, which
-        # rules out handing it over virtio-fs. microvm.nix creates and formats
-        # the image if absent, so a fresh directory needs no preparation.
+        # rules out handing it over virtio-fs. This image name is only
+        # an input to microvm.nix's guest-volume configuration.
         volumes = [
           {
-            image = "${upperStoreDir}/state.img";
+            image = "state.img";
             mountPoint = config.supervm.dataDir;
             size = config.supervm.stateVolumeMiB;
           }
