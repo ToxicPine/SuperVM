@@ -1,7 +1,8 @@
 # crosvm and Snix control protocol
 
-Proposed version 1. Standalone guest endpoints and the probe do not implement
-production registration or the lease contract below.
+The standalone metadata attachment below is implemented. The framed
+protocol describes the future combined registration of both endpoints.
+Its current probe exercises hello and fails closed on registration.
 
 ## Ownership and authorization
 
@@ -13,7 +14,7 @@ configuration.
 
 A host operator prepares a versioned manifest containing the VM identity,
 trust domain, exact closure roots, sharing policy revision and DAX mode,
-and the kernel and range-manifest artifact identities. Snix admits the
+and the guest boot artifact identities. Snix admits the
 manifest under the policy configured for the authenticated host caller.
 Snix resolves the closure before admitting the VM and retains its exact
 authorized path set. A session uses the same set for Nix metadata and
@@ -39,7 +40,7 @@ Replies carry an operation name and use stable error codes such as
 | Request | Behavior |
 | --- | --- |
 | `hello { version }` | Select version 1 or fail before allocating resources. |
-| `register { manifest_id, cid, instance_id }` | Authorize the manifest, reserve the CID in Snix, pin roots and the index, and start an isolated virtio-fs worker. Return `ready { fs_socket, index_generation, metadata_port, metadata_token }` after both endpoints can serve the session. |
+| `register { manifest_id, cid, instance_id }` | Authorize the manifest, reserve the CID in Snix, pin roots and the index, and start an isolated virtio-fs worker. Return `ready { fs_socket, index_generation, metadata_port }` after both endpoints can serve the session. |
 | `release {}` | Withdraw the authority, close guest connections, stop the worker, and drop generation and root leases. Return `released` after teardown. |
 
 crosvm generates a fresh random instance ID on every start. It binds the
@@ -85,31 +86,35 @@ active lease: an otherwise idle VM must not lose authority. Release
 completion can be timed out by the client without permitting the server
 to skip draining.
 
-## Guest metadata authentication
+## Standalone metadata attachment
 
-Snix generates a fresh 32-byte random token for each registration. The
-VMM supplies the port and token to that instance before boot through
-private boot data. Keep the token out of command-line arguments, logs,
-prepared artifacts, the shared store, and all KSM-eligible pages. A
-root-only guest relay opens vsock and writes the fixed-size token before
-forwarding the ordinary Nix daemon byte stream from its local Unix socket.
+Run Snix with `--vm-socket PATH` in an operator-owned private directory,
+then pass that path to crosvm using `--snix-metadata-socket PATH`. The
+listener accepts one same-UID Unix peer. A trusted crosvm process reserves
+its CID on the actual vhost-vsock device before connecting.
 
-Snix reads the preface under a short deadline and limits the number of
-pending handshakes per CID and globally. It checks the token in constant
-time against the active session for the peer CID. The authorization
-context and its cancellation signal are captured together before dispatch.
-After revocation, a reconnect requires the new session's token. The
-token gives authority only to the session's existing read-only store view.
+The VMM sends the CID as four big-endian bytes with one `SCM_RIGHTS`
+descriptor for that device. Snix binds a host vsock listener and returns
+its port as four big-endian bytes. The connection then stays open as
+the lifetime signal. The VMM adds `supervm.metadata_port=PORT` to the
+kernel command line. The guest relay forwards the ordinary Nix worker
+protocol over vsock. Snix checks the kernel-reported peer CID and serves
+the already authorized closure as a read-only view.
+
+On Unix EOF, Snix stops accepting and cancels its client tasks. Each
+client holds a reference to the reserved vhost-vsock descriptor until
+it exits. The kernel therefore keeps the CID reserved during teardown,
+including after a VMM crash. On Snix exit the metadata service
+disconnects. The VMM retains its own device and may continue running.
+A replacement session uses a new attachment socket.
 
 ## CID and crash lifecycle
 
-crosvm allocates a CID by taking an exclusive lock on a stable file in
-the host-wide allocator directory. All supported launchers use the same
-directory and keep the lock files in place. Skip reserved CIDs. If device
-binding reports an external collision, release the candidate and try
-another. The VMM holds the lock until it has stopped vCPUs, closed its
-vsock device and finished Snix teardown. The kernel device reservation
-covers launchers outside the cooperative allocator.
+Use the kernel vhost-vsock reservation to prevent CID reuse. The
+optional host CID lock pool also coordinates candidate selection across
+cooperating launchers. A host must use an unreserved CID and keep the
+reservation through metadata teardown. The standalone attachment holds
+the kernel device directly.
 
 Snix binds each active CID to exactly one live registration. On accept,
 it captures that registration's instance and authorization context.
@@ -154,53 +159,21 @@ snapshot directly as its root node provider. A requested shared-index
 configuration must fail if authorization cannot be established.
 
 The development CLI accepts repeated `--closure-root /nix/store/…` on
-both `snix store virtiofs` and `snix nix-daemon`. Both guest endpoints require at least
-one root. Virtio-fs applies this scope even with a shared index. The metadata daemon
-accepts `--metadata-token-file` on a scoped Unix socket for local tests.
-On a native vsock listener, the CLI also requires `--peer-cid` and
-checks the accepted peer before reading the token.
-
-For direct composition, pass the prepared system closure to both workers
-and supply the CID and token via the [manual metadata handoff](manual-metadata.md).
-There is no shared-bridge fallback.
+both `snix store virtiofs` and `snix nix-daemon`. Both guest endpoints
+require a root. Virtio-fs applies the scope even with a shared index.
+For direct composition see the [manual metadata handoff](manual-metadata.md).
 
 ## Local protocol verification
-
-On November 28, 2026, the patched Nix daemon CLI built on Apple Silicon
-Darwin. The Unix-socket smoke test with a real Nix client verified that:
-
-- Startup rejected 31- and 33-byte token files.
-- A client without a preface timed out, and a client with a wrong token
-  was rejected before the Nix handshake.
-- A client with the right token queried allowed metadata and retrieved a
-  byte-identical NAR. The token did not grant access to another imported
-  path, to a same-digest path alias, or to uploads.
 
 ```sh
 bash tests/scoped-store.sh /path/to/bin/snix
 ```
 
-The test needs Nix and Python 3.8 or later (`PYTHON` can select the
-interpreter). The Python relay is only a local test fixture. This verifies
-the token preface and closure scope, not the Linux vsock connection, CID
-binding, registration and revocation, or worker isolation.
-
-### Private boot-data fixture
-
-`nix/tooling/private-initrd.py BASE OUTPUT TOKEN_FILE PORT` writes an
-exclusive mode-0600 image for a single launch. It preserves the base
-initrd and appends an aligned newc archive containing the root-only
-`/supervm-private/metadata` file (four-byte big-endian port followed by
-32 token bytes). The launch supervisor must keep the output in a private
-runtime directory, outside the Nix store, and remove it on teardown.
-The guest initrd must transfer the credential to root-only volatile
-storage before switching root. The direct boot recipe and guest module use this format. `bash tests/private-initrd.sh` verifies the layout and output
-permissions on Darwin, not Linux extraction or guest service startup.
-
-The NixOS host module can provision 256 stable root-owned CID lock files:
-import `nixosModules.host` and set `services.supervm.sharedCidPool = true`.
-Point crosvm at the pool with `--vsock-cid-pool /run/supervm-cids`.
-This does not replace the lease or vsock peer credentials.
+The test uses a directly scoped Unix listener. A real Nix client checks
+authorized metadata and NAR content, denial of out-of-scope paths and
+same-digest aliases, refusal of uploads, and shutdown with a pending
+handshake. Native testing exercises the VMM attachment, vsock relay and
+CID reuse in `tests/native-seal-fs.py`.
 
 ### Live handshake probe
 

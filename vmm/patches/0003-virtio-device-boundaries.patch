@@ -1,3 +1,86 @@
+diff --git a/devices/device_virtio_vsock/src/sys/linux.rs b/devices/device_virtio_vsock/src/sys/linux.rs
+index 214555b59..8f0b6d7df 100644
+--- a/devices/device_virtio_vsock/src/sys/linux.rs
++++ b/devices/device_virtio_vsock/src/sys/linux.rs
+@@ -5,6 +5,7 @@
+ use std::path::Path;
+ use std::path::PathBuf;
+ 
++use base::{AsRawDescriptor, RawDescriptor};
+ use devices::virtio::VirtioDevice;
+ use devices::VirtioDeviceArgs;
+ use devices::VirtioDeviceModule;
+@@ -49,11 +50,22 @@ impl VsockConfig {
+ #[derive(Serialize, Deserialize)]
+ pub struct VirtioVsockModule {
+     config: VsockConfig,
++    #[serde(skip)]
++    reserved: Option<vhost::Vsock>,
+ }
+ 
+ impl VirtioVsockModule {
+     pub fn new(config: VsockConfig) -> Self {
+-        Self { config }
++        Self { config, reserved: None }
++    }
++
++    pub fn reserve_cid(&mut self) -> anyhow::Result<(u32, RawDescriptor)> {
++        let cid = u32::try_from(self.config.cid)?;
++        let handle = crate::vhost::Vsock::open_handle(&self.config)?;
++        handle.set_cid(cid.into())?;
++        let fd = handle.as_raw_descriptor();
++        self.reserved = Some(handle);
++        Ok((cid, fd))
+     }
+ }
+ 
+@@ -64,7 +76,10 @@ impl VirtioDeviceModule for VirtioVsockModule {
+ 
+     fn create(&self, args: &mut VirtioDeviceArgs<'_>) -> anyhow::Result<Box<dyn VirtioDevice>> {
+         let features = devices::virtio::base_features(args.protection_type);
+-        let dev = crate::vhost::Vsock::new(features, &self.config)?;
++        let dev = match &self.reserved {
++            Some(handle) => crate::vhost::Vsock::with_handle(features, &self.config, handle.try_clone()?)?,
++            None => crate::vhost::Vsock::new(features, &self.config)?,
++        };
+         Ok(Box::new(dev))
+     }
+ 
+diff --git a/devices/device_virtio_vsock/src/vhost.rs b/devices/device_virtio_vsock/src/vhost.rs
+index e20692c84..96c6448fe 100644
+--- a/devices/device_virtio_vsock/src/vhost.rs
++++ b/devices/device_virtio_vsock/src/vhost.rs
+@@ -68,8 +68,7 @@ struct VsockSnapshot {
+ }
+ 
+ impl Vsock {
+-    /// Create a new virtio-vsock device with the given VM cid.
+-    pub fn new(base_features: u64, vsock_config: &VsockConfig) -> anyhow::Result<Vsock> {
++    pub(crate) fn open_handle(vsock_config: &VsockConfig) -> anyhow::Result<VhostVsockHandle> {
+         let device_file = open_file_or_duplicate(
+             &vsock_config.vhost_device,
+             OpenOptions::new()
+@@ -84,8 +83,19 @@ impl Vsock {
+             )
+         })?;
+ 
+-        let handle = VhostVsockHandle::new(device_file);
++        Ok(VhostVsockHandle::new(device_file))
++    }
++
++    /// Create a new virtio-vsock device with the given VM cid.
++    pub fn new(base_features: u64, vsock_config: &VsockConfig) -> anyhow::Result<Vsock> {
++        Self::with_handle(base_features, vsock_config, Self::open_handle(vsock_config)?)
++    }
+ 
++    pub(crate) fn with_handle(
++        base_features: u64,
++        vsock_config: &VsockConfig,
++        handle: VhostVsockHandle,
++    ) -> anyhow::Result<Vsock> {
+         let avail_features = base_features;
+ 
+         let (worker_client_tube, worker_server_tube) = Tube::pair().map_err(Error::CreateTube)?;
 diff --git a/devices/src/bus.rs b/devices/src/bus.rs
 index d6d24beb1..ae9dc2cf5 100644
 --- a/devices/src/bus.rs
@@ -278,3 +361,19 @@ index 644d1eee9..81da6e31c 100644
                  guest_phys_addr: region.guest_addr.offset(),
                  memory_size: region.size as u64,
                  userspace_addr: region.host_addr as u64,
+diff --git a/vhost/src/vsock.rs b/vhost/src/vsock.rs
+index fdf924eb0..f1869258a 100644
+--- a/vhost/src/vsock.rs
++++ b/vhost/src/vsock.rs
+@@ -27,6 +27,11 @@ impl Vsock {
+         }
+     }
+ 
++    /// Keep this kernel vsock instance alive through a separate descriptor.
++    pub fn try_clone(&self) -> std::io::Result<Self> {
++        Ok(Self::new(self.descriptor.try_clone()?))
++    }
++
+     /// Set the CID for the guest.  This number is used for routing all data destined for
+     /// programs
+     /// running in the guest.

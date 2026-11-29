@@ -7,16 +7,14 @@ if (($# != 1)); then
 fi
 
 snix=$1
-test_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 umask 077
 work=$(mktemp -d /tmp/svm-store.XXXXXX)
 store_pid=
 metadata_pid=
-relay_pid=
 
 cleanup() {
-  local status=$?
-  for pid in "${relay_pid}" "${metadata_pid}" "${store_pid}"; do
+  local status=$? pid
+  for pid in "${metadata_pid}" "${store_pid}"; do
     if [[ -n ${pid} ]]; then
       kill "${pid}" 2>/dev/null || true
       wait "${pid}" 2>/dev/null || true
@@ -104,52 +102,11 @@ PYTEST
   fi
 done
 
-printf '%032d' 1 >"${work}/token"
-printf '%032d' 2 >"${work}/wrong-token"
-printf '%031d' 1 >"${work}/short-token"
-printf '%033d' 1 >"${work}/long-token"
-for invalid in short-token long-token; do
-  # The daemon may not bind an endpoint with an invalid credential. Running
-  # with an invalid socket parent also prevents a regression from hanging here.
-  if "${snix}" nix-daemon -l "${work}/missing/meta.sock" --closure-root "${allowed}" \
-    --metadata-token-file "${work}/${invalid}" >"${work}/${invalid}.log" 2>&1; then
-    echo "listener accepted ${invalid}" >&2
-    exit 1
-  fi
-  grep -q 'metadata token must be 32 bytes' "${work}/${invalid}.log"
-done
-
 RUST_LOG=error "${snix}" nix-daemon -l "${work}/meta.sock" --closure-root "${allowed}" \
-  --metadata-token-file "${work}/token" >"${work}/metadata.log" 2>&1 &
+  >"${work}/metadata.log" 2>&1 &
 metadata_pid=$!
 wait_for_socket "${work}/meta.sock" "${metadata_pid}"
-
-if nix path-info --store "unix://${work}/meta.sock" "${allowed}" >/dev/null 2>&1; then
-  echo "listener accepted a Nix client without a token" >&2
-  exit 1
-fi
-grep -q 'nix-daemon handshake timed out' "${work}/metadata.log"
-
-start_relay() {
-  local socket=$1 token=$2
-  "${PYTHON:-python3}" "${test_dir}/unix-token-relay.py" "${socket}" "${work}/meta.sock" \
-    "${token}" >"${socket}.log" 2>&1 &
-  relay_pid=$!
-  wait_for_socket "${socket}" "${relay_pid}"
-}
-
-start_relay "${work}/bad.sock" "${work}/wrong-token"
-if nix path-info --store "unix://${work}/bad.sock" "${allowed}" >/dev/null 2>&1; then
-  echo "listener accepted the wrong token" >&2
-  exit 1
-fi
-grep -q 'wrong session token' "${work}/metadata.log"
-kill "${relay_pid}"
-wait "${relay_pid}" || true
-relay_pid=
-
-start_relay "${work}/relay.sock" "${work}/token"
-remote="unix://${work}/relay.sock"
+remote="unix://${work}/meta.sock"
 nix store info --json --store "${remote}" | "${PYTHON:-python3}" -c '
 import json, sys
 info = json.load(sys.stdin)
@@ -176,7 +133,7 @@ if nix copy --to "${remote}" "${hidden}" >/dev/null 2>&1; then
   exit 1
 fi
 
-# The listener must stop without waiting for a stalled token handshake.
+# The listener must stop without waiting for a stalled Nix handshake.
 "${PYTHON:-python3}" - "$metadata_pid" "$work/meta.sock" <<'PY'
 import os
 import signal
@@ -191,7 +148,7 @@ with socket.socket(socket.AF_UNIX) as client:
     try:
         assert client.recv(1) == b""
     except ConnectionResetError:
-        pass  # A cancelled read may leave unread token bytes.
+        pass  # A cancelled read may leave unread bytes.
 PY
 wait "$metadata_pid"
 metadata_pid=

@@ -9,7 +9,6 @@ case $expected_dax in
 esac
 
 lower=/lower-store/store
-credential=/run/supervm-private/metadata
 remote=unix:///lower-store/socket
 system=$(readlink -f /run/current-system)
 
@@ -38,8 +37,7 @@ if [[ -n $expected_dax ]]; then
   fi
 fi
 [[ $system == /nix/store/* && -f "$lower/${system##*/}/init" ]]
-[[ $(stat -c '%u:%a:%s' "$credential") == 0:400:36 ]]
-[[ ! -e /supervm-private/metadata ]]
+grep -Eq '(^| )supervm.metadata_port=[1-9][0-9]*( |$)' /proc/cmdline
 [[ -S /lower-store/socket ]]
 
 # Use the scoped listener directly, not the guest overlay daemon or cache.

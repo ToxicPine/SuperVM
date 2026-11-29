@@ -42,7 +42,6 @@ let
         check-mount = "false";
       }
     );
-  metadataCredential = "/run/supervm-private/metadata";
 in
 {
   options.supervm = with lib; {
@@ -116,24 +115,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    boot.initrd.systemd = {
-      enable = true;
-      services.supervm-metadata-credential = {
-        description = "Move SuperVM metadata credential to volatile storage";
-        requiredBy = [ "initrd-switch-root.service" ];
-        before = [ "initrd-switch-root.service" ];
-        unitConfig.DefaultDependencies = false;
-        serviceConfig.Type = "oneshot";
-        script = ''
-          set -eu
-          umask 077
-          test "$(${pkgs.coreutils}/bin/stat -c %s /supervm-private/metadata)" = 36
-          ${pkgs.coreutils}/bin/install -d -m 0700 /run/supervm-private
-          ${pkgs.coreutils}/bin/install -m 0400 /supervm-private/metadata ${metadataCredential}
-          ${pkgs.coreutils}/bin/rm /supervm-private/metadata
-        '';
-      };
-    };
+    boot.initrd.systemd.enable = true;
 
     assertions = [
       {
@@ -230,7 +212,6 @@ in
         ExecStart = lib.escapeShellArgs [
           (lib.getExe pkgs.python3)
           "${./metadata-relay.py}"
-          metadataCredential
         ];
         StandardInput = "socket";
         StandardOutput = "socket";

@@ -1,5 +1,5 @@
 diff --git a/src/crosvm/cmdline.rs b/src/crosvm/cmdline.rs
-index e5ba489f1..d6dc49fba 100644
+index e5ba489f1..ead6b7a11 100644
 --- a/src/crosvm/cmdline.rs
 +++ b/src/crosvm/cmdline.rs
 @@ -1689,6 +1689,17 @@ pub struct RunCommand {
@@ -31,7 +31,19 @@ index e5ba489f1..d6dc49fba 100644
      #[argh(option, long = "restore", arg_name = "PATH")]
      /// path of the snapshot that is used to restore the VM on startup.
      pub restore: Option<PathBuf>,
-@@ -2293,6 +2308,11 @@ pub struct RunCommand {
+@@ -2011,6 +2026,11 @@ pub struct RunCommand {
+     /// (EXPERIMENTAL) entropy generated might not meet ARM DEN0098 nor NIST 800-90B requirements
+     pub smccc_trng: Option<bool>,
+ 
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[argh(option, arg_name = "PATH")]
++    /// attach to a one-VM Snix metadata socket and supply its port to the guest.
++    pub snix_metadata_socket: Option<PathBuf>,
++
+     #[argh(option, short = 's', arg_name = "PATH")]
+     /// path to put the control socket. If PATH is a directory, a name will be generated
+     pub socket: Option<PathBuf>,
+@@ -2293,6 +2313,11 @@ pub struct RunCommand {
      ///         virtio queue.
      pub vsock: Option<VsockConfig>,
  
@@ -43,7 +55,7 @@ index e5ba489f1..d6dc49fba 100644
      #[cfg(feature = "vtpm")]
      #[argh(switch)]
      /// enable the virtio-tpm connection to vtpm daemon
-@@ -2495,6 +2515,8 @@ impl TryFrom<RunCommand> for super::config::Config {
+@@ -2495,6 +2520,8 @@ impl TryFrom<RunCommand> for super::config::Config {
  
          #[cfg(any(target_os = "android", target_os = "linux"))]
          {
@@ -52,7 +64,7 @@ index e5ba489f1..d6dc49fba 100644
              cfg.lock_guest_memory = cmd.lock_guest_memory.unwrap_or_default();
              cfg.boost_uclamp = cmd.boost_uclamp.unwrap_or_default();
          }
-@@ -2797,6 +2819,16 @@ impl TryFrom<RunCommand> for super::config::Config {
+@@ -2797,6 +2824,21 @@ impl TryFrom<RunCommand> for super::config::Config {
              vsock = Some(legacy_vsock_config);
          }
  
@@ -66,10 +78,15 @@ index e5ba489f1..d6dc49fba 100644
 +            cfg.vsock_cid_reservation = Some((pool, cid));
 +        }
 +
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        {
++            cfg.snix_metadata_socket = cmd.snix_metadata_socket;
++        }
++
          // Windows enabled vsock with CID=3 by default.
          #[cfg(windows)]
          vsock.get_or_insert(VsockConfig::new(3));
-@@ -3297,6 +3329,7 @@ impl TryFrom<RunCommand> for super::config::Config {
+@@ -3297,6 +3339,7 @@ impl TryFrom<RunCommand> for super::config::Config {
          }
  
          cfg.vhost_user = cmd.vhost_user;
@@ -78,7 +95,7 @@ index e5ba489f1..d6dc49fba 100644
          cfg.vhost_user_connect_timeout_ms = cmd.vhost_user_connect_timeout_ms;
  
 diff --git a/src/crosvm/config.rs b/src/crosvm/config.rs
-index 128430aa4..fd971b4b2 100644
+index 128430aa4..a49e86405 100644
 --- a/src/crosvm/config.rs
 +++ b/src/crosvm/config.rs
 @@ -698,6 +698,11 @@ pub struct Config {
@@ -101,7 +118,16 @@ index 128430aa4..fd971b4b2 100644
      pub restore_path: Option<PathBuf>,
      pub rt_cpus: CpuSet,
      /// Note: virtio-console devices are present both in the serial_parameters field and in the
-@@ -782,6 +788,8 @@ pub struct Config {
+@@ -732,6 +738,8 @@ pub struct Config {
+     pub smccc_trng: bool,
+     #[cfg(all(windows, feature = "audio"))]
+     pub snd_split_configs: Vec<SndSplitConfig>,
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    pub snix_metadata_socket: Option<PathBuf>,
+     pub socket_path: Option<PathBuf>,
+     #[cfg(feature = "audio")]
+     pub sound: Option<PathBuf>,
+@@ -782,6 +790,8 @@ pub struct Config {
      #[serde(default)]
      pub virtio_device_modules: Vec<AnyVirtioDeviceModule>,
      pub virtio_input: Vec<InputDeviceOption>,
@@ -110,7 +136,7 @@ index 128430aa4..fd971b4b2 100644
      pub wayland_socket_paths: BTreeMap<String, PathBuf>,
      #[cfg(all(windows, feature = "gpu"))]
      pub window_procedure_thread_split_config: Option<WindowProcedureThreadSplitConfig>,
-@@ -933,6 +941,12 @@ impl Default for Config {
+@@ -933,6 +943,12 @@ impl Default for Config {
              pci_hotplug_slots: None,
              per_vm_core_scheduling: false,
              pflash_parameters: None,
@@ -123,7 +149,16 @@ index 128430aa4..fd971b4b2 100644
              #[cfg(feature = "process-invariants")]
              process_invariants_data_handle: None,
              #[cfg(feature = "process-invariants")]
-@@ -991,6 +1005,7 @@ impl Default for Config {
+@@ -958,6 +974,8 @@ impl Default for Config {
+             smccc_trng: false,
+             #[cfg(all(windows, feature = "audio"))]
+             snd_split_configs: Vec::new(),
++            #[cfg(any(target_os = "android", target_os = "linux"))]
++            snix_metadata_socket: None,
+             socket_path: None,
+             #[cfg(feature = "audio")]
+             sound: None,
+@@ -991,6 +1009,7 @@ impl Default for Config {
              #[cfg(target_arch = "aarch64")]
              vhost_scmi_device: PathBuf::from(VHOST_SCMI_PATH),
              vhost_user: Vec::new(),
@@ -132,7 +167,7 @@ index 128430aa4..fd971b4b2 100644
              #[cfg(feature = "video-decoder")]
              video_dec: Vec::new(),
 diff --git a/src/crosvm/sys/linux.rs b/src/crosvm/sys/linux.rs
-index d15b50fbe..fa35ba661 100644
+index d15b50fbe..1c7747896 100644
 --- a/src/crosvm/sys/linux.rs
 +++ b/src/crosvm/sys/linux.rs
 @@ -4,6 +4,10 @@
@@ -146,7 +181,15 @@ index d15b50fbe..fa35ba661 100644
  pub mod cmdline;
  pub mod config;
  mod device_helpers;
-@@ -786,6 +790,7 @@ fn create_virtio_devices(
+@@ -15,6 +19,7 @@ pub(crate) mod jail_warden;
+ pub(crate) mod pci_hotplug_helpers;
+ #[cfg(feature = "pci-hotplug")]
+ pub(crate) mod pci_hotplug_manager;
++mod snix_metadata;
+ mod vcpu;
+ 
+ #[cfg(all(feature = "pvclock", target_arch = "aarch64"))]
+@@ -786,6 +791,7 @@ fn create_virtio_devices(
                  cfg.protection_type,
                  opt,
                  cfg.vhost_user_connect_timeout_ms,
@@ -154,7 +197,7 @@ index d15b50fbe..fa35ba661 100644
                  vm_evt_wrtube.try_clone()?,
              )?,
          ));
-@@ -1714,6 +1719,9 @@ fn create_guest_memory(
+@@ -1714,6 +1720,9 @@ fn create_guest_memory(
          mem_policy |= MemoryPolicy::USE_PUNCHHOLE_LOCKED;
      }
      guest_mem.set_memory_policy(mem_policy);
@@ -164,7 +207,7 @@ index d15b50fbe..fa35ba661 100644
  
      if cfg.unmap_guest_memory_on_fork {
          // Note that this isn't compatible with sandboxing. We could potentially fix that by
-@@ -2046,14 +2054,58 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
+@@ -2046,14 +2055,59 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
      None
  }
  
@@ -187,7 +230,7 @@ index d15b50fbe..fa35ba661 100644
 +        .with_context(|| format!("cannot exclusively reserve vsock CID {cid}"))?;
 +    Ok(file)
 +}
-+
+ 
 +#[test]
 +fn vsock_cid_reservation_excludes_other_openers_until_drop() {
 +    let pool = tempfile::tempdir().unwrap();
@@ -201,8 +244,8 @@ index d15b50fbe..fa35ba661 100644
 +    std::os::unix::fs::symlink(&path, pool.path().join("1025")).unwrap();
 +    assert!(reserve_vsock_cid(pool.path(), 1025).is_err());
 +}
- 
-+pub fn run_config(cfg: Config) -> Result<ExitState> {
++
++pub fn run_config(mut cfg: Config) -> Result<ExitState> {
 +    let _vsock_cid_reservation = cfg
 +        .vsock_cid_reservation
 +        .as_ref()
@@ -221,11 +264,12 @@ index d15b50fbe..fa35ba661 100644
 +        bail!("private RAM requires the KVM hypervisor");
 +    }
 +
++    let _snix_metadata = snix_metadata::attach(&mut cfg)?;
 +    let components = setup_vm_components(&cfg)?;
  
      debug!("creating hypervisor: {:?}", hypervisor);
  
-@@ -2410,6 +2462,40 @@ fn run_vm(
+@@ -2410,6 +2464,40 @@ fn run_vm(
          })
          .collect();
  
@@ -266,7 +310,7 @@ index d15b50fbe..fa35ba661 100644
      let mut linux = Arch::build_vm(
          components,
          arch_memory_layout,
-@@ -2438,6 +2524,13 @@ fn run_vm(
+@@ -2438,6 +2526,13 @@ fn run_vm(
      )
      .context("the architecture failed to build the vm")?;
  
@@ -280,7 +324,7 @@ index d15b50fbe..fa35ba661 100644
      for tube in linux.vm_request_tubes.drain(..) {
          add_control_tube(AnyControlTube::Vm(tube));
      }
-@@ -2500,6 +2593,7 @@ fn run_vm(
+@@ -2500,6 +2595,7 @@ fn run_vm(
          cfg,
          control_server_socket,
          all_control_tubes,
@@ -288,7 +332,7 @@ index d15b50fbe..fa35ba661 100644
          #[cfg(feature = "usb")]
          usb_control_tube,
          vm_evt_rdtube,
-@@ -3621,8 +3715,21 @@ fn process_vm_control_event(
+@@ -3621,8 +3717,21 @@ fn process_vm_control_event(
                  }
              }
          },
@@ -311,7 +355,7 @@ index d15b50fbe..fa35ba661 100644
                  let res = process_vm_request(state, id, tube, request, &mut add_tubes)?;
  
                  if let Some(response) = res.response {
-@@ -3762,6 +3869,7 @@ fn run_control(
+@@ -3762,6 +3871,7 @@ fn run_control(
      cfg: Config,
      control_server_socket: Option<UnlinkUnixSeqpacketListener>,
      all_control_tubes: Vec<AnyControlTube>,
@@ -319,7 +363,7 @@ index d15b50fbe..fa35ba661 100644
      #[cfg(feature = "usb")] usb_control_tube: Tube,
      vm_evt_rdtube: RecvTube,
      vm_evt_wrtube: SendTube,
-@@ -3796,6 +3904,7 @@ fn run_control(
+@@ -3796,6 +3906,7 @@ fn run_control(
      let mut irq_control_tubes = Vec::new();
      let mut vm_memory_control_tubes = Vec::new();
      let mut control_tubes = Vec::new();
@@ -606,6 +650,78 @@ index 0aff504cb..9654e5c05 100644
  
      #[test]
      fn parse_coiommu_options() {
+diff --git a/src/crosvm/sys/linux/snix_metadata.rs b/src/crosvm/sys/linux/snix_metadata.rs
+new file mode 100644
+index 000000000..4c686186b
+--- /dev/null
++++ b/src/crosvm/sys/linux/snix_metadata.rs
+@@ -0,0 +1,66 @@
++// Copyright 2026 The ChromiumOS Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++use std::io::{Read, Write};
++use std::net::Shutdown;
++use std::os::unix::net::UnixStream;
++use std::time::Duration;
++
++use anyhow::{anyhow, ensure, Context, Result};
++use base::ScmSocket;
++
++use crate::crosvm::any_device_module::AnyVirtioDeviceModule;
++use crate::crosvm::config::{Config, Executable};
++
++const PORT_PARAM: &str = "supervm.metadata_port=";
++
++/// Keeping the control connection open keeps Snix's guest listener live.
++pub struct Attachment(UnixStream);
++
++impl Drop for Attachment {
++    fn drop(&mut self) {
++        let _ = self.0.shutdown(Shutdown::Both);
++    }
++}
++
++pub fn attach(cfg: &mut Config) -> Result<Option<Attachment>> {
++    let Some(path) = &cfg.snix_metadata_socket else {
++        return Ok(None);
++    };
++    ensure!(
++        matches!(cfg.executable_path, Some(Executable::Kernel(_))) && cfg.restore_path.is_none(),
++        "Snix metadata requires a fresh direct kernel boot"
++    );
++    ensure!(
++        !cfg.params.iter().flat_map(|s| s.split_ascii_whitespace()).any(|s| s.starts_with(PORT_PARAM)),
++        "the Snix attachment supplies {PORT_PARAM}"
++    );
++    let vsock = cfg
++        .virtio_device_modules
++        .iter_mut()
++        .find_map(|module| match module {
++            AnyVirtioDeviceModule::Vsock(vsock) => Some(vsock),
++            _ => None,
++        })
++        .ok_or_else(|| anyhow!("Snix metadata requires a built-in vsock device"))?;
++    let (cid, fd) = vsock.reserve_cid().context("reserve Snix guest CID")?;
++    let socket = UnixStream::connect(path)
++        .with_context(|| format!("connect to Snix metadata at {}", path.display()))?;
++    let timeout = Some(Duration::from_secs(5));
++    socket.set_read_timeout(timeout)?;
++    socket.set_write_timeout(timeout)?;
++    let mut socket = ScmSocket::try_from(socket)?;
++    // The only message from the VMM is the CID and a duplicate of its bound
++    // kernel descriptor. The stream then serves as the lifetime signal.
++    let request = cid.to_be_bytes();
++    let sent = socket.send_with_fds(&request, &[fd])?;
++    ensure!(sent > 0, "Snix metadata attachment closed");
++    socket.inner_mut().write_all(&request[sent..])?;
++    let mut port = [0; 4];
++    socket.inner_mut().read_exact(&mut port).context("read Snix metadata port")?;
++    let port = u32::from_be_bytes(port);
++    ensure!(port > 0 && port < u32::MAX, "invalid Snix metadata port");
++    cfg.params.push(format!("{PORT_PARAM}{port}"));
++    Ok(Some(Attachment(socket.into_inner())))
++}
 diff --git a/src/sys/linux/main.rs b/src/sys/linux/main.rs
 index c7f2c0951..b5659d1ac 100644
 --- a/src/sys/linux/main.rs

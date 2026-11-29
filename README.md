@@ -79,17 +79,21 @@ not include host image filenames. The default guest expects one writable
 ext4 state volume attached as the first block device (`/dev/vda`); use an existing matching volume or format a new image,
 never an existing image with data.
 
-The bundle does not start a VM or provision storage. Use its `system` as
-the Snix closure root. A direct VMM invocation still needs a private state
-volume, virtio-fs and metadata endpoints, and a per-launch metadata credential
-appended to the base initrd. The bundle makes NixOS build outputs independent
-of those runtime inputs. The direct no-DAX x86_64 boot passed on the
-IdeaPad; other profiles still have open validation gates.
-See the [manual metadata handoff](docs/manual-metadata.md) for the listener
-and private initrd steps.
+After Nix builds the bundle, upload its realized system closure with
+Snix's `store upload reference-graph` command.
 
+```sh
+root=$(readlink -f ./boot-artifacts/system)
+nix path-info --json --json-format 1 --recursive "$root" |
+  snix store upload reference-graph -
+```
 
-Native boot instructions are in the [manual handoff](docs/manual-metadata.md).
+Start both Snix endpoints with that closure root. Give crosvm the
+endpoint paths and a private state volume. crosvm attaches to the
+metadata listener and passes its port to the guest. The direct no-DAX
+x86_64 boot passed on the IdeaPad. The manual handoff includes the
+listener and launch commands. [Manual metadata handoff](docs/manual-metadata.md)
+
 For an optional private administrative store service or shared CID pool,
 import `nixosModules.host` and enable `services.supervm.managedStore` or
 `services.supervm.sharedCidPool` respectively. Start the administrative

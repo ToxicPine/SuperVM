@@ -133,13 +133,6 @@ store path. The VMM logged read-only protection before sending the
 memory table and omitted the sealed region from that table. The guest
 mounted the endpoint with `dax=never` and read the expected bytes.
 
-```sh
-snix=$(nix build --no-link --print-out-paths .#snix)
-python3 tests/native-seal-fs.py "$vmm/bin/crosvm" "$snix/bin/snix" "$fixture" ./fs-seal-evidence
-```
-
-This test also requires `cpio` and Nix on PATH.
-
 ### Guest-reported KSM
 
 The IdeaPad built crosvm from `0385f0c` and passed 106 crosvm unit tests.
@@ -163,3 +156,25 @@ original reporter. The runner normally reads the footprint from the
 current guest reporter.
 
 The same VMM passed the scoped Snix virtio-fs fixture in seal-only mode.
+
+### Metadata attachment and CID reuse
+
+On November 29, 2026, the IdeaPad ran the updated fixture on Linux
+6.18.62 with 4 KiB host pages and the Linux 7.1.5 x86_64 guest kernel.
+The guest sealed, read a scoped file through virtio-fs with `dax=never`,
+and completed the initial Nix protocol handshake through the production
+relay over vsock. The VMM logged protection before exporting RAM and
+omitted the sealed region from the export.
+
+The fixture stopped Snix temporarily, killed crosvm, and attempted to
+reserve the same CID on a fresh kernel device. Linux returned
+`EADDRINUSE`. After Snix processed the disconnect and exited, the same
+CID could be reserved again. The full guest NixOS boot with this
+attachment and native ARM64 remain unverified.
+
+```sh
+snix=$(nix build --no-link --print-out-paths .#snix)
+nix shell --inputs-from path:. nixpkgs#python3 nixpkgs#cpio --command \
+  python3 tests/native-seal-fs.py "$vmm/bin/crosvm" "$snix/bin/snix" \
+  "$fixture" ./fs-seal-evidence
+```

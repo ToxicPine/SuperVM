@@ -97,7 +97,11 @@ Keep any VMM-to-Snix control protocol small and versioned. Bind authorized
 closure roots, trust domain and sharing policy to a VM instance and its
 transport. Allocate CIDs with authoritative ownership and release or
 quarantine them on teardown. Account for endpoint readiness, cancellation
-and crash recovery. A peer CID is a transport attribute. A stale lease
+and crash recovery. In the standalone metadata path, crosvm attaches over a private host
+Unix socket and sends a duplicate of its reserved kernel vsock
+descriptor. Snix checks the peer CID and retains that descriptor until
+its listener and connections have shut down. The guest learns only the
+port through its kernel command line. A peer CID is a transport attribute. A stale lease
 or reused CID must never inherit authority.
 
 ## Verification and completion

@@ -2,23 +2,22 @@
 """Forward one systemd-accepted Nix connection to the scoped host listener."""
 
 import socket
-import sys
+from pathlib import Path
 from threading import Thread
 
 
-def read_credential(path):
-    with open(path, "rb") as source:
-        data = source.read(37)
-    if len(data) != 36:
-        raise ValueError("invalid metadata credential length")
-    port = int.from_bytes(data[:4], "big")
+def metadata_port(cmdline):
+    prefix = "supervm.metadata_port="
+    values = [word.removeprefix(prefix) for word in cmdline.split() if word.startswith(prefix)]
+    if len(values) != 1 or not values[0].isascii() or not values[0].isdecimal():
+        raise ValueError("expected one SuperVM metadata port")
+    port = int(values[0])
     if not 1 <= port < 2**32 - 1:
-        raise ValueError("invalid metadata port")
-    return port, data[4:]
+        raise ValueError("invalid SuperVM metadata port")
+    return port
 
 
-def relay(client, host, token):
-    host.sendall(token)
+def relay(client, host):
     host.settimeout(None)
 
     def copy(source, target):
@@ -41,12 +40,12 @@ def relay(client, host, token):
 
 
 def main():
-    port, token = read_credential(sys.argv[1])
+    port = metadata_port(Path("/proc/cmdline").read_text())
     with socket.socket(fileno=0) as client:
         with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as host:
             host.settimeout(5)
             host.connect((socket.VMADDR_CID_HOST, port))
-            relay(client, host, token)
+            relay(client, host)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,22 @@
 Subject: [PATCH] Keep Cargo and Nix workspace dependencies aligned
 
 diff --git a/snix/Cargo.lock b/snix/Cargo.lock
-index 9466107d2..c5185b0e3 100644
+index 9466107d2..0bed0432f 100644
 --- a/snix/Cargo.lock
 +++ b/snix/Cargo.lock
-@@ -5487,11 +5487,14 @@ dependencies = [
+@@ -3389,6 +3389,7 @@ dependencies = [
+  "bitflags 2.13.1",
+  "cfg-if",
+  "libc",
++ "memoffset 0.9.1",
+ ]
+ 
+ [[package]]
+@@ -5485,8 +5486,11 @@ version = "0.1.0"
+ dependencies = [
+  "clap",
   "mimalloc",
++ "nix 0.27.1",
   "nix-compat",
   "nix-daemon",
 + "serde",
@@ -13,13 +24,7 @@ index 9466107d2..c5185b0e3 100644
   "snix-build",
   "snix-castore",
   "snix-cli",
-  "snix-store",
-  "snix-tracing",
-+ "subtle",
-  "tokio",
-  "tokio-listener",
-  "tracing",
-@@ -5514,6 +5517,7 @@ dependencies = [
+@@ -5514,6 +5518,7 @@ dependencies = [
   "serde_with",
   "snix-castore",
   "snix-cli",
@@ -27,7 +32,7 @@ index 9466107d2..c5185b0e3 100644
   "snix-store",
   "snix-tracing",
   "thiserror 2.0.20",
-@@ -6855,9 +6859,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+@@ -6855,9 +6860,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
  
  [[package]]
  name = "vhost"
@@ -39,7 +44,7 @@ index 9466107d2..c5185b0e3 100644
  dependencies = [
   "bitflags 2.13.1",
   "libc",
-@@ -6868,9 +6872,9 @@ dependencies = [
+@@ -6868,9 +6873,9 @@ dependencies = [
  
  [[package]]
  name = "vhost-user-backend"
@@ -52,10 +57,35 @@ index 9466107d2..c5185b0e3 100644
   "libc",
   "log",
 diff --git a/snix/Cargo.nix b/snix/Cargo.nix
-index 193b15779..101ae0f17 100644
+index 193b15779..33d86aeec 100644
 --- a/snix/Cargo.nix
 +++ b/snix/Cargo.nix
-@@ -23457,6 +23457,7 @@ rec {
+@@ -14137,6 +14137,11 @@ rec {
+             packageId = "libc";
+             features = [ "extra_traits" ];
+           }
++          {
++            name = "memoffset";
++            packageId = "memoffset 0.9.1";
++            optional = true;
++          }
+         ];
+         features = {
+           "aio" = [ "pin-utils" ];
+@@ -14159,7 +14164,12 @@ rec {
+         };
+         resolvedDefaultFeatures = [
+           "default"
++          "feature"
+           "fs"
++          "memoffset"
++          "socket"
++          "uio"
++          "user"
+         ];
+       };
+       "nix 0.29.0" = rec {
+@@ -23457,6 +23467,7 @@ rec {
                "rt"
                "rt-multi-thread"
                "signal"
@@ -63,7 +93,7 @@ index 193b15779..101ae0f17 100644
              ];
            }
            {
-@@ -23816,6 +23817,7 @@ rec {
+@@ -23816,6 +23827,7 @@ rec {
                "signal"
                "rt-multi-thread"
                "process"
@@ -71,7 +101,7 @@ index 193b15779..101ae0f17 100644
              ];
            }
            {
-@@ -24398,7 +24400,7 @@ rec {
+@@ -24398,7 +24410,7 @@ rec {
          crateBin = [
            {
              name = "snix-nix-daemon";
@@ -80,7 +110,7 @@ index 193b15779..101ae0f17 100644
              requiredFeatures = [ ];
            }
          ];
-@@ -24406,6 +24408,7 @@ rec {
+@@ -24406,6 +24418,7 @@ rec {
            filter = sourceFilter;
            src = ./cli/nix-daemon;
          };
@@ -88,7 +118,24 @@ index 193b15779..101ae0f17 100644
          dependencies = [
            {
              name = "clap";
-@@ -24427,6 +24430,15 @@ rec {
+@@ -24419,6 +24432,16 @@ rec {
+             name = "mimalloc";
+             packageId = "mimalloc";
+           }
++          {
++            name = "nix";
++            packageId = "nix 0.27.1";
++            target = { target, features }: ("linux" == target."os" or null);
++            features = [
++              "socket"
++              "uio"
++              "user"
++            ];
++          }
+           {
+             name = "nix-compat";
+             packageId = "nix-compat";
+@@ -24427,6 +24450,15 @@ rec {
              name = "nix-daemon";
              packageId = "nix-daemon";
            }
@@ -104,18 +151,7 @@ index 193b15779..101ae0f17 100644
            {
              name = "snix-build";
              packageId = "snix-build";
-@@ -24452,6 +24464,10 @@ rec {
-               "otlp"
-             ];
-           }
-+          {
-+            name = "subtle";
-+            packageId = "subtle";
-+          }
-           {
-             name = "tokio";
-             packageId = "tokio";
-@@ -24459,6 +24475,7 @@ rec {
+@@ -24459,6 +24491,7 @@ rec {
                "fs"
                "macros"
                "net"
@@ -123,7 +159,7 @@ index 193b15779..101ae0f17 100644
                "rt"
                "rt-multi-thread"
                "signal"
-@@ -24472,6 +24489,12 @@ rec {
+@@ -24472,6 +24505,12 @@ rec {
                "sd_listen"
              ];
            }
@@ -136,7 +172,7 @@ index 193b15779..101ae0f17 100644
            {
              name = "tracing";
              packageId = "tracing";
-@@ -24497,9 +24520,14 @@ rec {
+@@ -24497,9 +24536,14 @@ rec {
          version = "0.1.0";
          edition = "2024";
          crateBin = [
@@ -152,7 +188,7 @@ index 193b15779..101ae0f17 100644
              requiredFeatures = [ ];
            }
          ];
-@@ -24577,6 +24605,11 @@ rec {
+@@ -24577,6 +24621,11 @@ rec {
              packageId = "snix-cli";
              features = [ "listener" ];
            }
@@ -164,7 +200,7 @@ index 193b15779..101ae0f17 100644
            {
              name = "snix-store";
              packageId = "snix-store";
-@@ -24667,6 +24700,7 @@ rec {
+@@ -24667,6 +24716,7 @@ rec {
              "snix-tracing/otlp"
              "dep:tonic-tracing-opentelemetry"
            ];
@@ -172,7 +208,7 @@ index 193b15779..101ae0f17 100644
            "tonic-reflection" = [ "dep:tonic-reflection" ];
            "tracing-chrome" = [ "snix-tracing/chrome" ];
            "tracing-tracy" = [ "snix-tracing/tracy" ];
-@@ -24684,6 +24718,7 @@ rec {
+@@ -24684,6 +24734,7 @@ rec {
            "default"
            "fuse"
            "otlp"
@@ -180,7 +216,7 @@ index 193b15779..101ae0f17 100644
            "tonic-reflection"
            "tracing-chrome"
            "tracing-tracy"
-@@ -25298,6 +25333,7 @@ rec {
+@@ -25298,6 +25349,7 @@ rec {
                "net"
                "rt"
                "rt-multi-thread"
@@ -188,19 +224,7 @@ index 193b15779..101ae0f17 100644
              ];
            }
            {
-@@ -25941,6 +25977,11 @@ rec {
-             "i128"
-           ];
-         };
-+        resolvedDefaultFeatures = [
-+          "default"
-+          "i128"
-+          "std"
-+        ];
-       };
-       "syn 1.0.109" = rec {
-         crateName = "syn";
-@@ -27175,6 +27216,7 @@ rec {
+@@ -27175,6 +27227,7 @@ rec {
            "unix"
            "unix_path_tools"
            "user_facing_default"
@@ -208,7 +232,7 @@ index 193b15779..101ae0f17 100644
          ];
        };
        "tokio-macros" = rec {
-@@ -30793,9 +30835,9 @@ rec {
+@@ -30793,9 +30846,9 @@ rec {
        };
        "vhost" = rec {
          crateName = "vhost";
@@ -220,7 +244,7 @@ index 193b15779..101ae0f17 100644
          authors = [
            "Liu Jiang <gerry@linux.alibaba.com>"
          ];
-@@ -30841,9 +30883,9 @@ rec {
+@@ -30841,9 +30894,9 @@ rec {
        };
        "vhost-user-backend" = rec {
          crateName = "vhost-user-backend";

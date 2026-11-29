@@ -366,7 +366,7 @@ index 000000000..04b8fd0c5
 +    }
 +}
 diff --git a/snix/cli/nix-daemon/Cargo.toml b/snix/cli/nix-daemon/Cargo.toml
-index 776a5d4c1..27155fc43 100644
+index 776a5d4c1..fa18d8d9d 100644
 --- a/snix/cli/nix-daemon/Cargo.toml
 +++ b/snix/cli/nix-daemon/Cargo.toml
 @@ -6,13 +6,15 @@ rust-version.workspace = true
@@ -386,7 +386,7 @@ index 776a5d4c1..27155fc43 100644
  snix-build.path = "../../build/"
  snix-castore.path = "../../castore"
  snix-cli = { path = "../base", features = ["listener"] }
-@@ -22,12 +24,18 @@ tokio = { workspace = true, features = [
+@@ -22,6 +24,8 @@ tokio = { workspace = true, features = [
    "fs",
    "macros",
    "net",
@@ -395,16 +395,17 @@ index 776a5d4c1..27155fc43 100644
    "rt",
    "rt-multi-thread",
    "signal",
- ] }
+@@ -29,6 +33,10 @@ tokio = { workspace = true, features = [
  tokio-listener = { workspace = true, features = ["clap", "sd_listen"] }
  tracing.workspace = true
-+subtle = "2.6.1"
-+
-+[target.'cfg(target_os = "linux")'.dependencies]
-+tokio-listener = { workspace = true, features = ["vsock"] }
  
++[target.'cfg(target_os = "linux")'.dependencies]
++nix = { workspace = true, features = ["socket", "uio", "user"] }
++tokio-listener = { workspace = true, features = ["vsock"] }
++
  [features]
  default = ["otlp"]
+ otlp = ["snix-tracing/otlp"]
 diff --git a/snix/cli/nix-daemon/src/control_frame.rs b/snix/cli/nix-daemon/src/control_frame.rs
 new file mode 100644
 index 000000000..69288447e
@@ -487,10 +488,10 @@ index 000000000..69288447e
 +}
 diff --git a/snix/cli/nix-daemon/src/control_hello.rs b/snix/cli/nix-daemon/src/control_hello.rs
 new file mode 100644
-index 000000000..964325d20
+index 000000000..ff6c95628
 --- /dev/null
 +++ b/snix/cli/nix-daemon/src/control_hello.rs
-@@ -0,0 +1,551 @@
+@@ -0,0 +1,549 @@
 +use super::control_frame::{read_frame, write_frame};
 +use std::{io, time::Duration};
 +use tokio::{net::UnixStream, time::timeout};
@@ -716,7 +717,6 @@ index 000000000..964325d20
 +    fs_socket: std::path::PathBuf,
 +    index_generation: String,
 +    metadata_port: u32,
-+    metadata_token: [u8; 32],
 +}
 +
 +#[cfg(test)]
@@ -740,7 +740,6 @@ index 000000000..964325d20
 +            fs_socket: "/test/fs.sock".into(),
 +            index_generation: "test-generation".into(),
 +            metadata_port: 1234,
-+            metadata_token: [42; 32],
 +        }
 +    }
 +}
@@ -1406,10 +1405,10 @@ index 000000000..897715cb1
 +}
 diff --git a/snix/cli/nix-daemon/src/control_session.rs b/snix/cli/nix-daemon/src/control_session.rs
 new file mode 100644
-index 000000000..bc1713972
+index 000000000..e82a520e3
 --- /dev/null
 +++ b/snix/cli/nix-daemon/src/control_session.rs
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,357 @@
 +//! Registration lifecycle exercised with fixture endpoints until the production
 +//! worker can be isolated. No fixture endpoint is exposed by the CLI.
 +use super::{
@@ -1431,7 +1430,6 @@ index 000000000..bc1713972
 +    fs_socket: String,
 +    index_generation: String,
 +    metadata_port: u32,
-+    metadata_token: String,
 +}
 +
 +trait Endpoints {
@@ -1562,7 +1560,6 @@ index 000000000..bc1713972
 +                fs_socket: "fixture.sock".into(),
 +                index_generation: "fixture".into(),
 +                metadata_port: 1,
-+                metadata_token: "fixture".into(),
 +            })
 +        }
 +
@@ -1708,7 +1705,6 @@ index 000000000..bc1713972
 +                fs_socket: "fixture.sock".into(),
 +                index_generation: "fixture".into(),
 +                metadata_port: 1,
-+                metadata_token: "fixture".into(),
 +            })
 +        }
 +
@@ -1915,17 +1911,18 @@ index 000000000..a7a9853eb
 +}
 diff --git a/snix/cli/nix-daemon/src/guest_metadata.rs b/snix/cli/nix-daemon/src/guest_metadata.rs
 new file mode 100644
-index 000000000..397c1f048
+index 000000000..30146a502
 --- /dev/null
 +++ b/snix/cli/nix-daemon/src/guest_metadata.rs
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,212 @@
 +//! Owns the staged and active forms of a guest metadata endpoint.
 +use nix_compat::nix_daemon::{handler::NixDaemon, worker_protocol::Trust};
 +use nix_daemon::ReadOnlyDaemon;
 +use snix_cli::make_listener;
 +use std::{io, sync::Arc, time::Duration};
-+use subtle::ConstantTimeEq;
-+use tokio::{io::AsyncReadExt, sync::watch, task::JoinSet, time::timeout};
++use tokio::{sync::watch, task::JoinSet, time::timeout};
++
++use crate::vm_attachment::VmAttachment;
 +use tokio_listener::{Listener, ListenerAddress, ListenerAddressLFlag, SomeSocketAddr};
 +use tracing::error;
 +
@@ -1934,16 +1931,11 @@ index 000000000..397c1f048
 +pub struct BoundGuestMetadata {
 +    listener: Listener,
 +    peer_cid: Option<u32>,
-+    token: Option<[u8; 32]>,
 +    port: Option<u32>,
 +}
 +
 +impl BoundGuestMetadata {
-+    pub async fn bind(
-+        args: ListenerAddressLFlag,
-+        peer_cid: Option<u32>,
-+        token: Option<[u8; 32]>,
-+    ) -> io::Result<Self> {
++    pub async fn bind(args: ListenerAddressLFlag, peer_cid: Option<u32>) -> io::Result<Self> {
 +        let listen_address = args.listen_address.ok_or_else(|| {
 +            io::Error::new(
 +                io::ErrorKind::InvalidInput,
@@ -1961,10 +1953,10 @@ index 000000000..397c1f048
 +        }
 +
 +        let is_vsock = matches!(listen_address, ListenerAddress::Vsock { .. });
-+        if is_vsock != peer_cid.is_some() || (is_vsock && token.is_none()) {
++        if is_vsock != peer_cid.is_some() {
 +            return Err(io::Error::new(
 +                io::ErrorKind::InvalidInput,
-+                "a native vsock listener requires a peer CID and a session token",
++                "a native vsock listener requires a VM attachment",
 +            ));
 +        }
 +
@@ -1982,7 +1974,6 @@ index 000000000..397c1f048
 +        Ok(Self {
 +            listener,
 +            peer_cid,
-+            token,
 +            port,
 +        })
 +    }
@@ -1998,23 +1989,37 @@ index 000000000..397c1f048
 +        self,
 +        store: ReadOnlyDaemon,
 +        mut stopping: watch::Receiver<()>,
++        mut attachment: Option<VmAttachment>,
 +    ) -> io::Result<()> {
 +        let Self {
 +            mut listener,
 +            peer_cid,
-+            token,
 +            ..
 +        } = self;
++        if peer_cid != attachment.as_ref().map(|vm| vm.cid) {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "listener CID must match the VM attachment",
++            ));
++        }
 +        let io = Arc::new(store);
 +        // The listener owns client tasks, including authorized sessions. Dropping
 +        // this future on shutdown aborts them rather than detaching their store context.
 +        const MAX_CLIENTS: usize = 64;
 +        let mut clients = JoinSet::new();
 +        let result = loop {
-+            let (mut connection, peer) = tokio::select! {
++            let (connection, peer) = tokio::select! {
 +                biased;
 +                _ = stopping.changed() => {
 +                    break Ok(());
++                }
++                result = async {
++                    match attachment.as_mut() {
++                        Some(vm) => vm.ended().await,
++                        None => std::future::pending().await,
++                    }
++                } => {
++                    break result;
 +                }
 +                finished = clients.join_next(), if !clients.is_empty() => {
 +                    if let Some(Err(err)) = finished {
@@ -2031,20 +2036,10 @@ index 000000000..397c1f048
 +                continue;
 +            }
 +            let io = io.clone();
++            let reservation = attachment.as_ref().map(|vm| vm.reservation.clone());
 +            clients.spawn(async move {
-+                let handshake = async {
-+                    if let Some(expected) = token {
-+                        let mut received = [0u8; 32];
-+                        connection.read_exact(&mut received).await?;
-+                        if !bool::from(expected.ct_eq(&received)) {
-+                            return Err(io::Error::new(
-+                                io::ErrorKind::PermissionDenied,
-+                                "wrong session token",
-+                            ));
-+                        }
-+                    }
-+                    NixDaemon::initialize_with_trust(io, connection, Trust::NotTrusted).await
-+                };
++                let _reservation = reservation;
++                let handshake = NixDaemon::initialize_with_trust(io, connection, Trust::NotTrusted);
 +                match timeout(Duration::from_secs(5), handshake).await {
 +                    Ok(Ok(mut daemon)) => {
 +                        if let Err(error) = daemon.handle_client().await {
@@ -2105,7 +2100,7 @@ index 000000000..397c1f048
 +        "/nix/store/00000000000000000000000000000000-fixture",
 +    ])
 +    .unwrap();
-+    let staged = BoundGuestMetadata::bind(args.listen_args, None, None)
++    let staged = BoundGuestMetadata::bind(args.listen_args, None)
 +        .await
 +        .unwrap();
 +    assert_eq!(staged.vsock_port(), None);
@@ -2134,10 +2129,10 @@ index 000000000..397c1f048
 +}
 diff --git a/snix/cli/nix-daemon/src/lib.rs b/snix/cli/nix-daemon/src/lib.rs
 new file mode 100644
-index 000000000..081b1b0b5
+index 000000000..d51748d4a
 --- /dev/null
 +++ b/snix/cli/nix-daemon/src/lib.rs
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,173 @@
 +mod control_frame;
 +mod control_hello;
 +#[cfg(test)]
@@ -2149,9 +2144,9 @@ index 000000000..081b1b0b5
 +#[cfg(test)]
 +mod control_worker;
 +mod guest_metadata;
-+mod metadata_ready;
++mod vm_attachment;
 +
-+pub use guest_metadata::BoundGuestMetadata;
++use guest_metadata::BoundGuestMetadata;
 +
 +use clap::Parser;
 +use nix_daemon::ReadOnlyDaemon;
@@ -2160,7 +2155,6 @@ index 000000000..081b1b0b5
 +    utils::{ServiceUrlsGrpc, construct_services},
 +};
 +use std::{error::Error, io, path::PathBuf, time::Duration};
-+use tokio::io::AsyncReadExt;
 +use tokio::{sync::watch, time::timeout};
 +use tracing::error;
 +
@@ -2185,17 +2179,11 @@ index 000000000..081b1b0b5
 +    )]
 +    closure_roots: Vec<String>,
 +
-+    /// Accept this guest CID on a native vsock listener.
-+    #[arg(long, requires = "metadata_token_file")]
-+    peer_cid: Option<u32>,
-+
-+    /// Read the 32-byte session token from a private file.
-+    #[arg(long, requires = "closure_roots")]
-+    metadata_token_file: Option<PathBuf>,
-+
-+    /// Publish the bound vsock port to a new file in a private directory.
-+    #[arg(long, requires = "peer_cid")]
-+    ready_file: Option<PathBuf>,
++    /// Accept one VM attachment on a private host Unix socket.
++    /// The VM supplies its reserved kernel vsock descriptor.
++    #[cfg(target_os = "linux")]
++    #[arg(long)]
++    vm_socket: Option<PathBuf>,
 +
 +    /// Experimental host-only handshake listener; rejects all registrations.
 +    /// Use a new socket path in an operator-controlled directory.
@@ -2213,6 +2201,14 @@ index 000000000..081b1b0b5
 +
 +pub async fn execute(args: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
 +    if let (Some(path), Some(uid)) = (&args.control_probe_socket, args.control_probe_uid) {
++        #[cfg(target_os = "linux")]
++        if args.vm_socket.is_some() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "the control probe cannot attach a VM",
++            )
++            .into());
++        }
 +        let registry = args
 +            .control_probe_registry
 +            .as_ref()
@@ -2268,7 +2264,7 @@ index 000000000..081b1b0b5
 +
 +async fn run(
 +    cli: Cli,
-+    stopping: watch::Receiver<()>,
++    #[allow(unused_mut)] mut stopping: watch::Receiver<()>,
 +) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 +    let (
 +        _blob_store,
@@ -2279,60 +2275,36 @@ index 000000000..081b1b0b5
 +        _nar_calculation_service,
 +    ) = construct_services(cli.service_addrs).await?;
 +
-+    let token = if let Some(path) = cli.metadata_token_file {
-+        let mut token = Vec::with_capacity(33);
-+        tokio::fs::File::open(path)
-+            .await?
-+            .take(33)
-+            .read_to_end(&mut token)
-+            .await?;
-+        Some(<[u8; 32]>::try_from(token).map_err(|_| {
-+            io::Error::new(
-+                io::ErrorKind::InvalidInput,
-+                "metadata token must be 32 bytes",
-+            )
-+        })?)
-+    } else {
-+        None
-+    };
 +    let snapshot =
 +        ClosureSnapshot::from_guest_roots(path_info_service.as_ref(), &cli.closure_roots).await?;
-+    serve_guest(
-+        ReadOnlyDaemon::new(snapshot, blob_engine, directory_service),
-+        GuestListener {
-+            address: cli.listen_args,
-+            peer_cid: cli.peer_cid,
-+            token,
-+            ready_file: cli.ready_file,
-+        },
-+        stopping,
-+    )
-+    .await
-+}
++    let store = ReadOnlyDaemon::new(snapshot, blob_engine, directory_service);
 +
-+/// Listener settings for an already authorized guest store view.
-+pub struct GuestListener {
-+    pub address: tokio_listener::ListenerAddressLFlag,
-+    pub peer_cid: Option<u32>,
-+    pub token: Option<[u8; 32]>,
-+    pub ready_file: Option<PathBuf>,
-+}
-+
-+/// Standalone serving uses the same staged socket as coordinated startup.
-+pub async fn serve_guest(
-+    store: ReadOnlyDaemon,
-+    listener: GuestListener,
-+    stopping: watch::Receiver<()>,
-+) -> Result<(), Box<dyn Error + Send + Sync>> {
-+    let bound =
-+        BoundGuestMetadata::bind(listener.address, listener.peer_cid, listener.token).await?;
-+    if let Some(path) = listener.ready_file {
-+        let port = bound.vsock_port().ok_or_else(|| {
-+            io::Error::new(io::ErrorKind::InvalidInput, "readiness requires vsock")
-+        })?;
-+        metadata_ready::publish(&path, port)?;
++    #[cfg(target_os = "linux")]
++    if let Some(path) = cli.vm_socket {
++        let mut args = cli.listen_args;
++        if args.listen_address.is_some() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "--vm-socket selects its own vsock listener",
++            )
++            .into());
++        }
++        let Some(mut attachment) =
++            vm_attachment::VmAttachment::accept(&path, &mut stopping).await?
++        else {
++            return Ok(());
++        };
++        args.listen_address = Some("vsock:2:4294967295".parse()?);
++        let bound = BoundGuestMetadata::bind(args, Some(attachment.cid)).await?;
++        let port = bound
++            .vsock_port()
++            .ok_or_else(|| io::Error::other("missing bound vsock port"))?;
++        attachment.send_port(port).await?;
++        return Ok(bound.serve(store, stopping, Some(attachment)).await?);
 +    }
-+    Ok(bound.serve(store, stopping).await?)
++
++    let bound = BoundGuestMetadata::bind(cli.listen_args, None).await?;
++    Ok(bound.serve(store, stopping, None).await?)
 +}
 diff --git a/snix/cli/nix-daemon/src/main.rs b/snix/cli/nix-daemon/src/main.rs
 deleted file mode 100644
@@ -2465,37 +2437,6 @@ index 7dfe70f76..000000000
 -    }
 -    Ok(())
 -}
-diff --git a/snix/cli/nix-daemon/src/metadata_ready.rs b/snix/cli/nix-daemon/src/metadata_ready.rs
-new file mode 100644
-index 000000000..f34e5a88f
---- /dev/null
-+++ b/snix/cli/nix-daemon/src/metadata_ready.rs
-@@ -0,0 +1,25 @@
-+//! Publish complete metadata readiness in a private per-session directory.
-+use std::{io, path::Path};
-+
-+pub(crate) fn publish(path: &Path, port: u32) -> io::Result<()> {
-+    snix_cli::publish_readiness(path, format!("{port}\n").as_bytes())
-+}
-+
-+#[test]
-+fn publishes_complete_port_without_replacing_existing_markers() {
-+    use std::fs;
-+
-+    let directory =
-+        std::env::temp_dir().join(format!("snix-metadata-ready-{}", std::process::id()));
-+    fs::create_dir(&directory).unwrap();
-+    let path = directory.join("ready");
-+    publish(&path, 2048).unwrap();
-+    assert_eq!(fs::read_to_string(&path).unwrap(), "2048\n");
-+    assert_eq!(
-+        publish(&path, 8192).unwrap_err().kind(),
-+        io::ErrorKind::AlreadyExists
-+    );
-+    assert_eq!(fs::read_to_string(&path).unwrap(), "2048\n");
-+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
-+    fs::remove_dir_all(directory).unwrap();
-+}
 diff --git a/snix/cli/nix-daemon/src/standalone.rs b/snix/cli/nix-daemon/src/standalone.rs
 new file mode 100644
 index 000000000..c2c0b4a92
@@ -2511,4 +2452,135 @@ index 000000000..c2c0b4a92
 +#[tokio::main]
 +async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 +    execute(Cli::parse()).await
++}
+diff --git a/snix/cli/nix-daemon/src/vm_attachment.rs b/snix/cli/nix-daemon/src/vm_attachment.rs
+new file mode 100644
+index 000000000..c06f71792
+--- /dev/null
++++ b/snix/cli/nix-daemon/src/vm_attachment.rs
+@@ -0,0 +1,125 @@
++//! A host-only attachment to one native vhost-vsock VM.
++use std::{fs::File, io, sync::Arc};
++use tokio::{io::AsyncReadExt, net::UnixStream};
++
++pub(crate) struct VmAttachment {
++    stream: UnixStream,
++    // Kept by the listener and its connection tasks. Linux holds the
++    // assigned CID until the last reference to the vhost-vsock file closes.
++    pub reservation: Arc<File>,
++    pub cid: u32,
++}
++
++impl VmAttachment {
++    pub async fn ended(&mut self) -> io::Result<()> {
++        match self.stream.read(&mut [0]).await? {
++            0 => Ok(()),
++            _ => Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "unexpected VM attachment data",
++            )),
++        }
++    }
++}
++
++#[cfg(target_os = "linux")]
++impl VmAttachment {
++    pub async fn accept(
++        path: &std::path::Path,
++        stopping: &mut tokio::sync::watch::Receiver<()>,
++    ) -> io::Result<Option<Self>> {
++        use std::{fs, os::unix::fs::PermissionsExt};
++        use tokio::net::UnixListener;
++
++        let listener = UnixListener::bind(path)?;
++        let result = async {
++            // The operator provisions a private directory around the socket.
++            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
++            let stream = tokio::select! {
++                biased;
++                _ = stopping.changed() => return Ok(None),
++                accepted = listener.accept() => accepted?.0,
++            };
++            if stream.peer_cred()?.uid() != nix::unistd::geteuid().as_raw() {
++                return Err(io::ErrorKind::PermissionDenied.into());
++            }
++            tokio::time::timeout(std::time::Duration::from_secs(5), Self::receive(stream))
++                .await?
++                .map(Some)
++        }
++        .await;
++        drop(listener);
++        let _ = fs::remove_file(path);
++        result
++    }
++
++    async fn receive(mut stream: UnixStream) -> io::Result<Self> {
++        use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
++        use std::{
++            io::IoSliceMut,
++            os::{
++                fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
++                unix::fs::{FileTypeExt, MetadataExt},
++            },
++        };
++
++        let mut cid = [0u8; 4];
++        let (bytes, mut descriptors, flags) = stream
++            .async_io(tokio::io::Interest::READABLE, || {
++                let mut buffers = [IoSliceMut::new(&mut cid)];
++                let mut control = nix::cmsg_space!([RawFd; 2]);
++                let message = recvmsg::<()>(
++                    stream.as_raw_fd(),
++                    &mut buffers,
++                    Some(&mut control),
++                    MsgFlags::MSG_CMSG_CLOEXEC,
++                )
++                .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
++                let mut descriptors = Vec::new();
++                for item in message.cmsgs() {
++                    if let ControlMessageOwned::ScmRights(fds) = item {
++                        for fd in fds {
++                            // SAFETY: SCM_RIGHTS transferred this newly allocated fd to us.
++                            descriptors.push(unsafe { OwnedFd::from_raw_fd(fd) });
++                        }
++                    }
++                }
++                Ok((message.bytes, descriptors, message.flags))
++            })
++            .await?;
++        if bytes == 0 || flags.contains(MsgFlags::MSG_CTRUNC) || descriptors.len() != 1 {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "VM attachment requires one vhost-vsock descriptor",
++            ));
++        }
++        stream.read_exact(&mut cid[bytes..]).await?;
++        let cid = u32::from_be_bytes(cid);
++        let reservation = File::from(descriptors.pop().unwrap());
++        let meta = reservation.metadata()?;
++        if cid <= 2
++            || cid == u32::MAX
++            || !meta.file_type().is_char_device()
++            || meta.rdev() != std::fs::metadata("/dev/vhost-vsock")?.rdev()
++        {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "invalid CID or vhost-vsock descriptor",
++            ));
++        }
++        Ok(Self {
++            stream,
++            reservation: Arc::new(reservation),
++            cid,
++        })
++    }
++
++    pub async fn send_port(&mut self, port: u32) -> io::Result<()> {
++        use tokio::io::AsyncWriteExt;
++        tokio::time::timeout(
++            std::time::Duration::from_secs(5),
++            self.stream.write_all(&port.to_be_bytes()),
++        )
++        .await?
++    }
 +}
