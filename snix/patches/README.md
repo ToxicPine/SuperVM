@@ -1,19 +1,21 @@
-# Snix patch series
+# Snix patch ownership
 
-The package applies the numbered files under `series/` to the Snix revision
-recorded in the flake lock. The series covers FUSE inode lifetimes, DAX
-materialization through BlobEngine, vhost-user shared memory, in-NAR fsmeta
-policy, and immutable shared metadata indexes. Changes to Cargo.lock and the
-generated Cargo.nix accompany the vhost dependency upgrade.
+The package applies `series/` to the single Snix revision in the root lock
+on both Linux architectures.
 
-The Linux virtio-fs CLI builds also apply two dependency patches:
+| Patch | Ownership |
+| --- | --- |
+| 0001 | Cargo and generated Nix workspace dependency data |
+| 0002 | Castore filesystem, inode leases, DAX and shared indexes |
+| 0003 | Snix closure snapshots and scoped read-only Nix protocol |
+| 0004 | Storage commands, verified closure ingestion and virtio-fs CLI |
+| 0005 | Metadata/control commands, readiness and worker lifecycle |
 
-- `vhost/` corrects the SHMEM feature bit to bit 22 for vhost 0.16.0.
-  Crosvm uses this bit for the shared-memory protocol. Both peers still need
-  a backend request channel and a shared-memory region to install a mapping.
-- `fuse-backend-rs/` makes version 0.14.0 advertise FUSE 7.36, which is
-  required for Linux to interpret the extended init and per-inode DAX fields.
+The numbered groups are ordered and not independently selectable. The
+earlier incremental history remains available in Git.
 
-The DirectoryService gRPC drain fix is already in the Snix base. See the
-[Milestone 0 audit](../../../docs/milestone-0-audit.md) for the prior stack and
-upstream evidence.
+The Linux package also applies separate dependency patches:
+`vhost/` corrects the SHMEM bit to 22 for vhost 0.16.0, while
+`fuse-backend-rs/` advertises FUSE 7.36 for extended init and per-inode
+DAX fields. The DirectoryService gRPC drain fix is already in the pinned
+base.

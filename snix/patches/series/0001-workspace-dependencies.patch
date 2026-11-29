@@ -1,0 +1,249 @@
+Subject: [PATCH] Keep Cargo and Nix workspace dependencies aligned
+
+diff --git a/snix/Cargo.lock b/snix/Cargo.lock
+index 9466107d2..c5185b0e3 100644
+--- a/snix/Cargo.lock
++++ b/snix/Cargo.lock
+@@ -5487,11 +5487,14 @@ dependencies = [
+  "mimalloc",
+  "nix-compat",
+  "nix-daemon",
++ "serde",
++ "serde_json",
+  "snix-build",
+  "snix-castore",
+  "snix-cli",
+  "snix-store",
+  "snix-tracing",
++ "subtle",
+  "tokio",
+  "tokio-listener",
+  "tracing",
+@@ -5514,6 +5517,7 @@ dependencies = [
+  "serde_with",
+  "snix-castore",
+  "snix-cli",
++ "snix-cli-nix-daemon",
+  "snix-store",
+  "snix-tracing",
+  "thiserror 2.0.20",
+@@ -6855,9 +6859,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+ 
+ [[package]]
+ name = "vhost"
+-version = "0.15.0"
++version = "0.16.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c76d90ce3c6b37d610a5304c9a445cfff580cf8b4b9fd02fb256aaf68552c28a"
++checksum = "ee90657203a8644e9a0860a0db6a7887d8ef0c7bc09fc22dfa4ae75df65bac86"
+ dependencies = [
+  "bitflags 2.13.1",
+  "libc",
+@@ -6868,9 +6872,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "vhost-user-backend"
+-version = "0.21.0"
++version = "0.22.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "783587813a59c42c36519a6e12bb31eb2d7fa517377428252ba4cc2312584243"
++checksum = "d5925983d8fb537752ad3e26604c0a17abfa5de77cb6773a096c8a959c9eca0f"
+ dependencies = [
+  "libc",
+  "log",
+diff --git a/snix/Cargo.nix b/snix/Cargo.nix
+index 193b15779..101ae0f17 100644
+--- a/snix/Cargo.nix
++++ b/snix/Cargo.nix
+@@ -23457,6 +23457,7 @@ rec {
+               "rt"
+               "rt-multi-thread"
+               "signal"
++              "time"
+             ];
+           }
+           {
+@@ -23816,6 +23817,7 @@ rec {
+               "signal"
+               "rt-multi-thread"
+               "process"
++              "time"
+             ];
+           }
+           {
+@@ -24398,7 +24400,7 @@ rec {
+         crateBin = [
+           {
+             name = "snix-nix-daemon";
+-            path = "src/main.rs";
++            path = "src/standalone.rs";
+             requiredFeatures = [ ];
+           }
+         ];
+@@ -24406,6 +24408,7 @@ rec {
+           filter = sourceFilter;
+           src = ./cli/nix-daemon;
+         };
++        libName = "snix_cli_nix_daemon";
+         dependencies = [
+           {
+             name = "clap";
+@@ -24427,6 +24430,15 @@ rec {
+             name = "nix-daemon";
+             packageId = "nix-daemon";
+           }
++          {
++            name = "serde";
++            packageId = "serde";
++            features = [ "derive" ];
++          }
++          {
++            name = "serde_json";
++            packageId = "serde_json";
++          }
+           {
+             name = "snix-build";
+             packageId = "snix-build";
+@@ -24452,6 +24464,10 @@ rec {
+               "otlp"
+             ];
+           }
++          {
++            name = "subtle";
++            packageId = "subtle";
++          }
+           {
+             name = "tokio";
+             packageId = "tokio";
+@@ -24459,6 +24475,7 @@ rec {
+               "fs"
+               "macros"
+               "net"
++              "process"
+               "rt"
+               "rt-multi-thread"
+               "signal"
+@@ -24472,6 +24489,12 @@ rec {
+               "sd_listen"
+             ];
+           }
++          {
++            name = "tokio-listener";
++            packageId = "tokio-listener";
++            target = { target, features }: ("linux" == target."os" or null);
++            features = [ "vsock" ];
++          }
+           {
+             name = "tracing";
+             packageId = "tracing";
+@@ -24497,9 +24520,14 @@ rec {
+         version = "0.1.0";
+         edition = "2024";
+         crateBin = [
++          {
++            name = "snix";
++            path = "src/supervm.rs";
++            requiredFeatures = [ "supervm" ];
++          }
+           {
+             name = "snix-store";
+-            path = "src/main.rs";
++            path = "src/standalone.rs";
+             requiredFeatures = [ ];
+           }
+         ];
+@@ -24577,6 +24605,11 @@ rec {
+             packageId = "snix-cli";
+             features = [ "listener" ];
+           }
++          {
++            name = "snix-cli-nix-daemon";
++            packageId = "snix-cli-nix-daemon";
++            optional = true;
++          }
+           {
+             name = "snix-store";
+             packageId = "snix-store";
+@@ -24667,6 +24700,7 @@ rec {
+             "snix-tracing/otlp"
+             "dep:tonic-tracing-opentelemetry"
+           ];
++          "supervm" = [ "dep:snix-cli-nix-daemon" ];
+           "tonic-reflection" = [ "dep:tonic-reflection" ];
+           "tracing-chrome" = [ "snix-tracing/chrome" ];
+           "tracing-tracy" = [ "snix-tracing/tracy" ];
+@@ -24684,6 +24718,7 @@ rec {
+           "default"
+           "fuse"
+           "otlp"
++          "supervm"
+           "tonic-reflection"
+           "tracing-chrome"
+           "tracing-tracy"
+@@ -25298,6 +25333,7 @@ rec {
+               "net"
+               "rt"
+               "rt-multi-thread"
++              "time"
+             ];
+           }
+           {
+@@ -25941,6 +25977,11 @@ rec {
+             "i128"
+           ];
+         };
++        resolvedDefaultFeatures = [
++          "default"
++          "i128"
++          "std"
++        ];
+       };
+       "syn 1.0.109" = rec {
+         crateName = "syn";
+@@ -27175,6 +27216,7 @@ rec {
+           "unix"
+           "unix_path_tools"
+           "user_facing_default"
++          "vsock"
+         ];
+       };
+       "tokio-macros" = rec {
+@@ -30793,9 +30835,9 @@ rec {
+       };
+       "vhost" = rec {
+         crateName = "vhost";
+-        version = "0.15.0";
++        version = "0.16.0";
+         edition = "2021";
+-        sha256 = "12n2aa2zdajnn8px17sbig7q1xgzbi29lk1hll8dcdvb7k790vf7";
++        sha256 = "11mcbgv5vrsaz8nw57y0gc6fzn47g1mdp83012d4wr580dr6b47f";
+         authors = [
+           "Liu Jiang <gerry@linux.alibaba.com>"
+         ];
+@@ -30841,9 +30883,9 @@ rec {
+       };
+       "vhost-user-backend" = rec {
+         crateName = "vhost-user-backend";
+-        version = "0.21.0";
++        version = "0.22.0";
+         edition = "2021";
+-        sha256 = "0hs2b0927k545cjjhx1p2yjpybgb66xi4vlsa4v2ri2r7a0qfdbq";
++        sha256 = "03yaksf9b2kc14x7gdkwwxfzmaqp196609iymm97flzvv21mk4nm";
+         libName = "vhost_user_backend";
+         authors = [
+           "The Cloud Hypervisor Authors"
+diff --git a/snix/Cargo.toml b/snix/Cargo.toml
+index 96f9fcf25..017d5854b 100644
+--- a/snix/Cargo.toml
++++ b/snix/Cargo.toml
+@@ -185,8 +185,8 @@ tracing-tracy = "=0.11.4"
+ trybuild = "1.0.99"
+ typed-builder = "0.22.0"
+ url = "2.5.2"
+-vhost = "=0.15.0"
+-vhost-user-backend = "=0.21.0"
++vhost = "=0.16.0"
++vhost-user-backend = "=0.22.0"
+ virtio-bindings = "=0.2.7"
+ virtio-queue = "=0.17.0"
+ vm-memory = "=0.17.1"

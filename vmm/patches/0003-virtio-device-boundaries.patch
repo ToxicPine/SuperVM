@@ -1,0 +1,137 @@
+Subject: [PATCH] Keep private RAM out of devices and negotiate the virtio-fs DAX window
+
+diff --git a/devices/src/virtio/media.rs b/devices/src/virtio/media.rs
+index cd70abd17..c99518208 100644
+--- a/devices/src/virtio/media.rs
++++ b/devices/src/virtio/media.rs
+@@ -258,7 +258,7 @@ impl GuestMemoryMapping {
+                 .context("SG entry mapping length overflow")?;
+             // TODO: find the offset from the region, this assumes a single
+             // region starting at address 0.
+-            let fd = mem.offset_region(region_first_page)?;
++            let fd = mem.backing_descriptor_at_offset(region_first_page)?;
+             // Always map whole pages
+             arena.add_fd_offset(pos, len, fd, region_first_page)?;
+ 
+diff --git a/devices/src/virtio/vhost_user_frontend/mod.rs b/devices/src/virtio/vhost_user_frontend/mod.rs
+index e80d75510..abc34e1b4 100644
+--- a/devices/src/virtio/vhost_user_frontend/mod.rs
++++ b/devices/src/virtio/vhost_user_frontend/mod.rs
+@@ -17,6 +17,7 @@ use std::io::Write;
+ use anyhow::bail;
+ use anyhow::Context;
+ use base::error;
++use base::info;
+ use base::trace;
+ use base::AsRawDescriptor;
+ #[cfg(windows)]
+@@ -94,6 +95,15 @@ fn power_of_two_le(val: u16) -> Option<u16> {
+ }
+ 
+ impl VhostUserFrontend {
++    /// Verify both the negotiated features and the actual window supplied by the backend.
++    pub fn has_shared_memory_window(&self) -> bool {
++        self.protocol_features.contains(
++            VhostUserProtocolFeatures::SHMEM
++                | VhostUserProtocolFeatures::BACKEND_REQ
++                | VhostUserProtocolFeatures::REPLY_ACK,
++        ) && self.get_shared_memory_region().is_some_and(|region| region.length > 0)
++    }
++
+     /// Create a new VirtioDevice for a vhost-user device frontend.
+     ///
+     /// # Arguments
+@@ -238,17 +248,31 @@ impl VhostUserFrontend {
+     }
+ 
+     fn set_mem_table(&mut self, mem: &GuestMemory) -> Result<()> {
++        let total_region_count = mem.regions().count();
+         let regions: Vec<_> = mem
+             .regions()
+-            .map(|region| VhostUserMemoryRegionInfo {
+-                guest_phys_addr: region.guest_addr.0,
+-                memory_size: region.size as u64,
+-                userspace_addr: region.host_addr as u64,
+-                mmap_offset: region.shm_offset,
+-                mmap_handle: region.shm.as_raw_descriptor(),
++            .filter_map(|region| {
++                region
++                    .backing
++                    .descriptor()
++                    .map(|descriptor| VhostUserMemoryRegionInfo {
++                        guest_phys_addr: region.guest_addr.0,
++                        memory_size: region.size as u64,
++                        userspace_addr: region.host_addr as u64,
++                        mmap_offset: region.backing_offset,
++                        mmap_handle: descriptor.as_raw_descriptor(),
++                    })
+             })
+             .collect();
+ 
++        let omitted_region_count = total_region_count - regions.len();
++        if omitted_region_count != 0 {
++            info!(
++                "omitting {omitted_region_count} descriptorless guest memory region(s) from the \
++                 vhost-user memory table"
++            );
++        }
++
+         self.backend_client
+             .set_mem_table(regions.as_slice())
+             .map_err(Error::SetMemTable)?;
+diff --git a/devices/src/virtio/video/resource.rs b/devices/src/virtio/video/resource.rs
+index 26fce39ef..d6ed6bad5 100644
+--- a/devices/src/virtio/video/resource.rs
++++ b/devices/src/virtio/video/resource.rs
+@@ -224,7 +224,7 @@ impl GuestResource {
+             Some(entry) => {
+                 let addr: u64 = entry.addr.into();
+ 
+-                mem.shm_region(GuestAddress(addr))
++                mem.backing_descriptor(GuestAddress(addr))
+                     .map_err(GuestMemResourceCreationError::CantGetShmRegion)?
+             }
+         };
+diff --git a/src/crosvm/sys/linux/device_helpers.rs b/src/crosvm/sys/linux/device_helpers.rs
+index 7543077d9..3825c22cb 100644
+--- a/src/crosvm/sys/linux/device_helpers.rs
++++ b/src/crosvm/sys/linux/device_helpers.rs
+@@ -71,6 +71,8 @@ use crate::crosvm::config::VhostUserFrontendOption;
+ ///
+ /// Only includes those that happen to be handled together in the main `WaitContext` loop.
+ pub enum TaggedControlTube {
++    /// Dedicated in-process boot seal requests; never a public VM socket.
++    BootSeal(Tube),
+     /// Receives `DeviceControlRequest`.
+     Device(Tube),
+     /// Receives `FsMappingRequest`.
+@@ -85,7 +87,7 @@ impl AsRef<Tube> for TaggedControlTube {
+     fn as_ref(&self) -> &Tube {
+         use self::TaggedControlTube::*;
+         match &self {
+-            Device(tube) | Fs(tube) | Vm(tube) | VmMsync(tube) => tube,
++            BootSeal(tube) | Device(tube) | Fs(tube) | Vm(tube) | VmMsync(tube) => tube,
+         }
+     }
+ }
+@@ -285,6 +287,7 @@ pub fn create_vhost_user_frontend(
+     protection_type: ProtectionType,
+     opt: &VhostUserFrontendOption,
+     connect_timeout_ms: Option<u64>,
++    require_shmem: bool,
+     vm_evt_wrtube: base::SendTube,
+ ) -> DeviceResult {
+     let connection = if let Some(socket_fd) = safe_descriptor_from_path(&opt.socket)? {
+@@ -304,6 +307,12 @@ pub fn create_vhost_user_frontend(
+         /* is_remote_backend= */ true,
+     )
+     .context("failed to set up vhost-user frontend")?;
++    if require_shmem && !dev.has_shared_memory_window() {
++        bail!(
++            "virtio-fs backend {} failed to negotiate a shared-memory window",
++            opt.socket.display()
++        );
++    }
+ 
+     Ok(VirtioDeviceStub {
+         dev: Box::new(dev),
