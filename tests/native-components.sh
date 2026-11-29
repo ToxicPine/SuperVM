@@ -22,6 +22,7 @@ vmm=$(nix build --no-link --print-out-paths "path:./flakes/crosvm#packages.$syst
 store=$(nix build --no-link --print-out-paths "path:./flakes/snix#packages.$system.snix")
 printf 'crosvm: %s\nSnix: %s\n' "$vmm" "$store"
 
+python3 tests/vmm-cid-reservation.py "$vmm/bin/crosvm"
 python3 tests/control-probe.py "$store/libexec/snix-nix-daemon" "$vmm/bin/crosvm"
 SNIX_STORE="$store/libexec/snix-store" bash tests/upload-nar-verification.sh
 SNIX_STORE="$store/libexec/snix-store" bash tests/upload-signature-policy.sh

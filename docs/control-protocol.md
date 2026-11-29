@@ -426,3 +426,8 @@ and holds an exclusive, nonblocking lock through VM execution. An
 absent or busy entry fails startup. This is explicit CID selection,
 not a pool search, and the lock is not guest authorization or a Snix
 lease. Do not simultaneously pre-lock the same entry in a launcher.
+
+The native component smoke test exercises the packaged crosvm command
+against absent, symlinked, reserved, and externally locked CID entries.
+It checks that a failed contender leaves the existing lock untouched.
+This test runs before KVM setup and does not exercise Snix registration.
