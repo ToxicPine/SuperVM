@@ -99,3 +99,18 @@ Use no public network attachment with the development guest's root console.
 
 Guest DAX mappings, KSM merging, worker isolation, and ARM64 hardware
 parity are still separate gates.
+
+### Self-contained seal kernel
+
+The consolidated VMM rebuilt on the IdeaPad and booted the self-contained
+x86 kernel without `--private-ram-map`. The no-DAX bundle contained no
+range sidecar. The two-vCPU fixture again sealed 15,912 KiB read-only
+with KSM disabled and reached userspace. The unnamed-VMA check was used
+because this host does not label anonymous VMAs.
+
+The patch consolidation was checked by applying the old and new stacks
+to the same upstream revisions and comparing their Git trees. Including
+the embedded seal change, both VMM series produced
+`24ec25f3183cbb4ac1b89376eb833898062273cb`; both Snix series produced
+`0b05e0da36847d5306ce9ae7970f99a3e4d92afa`. The ARM64 bundle and fixture
+evaluate, but no native ARM64 seal run was performed.
