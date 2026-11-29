@@ -1,0 +1,36 @@
+From a5cfa08e30e915ea7645ac110235c5d9cd90c45d Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 07:56:45 +0000
+Subject: [PATCH] Check ARM64 FDT layout only on ARM64
+
+---
+ src/crosvm/sys/linux/private_ram.rs | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/crosvm/sys/linux/private_ram.rs b/src/crosvm/sys/linux/private_ram.rs
+index 9eaad61ad..c11f22592 100644
+--- a/src/crosvm/sys/linux/private_ram.rs
++++ b/src/crosvm/sys/linux/private_ram.rs
+@@ -304,11 +304,14 @@ mod tests {
+             Ok(vec![1])
+         );
+ 
+-        // Host mapping boundaries must not introduce holes in guest RAM.
+-        let mut fdt = cros_fdt::Fdt::new(&[]);
+-        arch::fdt::create_memory_node(&mut fdt, &memory).unwrap();
+-        let memory_node = fdt.root_mut().subnode("memory").unwrap();
+-        assert_eq!(memory_node.get_prop("reg"), Some(vec![0u64, 3 * page_size]));
++        #[cfg(target_arch = "aarch64")]
++        {
++            // Host mapping boundaries must not introduce holes in guest RAM.
++            let mut fdt = cros_fdt::Fdt::new(&[]);
++            arch::fdt::create_memory_node(&mut fdt, &memory).unwrap();
++            let memory_node = fdt.root_mut().subnode("memory").unwrap();
++            assert_eq!(memory_node.get_prop("reg"), Some(vec![0u64, 3 * page_size]));
++        }
+     }
+ 
+     #[test]
+-- 
+2.54.0
+

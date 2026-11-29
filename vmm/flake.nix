@@ -77,6 +77,8 @@
             ./patches/0027-arm64-seal-mmio.patch
             ./patches/0028-vsock-cid-pool.patch
             ./patches/0029-sort-supervm-cli-fields.patch
+            ./patches/0030-gate-fdt-layout-test-to-arm64.patch
+
 
 
 
