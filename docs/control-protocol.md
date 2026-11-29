@@ -392,3 +392,9 @@ identifiers of up to 128 bytes. Start with a letter or digit; subsequent
 characters may also include dots, dashes, and underscores. The wire parser
 rejects reserved CIDs 0–2 and 4294967295 before admission. These checks do
 not allocate a CID or authenticate an instance by themselves.
+
+The standalone Nix guest listener owns its client tasks in a bounded join
+set. It accepts at most 64 active tasks and drops the set with the listener,
+aborting outstanding requests rather than detaching their authorization
+context. This is not a graceful drain of storage jobs spawned outside that
+set, nor a complete production registration teardown.
