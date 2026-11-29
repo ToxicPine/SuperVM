@@ -184,3 +184,9 @@ realizes and checks the no-DAX boot bundle. On ARM64 it uses the explicit
 development-only build API and requires no sealing ranges in the result.
 This gate is separate from boot and does not require KVM. Its Linux runs
 remain unverified here.
+
+The seal parser's protection unit now accounts for host mapping, guest
+protection and KVM slot granules. It takes the maximum of the three
+power-of-two units for arithmetic alignment. That calculation does not
+make a mixed-page configuration supported; transports and native gates
+still need to establish compatibility separately.
