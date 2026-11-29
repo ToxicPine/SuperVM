@@ -30,12 +30,12 @@ in
   lib = {
     inherit guestKernelFor;
 
+    exampleGuestFor = system: import ../example/configuration.nix { inherit nixpkgs system; };
+
     mkBootArtifacts = import ../example/build.nix {
       inherit (nixpkgs) lib;
       inherit guestKernelFor;
       overlayStoreModule = overlayStore;
-      defaultGuestConfigurationFor =
-        system: import ../example/configuration.nix { inherit nixpkgs system; };
     };
 
     ksmKernelFor =

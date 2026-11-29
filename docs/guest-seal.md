@@ -1,11 +1,11 @@
 # Guest-reported boot sealing
 
 Run `crosvm run --private-ram-seal` with a seal-capable kernel. The
-ordinary x86_64 bundle contains a direct-boot ELF kernel that reports
-core text pages. The ARM64 bundle contains an uncompressed Image that
-reports one dedicated read-only test page. It exercises the same VMM
-transition. ARM64 kernel-text selection and native ARM64 validation
-remain open.
+x86_64 ELF and ARM64 Image use the same kernel report code and VMM
+transition. x86_64 excludes its runtime static-call trampolines. ARM64
+reports the complete pages between `_stext` and `_etext`, using the
+physical placement known by the running kernel. Native ARM64 validation
+remains open.
 
 ## The transition
 
@@ -61,6 +61,14 @@ copy-on-write through protected paths. Page equality, timing and cache
 side channels remain possible. Native KSM convergence and ARM64 feature
 parity are separate release gates.
 
+## Kernel text policy
+
+Both profiles disable jump labels, ftrace, kprobes, and KGDB for
+the immutable text configuration. ARM64 also disables guest CPU hotplug
+and CFI static-call patch sites. Its boot alternatives run during CPU
+capability setup, before the seal hook. Module alternatives operate on
+module text outside the reported interval.
+
 ## Run the shared fixture
 
 On native Linux with KVM, Nix and Python 3, build the fixture and VMM.
@@ -75,5 +83,5 @@ CROSVM="$vmm/bin/crosvm" bash tests/native-seal.sh "$fixture" ./seal-evidence
 
 The runner checks that private mappings are absent before boot and that
 the guest confirms a read-only seal before userspace. ARM64 also checks
-the reported page's location and the MMIO aperture against the DTB.
+the core text interval and the MMIO aperture against the DTB.
 See [native x86 evidence](native-x86-validation.md).

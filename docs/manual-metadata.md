@@ -78,7 +78,10 @@ Linux KVM host. Build the matching no-DAX bundle before starting:
 ```sh
 nix build --impure --out-link boot-artifacts --expr '
   let f = builtins.getFlake ("path:" + toString ./.);
-  in f.lib.supervm.mkBootArtifacts { system = builtins.currentSystem; daxMode = "never"; }'
+  in f.lib.supervm.mkBootArtifacts {
+    configuration = f.lib.supervm.exampleGuestFor builtins.currentSystem;
+    daxMode = "never";
+  }'
 bundle=$(readlink -f boot-artifacts)
 ```
 
@@ -139,8 +142,8 @@ no KVM access and does not exercise actual device attachment or sealing.
 
 The same `vmm` and `snix` packages are available on both Linux architectures.
 Use the same launch command with the ARM64 bundle and a matching state
-volume. The ARM64 guest's seal report covers one dedicated read-only
-page. Native ARM64 validation remains open.
+volume. Its kernel reports core text through the same sealing protocol.
+Native ARM64 validation remains open.
 
 For `dax=inode` or explicit `dax=always`, use the matching guest bundle,
 provide a private DAX cache root with `--dax-backing-dir`, and configure the

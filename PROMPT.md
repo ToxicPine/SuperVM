@@ -31,7 +31,8 @@ compatibility is unnecessary.
   NixOS store module, and guest-side helpers.
 - `nix/` contains host NixOS integration and host-side tools.
 - `example/` contains a sample NixOS configuration and the builder for
-  standard direct-boot inputs. Use one example across both architectures.
+  standard direct-boot inputs. Use one example across both architectures
+  and require callers to pass an explicit evaluated NixOS configuration.
   The output includes the kernel, base initrd, system closure root, kernel
   command line, and a descriptor for required devices and page sizes.
 - `tests/` contains shared test runners and fixtures with architecture-specific
@@ -69,9 +70,8 @@ ordinary seal-only image build. Read-only enforcement prevents changes to
 the frozen pages and the corresponding write-triggered KSM copy-on-write.
 Equality, timing, and cache side channels remain possible with sharing.
 
-Work toward production kernel-text sealing on both architectures. Derive
-the report in the kernel from its actual boot placement and audited
-immutable ranges. Audit runtime text updates, alternatives, static
+Use core kernel text for sealing on both architectures. Derive the report
+in the kernel from its actual boot placement and audited immutable ranges. Audit runtime text updates, alternatives, static
 calls/keys, tracing and CPU hotplug before broadening coverage. Record
 which guest/host page sizes and KVM configurations were exercised. ARM64
 support is in scope even when native validation hardware is unavailable.

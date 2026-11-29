@@ -14,7 +14,10 @@ case $(uname -m) in
 esac
 bundle=$(nix build --no-link --print-out-paths --impure --expr '
   let f = builtins.getFlake ("path:" + toString ./.);
-  in f.lib.supervm.mkBootArtifacts { system = builtins.currentSystem; daxMode = "never"; }')
+  in f.lib.supervm.mkBootArtifacts {
+    configuration = f.lib.supervm.exampleGuestFor builtins.currentSystem;
+    daxMode = "never";
+  }')
 python3 - "$bundle" "$system" <<'PY'
 import json
 from pathlib import Path
@@ -45,7 +48,7 @@ if sys.argv[2] == "x86_64-linux":
     assert boot["sealing"] == "guest-report-text-v1"
     assert header.startswith(b"\x7fELF")
 else:
-    assert boot["sealing"] == "guest-report-fixture-v1"
+    assert boot["sealing"] == "guest-report-text-v1"
     assert header[56:60] == b"ARM\x64"
 system = (bundle / "system").resolve()
 assert (system / "init").is_file()

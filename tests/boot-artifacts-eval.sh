@@ -9,7 +9,7 @@ artifacts() {
   SYSTEM=$1 MODE=${2:-never} nix eval --impure --raw --expr '
     let f = builtins.getFlake ("path:" + toString ./.);
     in (f.lib.supervm.mkBootArtifacts {
-      system = builtins.getEnv "SYSTEM";
+      configuration = f.lib.supervm.exampleGuestFor (builtins.getEnv "SYSTEM");
       daxMode = builtins.getEnv "MODE";
     }).buildCommand'
 }

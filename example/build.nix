@@ -1,43 +1,27 @@
-# Build direct-boot inputs from a NixOS guest profile, without a launcher.
+# Build direct-boot inputs from an evaluated NixOS configuration.
 
 {
   lib,
   overlayStoreModule,
-  defaultGuestConfigurationFor,
   guestKernelFor,
 }:
 
 {
-  # Whether DAX is disabled, selected per inode, or forced for every file.
+  configuration,
   daxMode ? "inode",
-
-  system ? "x86_64-linux",
-
-  # A null profile selects the built-in minimal guest for this system.
-  profile ? null,
 }:
 
 let
-  guestConfiguration =
-    if profile == null then defaultGuestConfigurationFor system else import ./profile.nix profile;
-
+  system = sys.pkgs.stdenv.hostPlatform.system;
   isArm64 = system == "aarch64-linux";
   baseInitrd = "${sys.config.system.build.initialRamdisk}/${sys.config.system.boot.loader.initrdFile}";
 
-  sys = guestConfiguration.extendModules {
+  sys = configuration.extendModules {
     modules = [
       overlayStoreModule
       (import ./module.nix {
         inherit daxMode;
         guestKernel = guestKernelFor system;
-      })
-      ({ config, pkgs, ... }: {
-        assertions = [
-          {
-            assertion = pkgs.stdenv.hostPlatform.system == system;
-            message = "SuperVM guest profile architecture must match the requested boot bundle";
-          }
-        ];
       })
     ];
   };
@@ -65,7 +49,7 @@ let
         daxAllocationBytes = if cfg.supervm.dax.mode == "never" then null else 65536;
         virtiofsTag = cfg.supervm.lowerTag;
         inherit kernelParams;
-        sealing = if isArm64 then "guest-report-fixture-v1" else "guest-report-text-v1";
+        sealing = "guest-report-text-v1";
         storeOnDisk = false;
         volumes = [
           {
@@ -80,7 +64,6 @@ let
       };
       manifest = pkgs.writeText "supervm-boot.json" (builtins.toJSON bootDescriptor);
     in
-    assert pkgs.stdenv.hostPlatform.system == system;
     pkgs.runCommand "supervm-boot-artifacts" { passthru = { inherit bootDescriptor; }; } ''
       mkdir -p "$out"
       ln -s ${lib.escapeShellArg image} "$out/kernel"

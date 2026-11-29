@@ -11,26 +11,26 @@ nix eval --impure --expr '
     pkgs = f.packages.x86_64-linux;
     boot = pkgs.guest-boot-artifacts.bootDescriptor;
     state = builtins.head boot.volumes;
-    noDax = f.lib.supervm.mkBootArtifacts { daxMode = "never"; };
+    exampleBoot = system: f.lib.supervm.mkBootArtifacts {
+      configuration = f.lib.supervm.exampleGuestFor system;
+    };
+    noDax = system: f.lib.supervm.mkBootArtifacts {
+      configuration = f.lib.supervm.exampleGuestFor system;
+      daxMode = "never";
+    };
+    noDaxX86 = noDax "x86_64-linux";
+    noDaxArm = (noDax "aarch64-linux").bootDescriptor;
   in
-    assert pkgs.guest-boot-artifacts.drvPath == (f.lib.supervm.mkBootArtifacts { system = "x86_64-linux"; }).drvPath;
-
+    assert pkgs.guest-boot-artifacts.drvPath == (exampleBoot "x86_64-linux").drvPath;
     assert boot.daxMode == "inode";
     assert boot.requiredHostPageBytes == 4096 && boot.guestPageBytes == 4096;
     assert boot.daxAllocationBytes == 65536;
-    assert noDax.bootDescriptor.daxAllocationBytes == null;
-    assert (f.lib.supervm.mkBootArtifacts {
-      system = "aarch64-linux";
-      daxMode = "never";
-    }).bootDescriptor.requiredHostPageBytes == 4096;
-    assert (f.lib.supervm.mkBootArtifacts {
-      system = "aarch64-linux";
-      daxMode = "never";
-    }).bootDescriptor.guestPageBytes == 4096;
+    assert noDaxX86.bootDescriptor.daxAllocationBytes == null;
+    assert noDaxArm.requiredHostPageBytes == 4096 && noDaxArm.guestPageBytes == 4096;
 
-    assert noDax.bootDescriptor.daxMode == "never";
-    assert noDax.bootDescriptor.sealing == boot.sealing;
-    assert noDax.drvPath != pkgs.guest-boot-artifacts.drvPath;
+    assert noDaxX86.bootDescriptor.daxMode == "never";
+    assert noDaxX86.bootDescriptor.sealing == boot.sealing;
+    assert noDaxX86.drvPath != pkgs.guest-boot-artifacts.drvPath;
 
     assert !boot.storeOnDisk;
     assert builtins.length boot.volumes == 1;
@@ -52,7 +52,7 @@ nix eval --impure --expr '
     assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.daxMode == "inode";
     assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.daxAllocationBytes == 65536;
     assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.requiredHostPageBytes == 4096;
-    assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.sealing == "guest-report-fixture-v1";
+    assert f.packages.aarch64-linux.guest-boot-artifacts.bootDescriptor.sealing == "guest-report-text-v1";
     assert pkgs.vmm.version == f.packages.aarch64-linux.vmm.version;
     true
 '

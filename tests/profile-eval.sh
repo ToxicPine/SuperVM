@@ -20,10 +20,12 @@ cat >"$work/flake.nix" <<PROFILE
 }
 PROFILE
 PROFILE="path:$work" nix eval --impure --json --expr '
-  let f = builtins.getFlake ("path:" + toString ./.);
+  let
+    f = builtins.getFlake ("path:" + toString ./.);
+    guest = builtins.getFlake (builtins.getEnv "PROFILE");
   in (f.lib.supervm.mkBootArtifacts {
+    configuration = guest.nixosConfigurations.fixture;
     daxMode = "never";
-    profile = { flakeRef = builtins.getEnv "PROFILE"; attribute = "fixture"; };
   }).bootDescriptor' | jq -e '
     .architecture == "x86_64-linux" and .daxMode == "never" and
     (.volumes | length) == 1 and .volumes[0].initialSizeMiB == 8192 and

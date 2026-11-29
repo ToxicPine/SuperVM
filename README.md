@@ -4,11 +4,7 @@ SuperVM runs NixOS guests using two independently runnable binaries:
 a crosvm-based VMM and a Snix tool/daemon.
 
 > [!WARNING]
-> Experimental. Production endpoint registration and native KVM release
-> gates are not complete. Both Linux architectures expose the same VMM and
-> Snix packages, including DAX-capable guest profiles. ARM64 native boot and
-> DAX remain unvalidated. The ARM64 guest reports one dedicated read-only
-> page while the x86_64 guest reports core text.
+> Experimental.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -58,10 +54,18 @@ On either Linux architecture, build the default `dax=inode` guest bundle with
 boot inputs only; it does not prepare a state image or start any services.
 
 
-`lib.supervm.mkBootArtifacts { profile = { flakeRef = "..."; attribute = "..."; }; }`
-builds a guest bundle with `system`, `kernel`, `base-initrd`, `cmdline`, and a versioned
-`boot.json` descriptor. Drop `profile` for the default guest. The standard bundle uses the kernel directly. Set `system = "aarch64-linux"`
-for ARM64 when using the library.
+Pass your evaluated NixOS configuration to the builder:
+
+```nix
+supervm.lib.supervm.mkBootArtifacts {
+  configuration = self.nixosConfigurations.myGuest;
+}
+```
+
+The builder takes the architecture from the configuration. The bundle
+contains `system`, `kernel`, `base-initrd`, `cmdline`, and a versioned
+`boot.json` descriptor. The flake's example package uses
+`lib.supervm.exampleGuestFor system`.
 Choose `daxMode = "never"` in `mkBootArtifacts` for ordinary
 reads, or `daxMode = "always"` to explicitly allow all eligible regular files.
 Both DAX profiles specify 4 KiB host and guest pages, and a 64 KiB guest

@@ -26,25 +26,20 @@ let
 in
 assert isX86 || isArm64;
 linux_latest.override {
-  kernelPatches =
-    lib.optional isX86 {
+  kernelPatches = [
+    {
+      name = "fuse-dax-configurable-range-size";
+      patch = ./patches/0001-fuse-dax-make-the-mapping-range-size-configurable.patch;
+    }
+    {
+      name = "virtiofs-dynamic-dax-memmap";
+      patch = ./patches/0002-virtiofs-populate-DAX-memmap-on-demand.patch;
+    }
+    {
       name = "supervm-direct-boot-sealing";
       patch = ./patches/0003-supervm-direct-boot-sealing.patch;
     }
-    ++ [
-      {
-        name = "fuse-dax-configurable-range-size";
-        patch = ./patches/0001-fuse-dax-make-the-mapping-range-size-configurable.patch;
-      }
-      {
-        name = "virtiofs-dynamic-dax-memmap";
-        patch = ./patches/0002-virtiofs-populate-DAX-memmap-on-demand.patch;
-      }
-    ]
-    ++ lib.optional isArm64 {
-      name = "supervm-arm64-seal-fixture";
-      patch = ./patches/0004-arm64-seal-fixture.patch;
-    };
+  ];
 
   structuredExtraConfig =
     with lib.kernel;
@@ -77,35 +72,14 @@ linux_latest.override {
       EXT4_FS = yes;
       OVERLAY_FS = yes;
 
-    }
-    // lib.optionalAttrs isArm64 {
-      ARM64_4K_PAGES = yes;
-      BLK_DEV_INITRD = yes;
-      DEVTMPFS = yes;
-    }
-    // lib.optionalAttrs isX86 {
-
-      # Keep the core executable and read-only data out of ordinary writable
-      # mappings. Kernel-controlled text-patching paths can still create
-      # temporary aliases for the excluded static-call trampoline pages.
+      # Keep runtime text patching out of the ranges sealed after init.
       STRICT_KERNEL_RWX = yes;
       STRICT_MODULE_RWX = yes;
       DEBUG_WX = yes;
 
-      # Keep linked addresses stable for the direct ELF boot manifest.
-      RANDOMIZE_BASE = lib.mkForce no;
-
-      # Remove facilities which generate or deliberately rewrite executable
-      # kernel text after boot. The dependent `unset` entries remove nixpkgs'
-      # common-config assertions for options hidden when FTRACE is disabled.
-      # Keep runtime text updates outside the immutable core. Static-call
-      # trampolines remain patchable and are excluded by the range producer.
       SUPERVM_BOOT_SEAL = yes;
       JUMP_LABEL = lib.mkForce unset;
       KGDB = lib.mkForce no;
-      # Optional retbleed=stuff uses lazily generated core call thunks. The
-      # immutable profile does not support it; other CPU mitigations remain enabled.
-      MITIGATION_CALL_DEPTH_TRACKING = lib.mkForce no;
       FTRACE = lib.mkForce no;
       KPROBES = lib.mkForce no;
       BPF_JIT = lib.mkForce no;
@@ -137,10 +111,19 @@ linux_latest.override {
       PROC_VMCORE = lib.mkForce unset;
       HIBERNATION = lib.mkForce no;
 
-      # Modules remain enabled because the NixOS initrd and arbitrary caller
-      # configurations rely on them. Their text lies outside the core ranges
-      # emitted by kernel-image-ranges and remains protected by
-      # STRICT_MODULE_RWX.
+    }
+    // lib.optionalAttrs isArm64 {
+      ARM64_4K_PAGES = yes;
+      BLK_DEV_INITRD = yes;
+      DEVTMPFS = yes;
+      HOTPLUG_CPU = lib.mkForce no;
+      KVM = lib.mkForce no;
+    }
+    // lib.optionalAttrs isX86 {
+      # Keep linked addresses stable for the optional x86 KSM layout.
+      RANDOMIZE_BASE = lib.mkForce no;
+      # retbleed=stuff uses lazily generated core call thunks.
+      MITIGATION_CALL_DEPTH_TRACKING = lib.mkForce no;
     };
 
   ignoreConfigErrors = false;

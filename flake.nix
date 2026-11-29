@@ -53,7 +53,9 @@
         system:
         components.${system}
         // {
-          guest-boot-artifacts = integration.lib.mkBootArtifacts { inherit system; };
+          guest-boot-artifacts = integration.lib.mkBootArtifacts {
+            configuration = integration.lib.exampleGuestFor system;
+          };
         }
       );
 

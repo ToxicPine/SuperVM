@@ -22,7 +22,6 @@ cmdline='console=ttyS0 panic=-1'
 if [[ $arch == aarch64 ]]; then
   command -v fdtget >/dev/null || { echo 'native-seal requires fdtget (dtc) on ARM64' >&2; exit 2; }
   arch_args=(--fdt-position end --dump-device-tree-blob "$evidence/guest.dtb")
-  cmdline+=' nokaslr'
 fi
 
 umask 077
@@ -83,12 +82,26 @@ case ${SUPERVM_SEAL_VMAS:-named} in
     ;;
   *) echo 'invalid SUPERVM_SEAL_VMAS selection' >&2; exit 2 ;;
 esac
-expected_kib=${SEALED_KIB:-}
+grep -F 'SuperVM core text sealed by VMM' "$serial" >"$evidence/guest-seal.txt"
 if [[ $arch == aarch64 ]]; then
-  expected_kib=4
   "$py" "$root/tests/arm64-seal-dtb.py" "$evidence/guest.dtb" "$serial" >"$evidence/geometry.txt"
-else
-  grep -F 'SuperVM core text sealed by VMM' "$serial" >"$evidence/guest-seal.txt"
+fi
+expected_kib=${SEALED_KIB:-}
+if [[ -z $expected_kib ]]; then
+  expected_kib=$("$py" - "$serial" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+ranges = re.findall(
+    r"SuperVM sealed text GPA \[(0x[0-9a-f]+), (0x[0-9a-f]+)\)",
+    Path(sys.argv[1]).read_text(errors="replace"),
+    re.IGNORECASE,
+)
+assert ranges
+print(sum(int(last, 16) - int(first, 16) for first, last in ranges) // 1024)
+PYTHON
+)
 fi
 grep -F 'boot-memory state=sealed (read-only, KSM-eligible=false)' "$evidence/crosvm.log"
 awk -v expect_ksm=0 -v expected_sealed_kib="$expected_kib" -f "$checker" "$smaps"

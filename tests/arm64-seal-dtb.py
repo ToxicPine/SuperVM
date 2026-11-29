@@ -23,13 +23,13 @@ def main(dtb, serial):
         0, RAM_BASE, 0, RAM_END - RAM_BASE
     ]:
         raise ValueError("the split private slot must not fragment the guest RAM span")
-    [address] = re.findall(
-        r"SuperVM ARM64 fixture page sealed at (0x[0-9a-f]+)\s*$",
-        Path(serial).read_text(), re.MULTILINE | re.IGNORECASE,
+    [(first, last)] = re.findall(
+        r"SuperVM sealed text GPA \[(0x[0-9a-f]+), (0x[0-9a-f]+)\)",
+        Path(serial).read_text(), re.IGNORECASE,
     )
-    gpa = int(address, 16)
-    if gpa % PAGE or not RAM_BASE <= gpa <= RAM_END - PAGE:
-        raise ValueError("fixture page lies outside guest RAM")
+    start, end = int(first, 16), int(last, 16)
+    if start % PAGE or end % PAGE or not RAM_BASE <= start < end <= RAM_END:
+        raise ValueError("sealed text lies outside guest RAM")
     bootargs = get("/chosen", "bootargs", "s").split()
     [arg] = [arg for arg in bootargs if arg.startswith("supervm_seal_mmio=")]
     if not re.fullmatch(r"supervm_seal_mmio=0x[0-9a-f]+", arg):
@@ -37,7 +37,7 @@ def main(dtb, serial):
     mmio = int(arg.split("=")[1], 16)
     if mmio % PAGE or not RAM_END <= mmio <= PLATFORM_END - PAGE:
         raise ValueError("seal aperture lies outside platform MMIO")
-    print(f"RAM [{RAM_BASE:#x}, {RAM_END:#x}); private GPA {gpa:#x}; seal MMIO {mmio:#x}")
+    print(f"RAM [{RAM_BASE:#x}, {RAM_END:#x}); sealed text [{start:#x}, {end:#x}); seal MMIO {mmio:#x}")
 
 
 if __name__ == "__main__":

@@ -1,20 +1,36 @@
-From ee4b4aab71c6073f3380dc3f0b3da5b86893ae5c Mon Sep 17 00:00:00 2001
-From: SuperVM contributors <supervm@localhost>
-Date: Wed, 9 Sep 2026 02:06:47 +0100
-Subject: [PATCH] x86: coordinate immutable boot text with the VMM
-
-Request a one-way seal after kernel initialization and wait for the VMM
-before entering userspace. Disable runtime patching of core text while
-retaining out-of-line static-call trampolines, which the range producer
-excludes. Enable the handshake with the supervm_seal boot parameter.
----
- arch/x86/Kconfig              | 14 +++++++++--
- arch/x86/kernel/alternative.c |  5 +++-
- init/main.c                   | 85 +
- 3 files changed, 101 insertions(+), 3 deletions(-)
-
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 10c6947..553081c 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -154,7 +154,7 @@ config ARM64
+ 	select HAVE_ARCH_COMPILER_H
+ 	select HAVE_ARCH_HUGE_VMALLOC
+ 	select HAVE_ARCH_HUGE_VMAP
+-	select HAVE_ARCH_JUMP_LABEL
++	select HAVE_ARCH_JUMP_LABEL if !SUPERVM_BOOT_SEAL
+ 	select HAVE_ARCH_JUMP_LABEL_RELATIVE
+ 	select HAVE_ARCH_KASAN
+ 	select HAVE_ARCH_KASAN_VMALLOC
+@@ -226,7 +226,7 @@ config ARM64
+ 	select HAVE_RSEQ
+ 	select HAVE_RUST if RUSTC_SUPPORTS_ARM64
+ 	select HAVE_STACKPROTECTOR
+-	select HAVE_STATIC_CALL if CFI
++	select HAVE_STATIC_CALL if CFI && !SUPERVM_BOOT_SEAL
+ 	select HAVE_SYSCALL_TRACEPOINTS
+ 	select HAVE_KPROBES
+ 	select HAVE_KRETPROBES
+@@ -235,7 +235,7 @@ config ARM64
+ 	select HOTPLUG_SMT if HOTPLUG_CPU
+ 	select IRQ_DOMAIN
+ 	select IRQ_FORCED_THREADING
+-	select JUMP_LABEL
++	select JUMP_LABEL if !SUPERVM_BOOT_SEAL
+ 	select KASAN_VMALLOC if KASAN
+ 	select LOCK_MM_AND_FIND_VMA
+ 	select MODULES_USE_ELF_RELA
 diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
-index f3f7cb0..6eae0fb 100644
+index f3f7cb0..f8963af 100644
 --- a/arch/x86/Kconfig
 +++ b/arch/x86/Kconfig
 @@ -193,7 +193,7 @@ config X86
@@ -35,20 +51,6 @@ index f3f7cb0..6eae0fb 100644
  	select HAVE_PREEMPT_DYNAMIC_CALL
  	select HAVE_RSEQ
  	select HAVE_RUST			if X86_64
-@@ -3182,3 +3182,13 @@ source "arch/x86/kvm/Kconfig"
- source "arch/x86/Kconfig.cpufeatures"
- 
- source "arch/x86/Kconfig.assembler"
-+
-+config SUPERVM_BOOT_SEAL
-+	bool "SuperVM direct boot immutable core text"
-+	depends on X86_64 && STRICT_KERNEL_RWX
-+	help
-+	  Support the crosvm one-way boot memory sealing protocol. Runtime
-+	  static-call patching is confined to trampolines, which the host range
-+	  producer excludes. SMP lock-prefix replacement is disabled. Enable
-+	  with the supervm_seal kernel command-line parameter. This parameter
-+	  requires a compatible VMM and failure to seal is fatal.
 diff --git a/arch/x86/kernel/alternative.c b/arch/x86/kernel/alternative.c
 index 62936a3..c24d160 100644
 --- a/arch/x86/kernel/alternative.c
@@ -74,37 +76,74 @@ index 62936a3..c24d160 100644
  		uniproc_patched = true;
  		alternatives_smp_module_add(NULL, "core kernel",
  					    __smp_locks, __smp_locks_end,
+diff --git a/init/Kconfig b/init/Kconfig
+index 826a7d7..39cda5e 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1,4 +1,13 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config SUPERVM_BOOT_SEAL
++	bool "SuperVM direct boot immutable core text"
++	depends on STRICT_KERNEL_RWX && (X86_64 || ARM64_4K_PAGES)
++	help
++	  Report fully initialized core text to crosvm for one-way boot sealing.
++	  The host makes the selected physical pages read-only before userspace.
++	  On x86 boot with supervm_seal. On ARM64 the VMM supplies the seal
++	  device address using supervm_seal_mmio.
++
+ config CC_VERSION_TEXT
+ 	string
+ 	default "$(CC_VERSION_TEXT)"
 diff --git a/init/main.c b/init/main.c
-index 96f93bb..3c60c5a 100644
+index 96f93bb..41a4a74 100644
 --- a/init/main.c
 +++ b/init/main.c
-@@ -1553,6 +1553,90 @@ static int __init set_debug_rodata(char *str)
+@@ -25,6 +25,15 @@
+ #include <linux/ctype.h>
+ #include <linux/delay.h>
+ #include <linux/ioport.h>
++#ifdef CONFIG_SUPERVM_BOOT_SEAL
++#include <linux/io.h>
++#include <linux/ktime.h>
++#include <asm/page.h>
++#ifdef CONFIG_ARM64
++#include <asm/memory.h>
++#endif
++#include <asm/sections.h>
++#endif
+ #include <linux/init.h>
+ #include <linux/initrd.h>
+ #include <linux/memblock.h>
+@@ -1553,6 +1562,164 @@ static int __init set_debug_rodata(char *str)
  early_param("rodata", set_debug_rodata);
  #endif
  
 +#ifdef CONFIG_SUPERVM_BOOT_SEAL
-+#include <linux/ktime.h>
-+#include <asm/sections.h>
-+#include <asm/page.h>
-+
-+#if defined(CONFIG_JUMP_LABEL) || defined(CONFIG_HAVE_STATIC_CALL_INLINE) || \
-+    defined(CONFIG_FTRACE) || defined(CONFIG_KPROBES) || defined(CONFIG_BPF_JIT) || \
-+    defined(CONFIG_KGDB) || defined(CONFIG_CALL_THUNKS)
++#if defined(CONFIG_JUMP_LABEL) || defined(CONFIG_FTRACE) || \
++    defined(CONFIG_KPROBES) || defined(CONFIG_BPF_JIT) || \
++    defined(CONFIG_KGDB) || defined(CONFIG_CALL_THUNKS) || \
++    defined(CONFIG_HAVE_STATIC_CALL_INLINE) || \
++    (defined(CONFIG_ARM64) && defined(CONFIG_HAVE_STATIC_CALL))
 +#error "SuperVM boot sealing requires the immutable text configuration"
 +#endif
 +
 +enum {
-+	SUPERVM_SEAL_PORT = 0x5050,
++	SUPERVM_SEAL_STATUS = 0,
++	SUPERVM_SEAL_REPORT = 4,
 +	SUPERVM_SEAL_READY = 0x53564d10,
-+	SUPERVM_SEAL_REPORT = 0x5054,
 +	SUPERVM_SEAL_REQUEST = 0x53564d11,
 +	SUPERVM_SEAL_DONE = 0x53564d02,
 +	SUPERVM_SEAL_PENDING = 0x53564d03,
 +};
 +
-+extern char __static_call_text_start[], __static_call_text_end[];
++struct supervm_text_range {
++	unsigned long first, last;
++};
 +
-+static bool supervm_seal_requested __ro_after_init;
++#ifdef CONFIG_X86_64
++#define SUPERVM_SEAL_PORT 0x5050
++extern char __static_call_text_start[], __static_call_text_end[];
++static bool supervm_seal_requested __initdata;
 +
 +static int __init supervm_seal_setup(char *unused)
 +{
@@ -113,44 +152,107 @@ index 96f93bb..3c60c5a 100644
 +}
 +__setup("supervm_seal", supervm_seal_setup);
 +
-+static void supervm_report_range(unsigned long first, unsigned long last)
++static u32 __init supervm_read_status(void __iomem *regs)
 +{
-+	u64 addr = __pa_symbol(first);
-+	u64 length = last - first;
-+
-+	outl(lower_32_bits(addr), SUPERVM_SEAL_REPORT);
-+	outl(upper_32_bits(addr), SUPERVM_SEAL_REPORT);
-+	outl(lower_32_bits(length), SUPERVM_SEAL_REPORT);
-+	outl(upper_32_bits(length), SUPERVM_SEAL_REPORT);
++	return inl(SUPERVM_SEAL_PORT);
 +}
 +
-+static void supervm_seal_boot_memory(void)
++static void __init supervm_write(void __iomem *regs, u32 offset, u32 value)
 +{
-+	unsigned long start = PAGE_ALIGN((unsigned long)_text);
-+	unsigned long end = (unsigned long)_etext & PAGE_MASK;
-+	unsigned long left = min(end, (unsigned long)__static_call_text_start & PAGE_MASK);
-+	unsigned long right = max(start, PAGE_ALIGN((unsigned long)__static_call_text_end));
-+	u32 count = (start < left) + (right < end);
++	outl(value, SUPERVM_SEAL_PORT + offset);
++}
++
++static unsigned int __init supervm_text_ranges(struct supervm_text_range *ranges)
++{
++	unsigned long first = PAGE_ALIGN((unsigned long)_text);
++	unsigned long last = (unsigned long)_etext & PAGE_MASK;
++	unsigned long left = min(last, (unsigned long)__static_call_text_start & PAGE_MASK);
++	unsigned long right = max(first, PAGE_ALIGN((unsigned long)__static_call_text_end));
++	unsigned int count = 0;
++
++	if (first < left)
++		ranges[count++] = (struct supervm_text_range){ first, left };
++	if (right < last)
++		ranges[count++] = (struct supervm_text_range){ right, last };
++	return count;
++}
++#else
++static phys_addr_t supervm_seal_mmio __initdata;
++
++static int __init supervm_seal_mmio_setup(char *arg)
++{
++	unsigned long long addr;
++
++	if (kstrtoull(arg, 0, &addr) || !addr || !IS_ALIGNED(addr, PAGE_SIZE))
++		panic("Invalid SuperVM seal MMIO address");
++	supervm_seal_mmio = addr;
++	return 1;
++}
++__setup("supervm_seal_mmio=", supervm_seal_mmio_setup);
++
++static u32 __init supervm_read_status(void __iomem *regs)
++{
++	return readl(regs + SUPERVM_SEAL_STATUS);
++}
++
++static void __init supervm_write(void __iomem *regs, u32 offset, u32 value)
++{
++	writel(value, regs + offset);
++}
++
++static unsigned int __init supervm_text_ranges(struct supervm_text_range *ranges)
++{
++	ranges[0].first = PAGE_ALIGN((unsigned long)_stext);
++	ranges[0].last = (unsigned long)_etext & PAGE_MASK;
++	return ranges[0].first < ranges[0].last ? 1 : 0;
++}
++#endif
++
++static void __init supervm_report_range(void __iomem *regs,
++				       const struct supervm_text_range *range)
++{
++	u64 addr = __pa_symbol(range->first);
++	u64 length = range->last - range->first;
++
++	supervm_write(regs, SUPERVM_SEAL_REPORT, lower_32_bits(addr));
++	supervm_write(regs, SUPERVM_SEAL_REPORT, upper_32_bits(addr));
++	supervm_write(regs, SUPERVM_SEAL_REPORT, lower_32_bits(length));
++	supervm_write(regs, SUPERVM_SEAL_REPORT, upper_32_bits(length));
++}
++
++static void __init supervm_seal_boot_memory(void)
++{
++	struct supervm_text_range ranges[2];
++	void __iomem *regs = NULL;
++	unsigned int count, i;
 +	ktime_t deadline;
 +
++#ifdef CONFIG_X86_64
 +	if (!supervm_seal_requested)
 +		return;
++#else
++	if (!supervm_seal_mmio)
++		return;
++	regs = ioremap(supervm_seal_mmio, PAGE_SIZE);
++	if (!regs)
++		panic("SuperVM boot memory sealing protocol unavailable");
++#endif
 +	if (!rodata_enabled)
 +		panic("SuperVM sealing requires kernel read-only protections");
-+	if (inl(SUPERVM_SEAL_PORT) != SUPERVM_SEAL_READY)
++	if (supervm_read_status(regs) != SUPERVM_SEAL_READY)
 +		panic("SuperVM boot memory sealing protocol unavailable");
++
++	count = supervm_text_ranges(ranges);
 +	if (!count)
 +		panic("SuperVM has no immutable text pages to seal");
-+	outl(1, SUPERVM_SEAL_REPORT);
-+	outl(count, SUPERVM_SEAL_REPORT);
-+	if (start < left)
-+		supervm_report_range(start, left);
-+	if (right < end)
-+		supervm_report_range(right, end);
++	supervm_write(regs, SUPERVM_SEAL_REPORT, 1);
++	supervm_write(regs, SUPERVM_SEAL_REPORT, count);
++	for (i = 0; i < count; i++)
++		supervm_report_range(regs, &ranges[i]);
 +	deadline = ktime_add_ms(ktime_get(), 5000);
-+	outl(SUPERVM_SEAL_REQUEST, SUPERVM_SEAL_PORT);
++	supervm_write(regs, SUPERVM_SEAL_STATUS, SUPERVM_SEAL_REQUEST);
 +	for (;;) {
-+		u32 status = inl(SUPERVM_SEAL_PORT);
++		u32 status = supervm_read_status(regs);
 +
 +		if (status == SUPERVM_SEAL_DONE)
 +			break;
@@ -159,6 +261,14 @@ index 96f93bb..3c60c5a 100644
 +		if (ktime_compare(ktime_get(), deadline) >= 0)
 +			panic("SuperVM boot memory sealing timed out");
 +		cpu_relax();
++	}
++	if (regs)
++		iounmap(regs);
++	for (i = 0; i < count; i++) {
++		phys_addr_t start = __pa_symbol(ranges[i].first);
++		phys_addr_t end = start + ranges[i].last - ranges[i].first;
++
++		pr_info("SuperVM sealed text GPA [%pa, %pa)\n", &start, &end);
 +	}
 +	pr_info("SuperVM core text sealed by VMM\n");
 +}
@@ -169,7 +279,7 @@ index 96f93bb..3c60c5a 100644
  static void mark_readonly(void)
  {
  	if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) && rodata_enabled) {
-@@ -1607,6 +1691,7 @@ static int __ref kernel_init(void *unused)
+@@ -1607,6 +1774,7 @@ static int __ref kernel_init(void *unused)
  	 * to finalize PTI.
  	 */
  	pti_finalize();
@@ -177,6 +287,3 @@ index 96f93bb..3c60c5a 100644
  
  	system_state = SYSTEM_RUNNING;
  	numa_default_policy();
--- 
-2.54.0
-
