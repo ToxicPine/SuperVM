@@ -86,3 +86,10 @@ The runner checks that private mappings are absent before boot and that
 the guest confirms a read-only seal before userspace. ARM64 also checks
 the core text interval and the MMIO aperture against the DTB.
 See [native x86 evidence](native-x86-validation.md).
+
+The configured Linux 7.1.5 seal hook compiled for both architectures on
+the IdeaPad. Reproduce the native x86_64 and cross ARM64 object builds:
+
+```sh
+nix build --no-link --print-out-paths --impure --file tests/seal-hook-build.nix
+```

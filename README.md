@@ -54,7 +54,7 @@ On either Linux architecture, build the default `dax=inode` guest bundle with
 boot inputs only; it does not prepare a state image or start any services.
 
 
-Pass your evaluated NixOS configuration to the builder:
+Pass your evaluated NixOS configuration to the builder.
 
 ```nix
 supervm.lib.supervm.mkBootArtifacts {
