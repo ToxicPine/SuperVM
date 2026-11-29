@@ -356,3 +356,8 @@ at the expected GPA and that init runs afterward. It intentionally
 uses the development-only unsandboxed private-RAM mode and checks no
 KSM behavior beyond the absence of merge eligibility. Neither the
 initramfs nor this harness is required by the release boot profile.
+
+The standalone harness needs `fdtget` from dtc. Its geometry check
+requires contiguous advertised RAM despite the private slot split, and
+requires the seal aperture to be page-aligned in platform MMIO, outside
+RAM. The check does not audit every DTB reservation or device.

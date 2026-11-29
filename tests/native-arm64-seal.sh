@@ -15,6 +15,7 @@ if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   exit 2
 fi
 fixture=$1 evidence=$2
+command -v fdtget >/dev/null || { echo "native-arm64-seal: fdtget (dtc) is required" >&2; exit 2; }
 vmm=$(command -v "${CROSVM:-crosvm}")
 for file in kernel initrd private-map.json; do test -s "$fixture/$file"; done
 umask 077
@@ -62,3 +63,5 @@ until grep -Fq 'SuperVM ARM64 fixture entered userspace' "$evidence/serial.log";
   fi
   sleep 0.1
 done
+"${PYTHON:-python3}" "$root/tests/arm64-seal-dtb.py" "$evidence/guest.dtb" \
+  "$evidence/private-map.json" > "$evidence/geometry.txt"
