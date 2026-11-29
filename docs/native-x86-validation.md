@@ -139,3 +139,27 @@ python3 tests/native-seal-fs.py "$vmm/bin/crosvm" "$snix/bin/snix" "$fixture" ./
 ```
 
 This test also requires `cpio` and Nix on PATH.
+
+### Guest-reported KSM
+
+The IdeaPad built crosvm from `0385f0c` and passed 106 crosvm unit tests.
+The native fixture used the unwrapped Linux 7.1.5 x86_64 ELF with the
+original guest reporter. Seal-only mode protected 15,912 KiB with zero
+KSM accounting. Two simultaneous KSM-mode boots each started with zero
+private boot RAM and reached userspace with 15,912 KiB of private,
+read-only boot RAM. Each process accounted for 15,888 KiB as KSM in
+that mapping. The scanner was enabled for the pair run and restored to
+off afterward. The host used Linux 6.18.62 and 4 KiB pages.
+
+Run the same fixture with the host scanner enabled.
+
+```sh
+CROSVM="$vmm/bin/crosvm" bash tests/native-seal.sh --ksm "$fixture" ./ksm-evidence
+```
+
+The IdeaPad check used `SUPERVM_SEAL_VMAS=unnamed-dontfork` because the
+host lacks anonymous VMA names, and supplied `SEALED_KIB=15912` for the
+original reporter. The runner normally reads the footprint from the
+current guest reporter.
+
+The same VMM passed the scoped Snix virtio-fs fixture in seal-only mode.
