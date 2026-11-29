@@ -190,3 +190,8 @@ protection and KVM slot granules. It takes the maximum of the three
 power-of-two units for arithmetic alignment. That calculation does not
 make a mixed-page configuration supported; transports and native gates
 still need to establish compatibility separately.
+
+The x86 sealing device snapshots and validates its private-slot inventory
+before exposing readiness. That same inventory installs write traps and
+resolves the later guest report. An empty, overlapping, or misaligned
+inventory fails startup; it is not deferred until the guest submits.
