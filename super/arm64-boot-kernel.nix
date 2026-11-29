@@ -12,6 +12,8 @@ linux_latest.override {
   structuredExtraConfig = with lib.kernel; {
     # Select one development guest granule rather than relying on defconfig.
     ARM64_4K_PAGES = yes;
+    BLK_DEV_INITRD = yes;
+    DEVTMPFS = yes;
 
     FUSE_FS = yes;
     VIRTIO_FS = yes;

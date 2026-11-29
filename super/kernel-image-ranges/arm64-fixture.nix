@@ -21,17 +21,19 @@ runCommand "supervm-arm64-seal-fixture"
     python3 ${./arm64-fixture-map.py} "$out/kernel" ${guestKernel.dev}/vmlinux \
       --nm ${lib.getBin binutils}/bin/nm --payload-base 0x80000000 > "$out/private-map.json"
     # The fixture reaches kernel_init without accessing a filesystem service.
-    mkdir -p initramfs/bin
+    mkdir -p initramfs/bin initramfs/dev
     cp ${pkgsStatic.busybox}/bin/busybox initramfs/bin/busybox
     cat > initramfs/init <<'INIT'
     #!/bin/busybox sh
-    echo 'SuperVM ARM64 fixture entered userspace'
+    # With an initramfs the kernel does not automatically mount devtmpfs.
+    /bin/busybox mount -t devtmpfs devtmpfs /dev || exit 1
+    printf '%s\n' 'SuperVM ARM64 fixture entered userspace' > /dev/console || exit 1
     while true; do /bin/busybox sleep 60; done
     INIT
     chmod 0755 initramfs/init
     (
       cd initramfs
-      touch -d @0 . bin bin/busybox init
-      printf '%s\n' . bin bin/busybox init | cpio --quiet --reproducible --owner 0:0 -o -H newc
+      touch -d @0 . bin bin/busybox dev init
+      printf '%s\n' . bin bin/busybox dev init | cpio --quiet --reproducible --owner 0:0 -o -H newc
     ) > "$out/initrd"
   ''
