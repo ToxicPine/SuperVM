@@ -472,3 +472,13 @@ single-use owner that either starts negotiation or is dropped to cancel startup.
 The worker supervisor is responsible for removing its session-owned pathname.
 This split does not sandbox the worker or enforce a registration lease by
 itself; the standalone command still prepares and serves in one invocation.
+
+`snix store virtiofs --supervised --ready-file PATH` stages the worker
+behind an inherited stdin pipe. The worker publishes readiness and then
+waits for a single `0x01` activation byte before it negotiates with the
+VMM. The supervisor must keep the pipe's only write end open, never pass
+it to another process, and reap the worker before releasing the registration.
+EOF or invalid input terminates the worker, including after activation;
+this is a liveness mechanism for a cooperating process, not isolation from
+an untrusted worker or proof of descendant teardown. Standalone use does
+not opt into the pipe and keeps its existing behavior.

@@ -1,0 +1,159 @@
+From d2e67be62674f3a1f70188f2e99743efc497f450 Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 01:53:29 +0000
+Subject: [PATCH] Gate supervised virtio-fs workers with a liveness pipe
+
+---
+ snix/cli/base/src/lib.rs         |  3 ++
+ snix/cli/base/src/worker_gate.rs | 84 ++++++++++++++++++++++++++++++++
+ snix/cli/store/src/command.rs    | 11 +++++
+ 3 files changed, 98 insertions(+)
+ create mode 100644 snix/cli/base/src/worker_gate.rs
+
+diff --git a/snix/cli/base/src/lib.rs b/snix/cli/base/src/lib.rs
+index 15cbd7834..88438b42b 100644
+--- a/snix/cli/base/src/lib.rs
++++ b/snix/cli/base/src/lib.rs
+@@ -144,3 +144,6 @@ pub fn publish_readiness(path: &std::path::Path, bytes: &[u8]) -> io::Result<()>
+     let _ = fs::remove_file(staging);
+     published
+ }
++
++#[cfg(unix)]
++pub mod worker_gate;
+diff --git a/snix/cli/base/src/worker_gate.rs b/snix/cli/base/src/worker_gate.rs
+new file mode 100644
+index 000000000..19fc9a908
+--- /dev/null
++++ b/snix/cli/base/src/worker_gate.rs
+@@ -0,0 +1,84 @@
++//! One-byte activation followed by an open supervisor pipe. This is a
++//! liveness guard for a cooperative worker, not a sandbox or reaping proof.
++use std::{io, sync::mpsc, thread};
++
++pub struct WorkerGate(mpsc::Receiver<()>);
++
++impl WorkerGate {
++    /// Start watching before any potentially blocking storage preparation.
++    /// The supervisor must be the exclusive owner of the pipe's write end.
++    pub fn from_stdin() -> io::Result<Self> {
++        let (activated, wait) = mpsc::sync_channel(1);
++        thread::Builder::new()
++            .name("snix-supervisor".into())
++            .spawn(move || {
++                let _ = watch(io::stdin().lock(), activated);
++                // Do not leave a server or accepted guest connection alive if
++                // the supervisor vanishes after the activation byte.
++                std::process::exit(1);
++            })?;
++        Ok(Self(wait))
++    }
++
++    pub fn activate(self) -> io::Result<()> {
++        self.0.recv().map_err(io::Error::other)
++    }
++}
++
++fn watch(mut pipe: impl io::Read, activated: mpsc::SyncSender<()>) -> io::Result<()> {
++    let mut byte = [0];
++    pipe.read_exact(&mut byte)?;
++    if byte != [1] {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "invalid worker activation",
++        ));
++    }
++    activated.send(()).map_err(io::Error::other)?;
++    // EOF or any further byte terminates the worker. No keepalives are needed.
++    pipe.read_exact(&mut byte)?;
++    Err(io::Error::new(
++        io::ErrorKind::InvalidData,
++        "unexpected worker control byte",
++    ))
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use std::{io::Write, os::unix::net::UnixStream, time::Duration};
++
++    #[test]
++    fn activation_is_explicit_and_the_write_end_owns_liveness() {
++        let (mut supervisor, worker) = UnixStream::pair().unwrap();
++        let (ready, event) = mpsc::sync_channel(1);
++        let (done, result) = mpsc::sync_channel(1);
++        let thread = thread::spawn(move || done.send(watch(worker, ready)).unwrap());
++        assert_eq!(event.try_recv(), Err(mpsc::TryRecvError::Empty));
++        supervisor.write_all(&[1]).unwrap();
++        event.recv_timeout(Duration::from_secs(2)).unwrap();
++        assert_eq!(result.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
++        drop(supervisor);
++        assert_eq!(
++            result
++                .recv_timeout(Duration::from_secs(2))
++                .unwrap()
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::UnexpectedEof
++        );
++        thread.join().unwrap();
++    }
++
++    #[test]
++    fn eof_and_invalid_bytes_cannot_activate() {
++        for (input, error) in [
++            (&[][..], io::ErrorKind::UnexpectedEof),
++            (&[0][..], io::ErrorKind::InvalidData),
++        ] {
++            let (ready, event) = mpsc::sync_channel(1);
++            assert_eq!(watch(input, ready).unwrap_err().kind(), error);
++            assert_eq!(event.try_recv(), Err(mpsc::TryRecvError::Disconnected));
++        }
++    }
++}
+diff --git a/snix/cli/store/src/command.rs b/snix/cli/store/src/command.rs
+index 5e4a0a36a..bb8ae6689 100644
+--- a/snix/cli/store/src/command.rs
++++ b/snix/cli/store/src/command.rs
+@@ -154,6 +154,10 @@ enum Command {
+         #[arg(long, value_name = "PATH")]
+         ready_file: Option<PathBuf>,
+ 
++        /// Await a supervisor activation byte on stdin after readiness, and exit when its pipe closes.
++        #[arg(long, requires = "ready_file")]
++        supervised: bool,
++
+         #[clap(flatten)]
+         service_addrs: snix_store::utils::ServiceUrlsGrpc,
+ 
+@@ -857,6 +861,7 @@ pub async fn execute(args: Args) -> Result<(), Box<dyn std::error::Error + Send
+         Command::VirtioFs {
+             socket,
+             ready_file,
++            supervised,
+             service_addrs,
+             metadata_index,
+             closure_roots,
+@@ -874,6 +879,9 @@ pub async fn execute(args: Args) -> Result<(), Box<dyn std::error::Error + Send
+             dax_policy_file,
+             dax_window_size,
+         } => {
++            let gate = supervised
++                .then(snix_cli::worker_gate::WorkerGate::from_stdin)
++                .transpose()?;
+             let (
+                 _blob_store,
+                 _chunk_store,
+@@ -961,6 +969,9 @@ pub async fn execute(args: Args) -> Result<(), Box<dyn std::error::Error + Send
+                     if let Some(path) = ready_file {
+                         snix_cli::publish_readiness(&path, b"ready\n")?;
+                     }
++                    if let Some(gate) = gate {
++                        gate.activate()?;
++                    }
+                     Ok(())
+                 })
+             })
+-- 
+2.54.0
+

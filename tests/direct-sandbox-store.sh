@@ -44,6 +44,39 @@ nix path-info --json --json-format 1 --recursive "$root" |
 snix store index "$state/index"
 test -s "$state/index"
 
+# Drive the actual worker's inherited supervisor pipe with and without an activation byte.
+"${PYTHON:-python3}" - "$state" "$root" <<'PYTEST'
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+state, root = Path(sys.argv[1]), sys.argv[2]
+for activate in (False, True):
+    endpoint = state / f"gate-{activate}.sock"
+    marker = endpoint.with_suffix(".ready")
+    with (endpoint.with_suffix(".log")).open("w+") as log, subprocess.Popen(
+        ["snix", "store", "virtiofs", "--closure-root", root, "--supervised",
+         "--ready-file", marker, endpoint], stdin=subprocess.PIPE, stdout=log, stderr=log,
+    ) as worker:
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and worker.poll() is None and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert marker.read_bytes() == b"ready\n" and endpoint.is_socket()
+            if activate:
+                worker.stdin.write(b"\x01")
+                worker.stdin.flush()
+            worker.stdin.close()
+            assert worker.wait(timeout=3) == 1
+        except Exception:
+            log.seek(0)
+            print(log.read(), file=sys.stderr)
+            if worker.poll() is None:
+                worker.kill()
+            raise
+PYTEST
+
 printf keep >"$state/occupied.sock"
 if snix store virtiofs --closure-root "$root" --ready-file "$state/occupied.ready" \
   "$state/occupied.sock" >"$state/collision.log" 2>&1; then
