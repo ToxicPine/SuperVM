@@ -308,3 +308,16 @@ header's text offset and checks for the complete fixture page at the
 symbol-derived file offset. This check catches placement mistakes; it
 does not authenticate the artifacts. The synthetic test is
 `python3 tests/arm64-fixture-map.py`.
+
+Start that ARM64 VM with `--suspended-vcpus`, a crosvm control socket,
+and a fresh serial log. On the native host run:
+
+```sh
+ARM64_GUEST_LOG=guest.log ARM64_PRIVATE_MAP=arm64-private-map.json \
+  bash tests/native-seal-transition.sh PID SOCKET 4 0 NEW_EVIDENCE_DIR seal-only
+```
+
+The test snapshots the same process before and after resume. It requires
+the guest to confirm the exact provisioned GPA within two minutes and
+verifies that the single host VMA became read-only without KSM advice.
+It does not attempt guest writes or establish ARM64 KSM parity.
