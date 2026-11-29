@@ -5,9 +5,12 @@ a content hash or proof that the contents are executable. The VMM owns
 the write-protection guarantee. In particular, it never opts a range
 into KSM merely because the guest promised not to write it.
 
-The current x86 implementation does not yet consume this report. Its
-private anonymous mappings and KVM slots are selected before boot from a
-kernel range artifact; the guest sends a one-way signal without ranges.
+The experimental x86 implementation consumes the report through a port
+I/O device. An operator-provided map provisions the private candidate
+slots before boot; the guest chooses which whole slots to freeze. The
+launcher currently derives that map from the kernel range artifact, but
+crosvm does not compare the reported pages' contents with the artifact.
+ARM64 does not yet expose a seal device.
 
 ## Candidate memory and policy
 
@@ -213,3 +216,32 @@ collecting vCPU state acknowledgements before and after requesting
 suspension. A missing acknowledgement terminates that VM without
 starting the protection change. This is not a watchdog for a blocked
 KVM or host memory syscall, or for VM startup before the seal request.
+
+### Adjacent slots and ARM64 direct boot
+
+Patch 0024 keeps adjacent host-map entries as separate protection slots.
+A guest can now select one of two adjacent slots without freezing the
+other. The guest-visible physical RAM remains contiguous: the pinned
+crosvm FDT builder merges adjacent RAM regions when emitting `/memory/reg`.
+The regression test checks real guest-memory backing, selection of only
+the second slot, and the FDT entry. Run it in the applied crosvm source
+checkout on Linux with:
+
+```sh
+cargo test --locked -p crosvm --bin crosvm adjacent_ranges_keep_independent_slots
+```
+
+A host map should use one entry per independently protectable unit, not
+one entry per guest page. Preserving boundaries can consume more KVM
+slots; the existing startup slot-budget check still applies.
+
+The pinned ARM64 direct-boot path starts RAM at `0x80000000`. It chooses
+the kernel base based on FDT placement and dispatches to ELF or arm64
+Image loaders, so a fixture must use the actual loaded image span, not
+an x86 range file or a single presumed Image offset. Next, establish a
+4 KiB host/guest development fixture with a dedicated MMIO aperture
+reserved by the architecture layout, discoverable by an FDT node, and
+outside all RAM and existing devices. Reuse report v1 without changing
+its byte format. Before enabling sharing, verify the actual loaded GPAs,
+FDT reservations, runtime text mutability, and KVM/host write protection
+on native ARM64. Passing the FDT regression alone proves none of these.

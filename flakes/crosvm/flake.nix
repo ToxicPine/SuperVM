@@ -71,6 +71,7 @@
             ./patches/0021-preflight-kvm-private-slot-limit.patch
             ./patches/0022-private-boot-seal-control-channel.patch
             ./patches/0023-bound-seal-vcpu-acknowledgements.patch
+            ./patches/0024-preserve-adjacent-private-ram-slots.patch
 
 
 
