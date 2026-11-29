@@ -56,6 +56,16 @@ def exercise(binary, allowed_uid, authorized, crosvm=None, registry=None, expect
                         subprocess.run(
                             [crosvm, "snix-control-probe", path], timeout=5, check=True
                         )
+            if registry is None:
+                with socket.socket(socket.AF_UNIX) as pending:
+                    pending.settimeout(4)
+                    pending.connect(path)
+                    with pending.makefile("rb") as stream:
+                        send(pending, op="hello", version=1)
+                        assert receive(stream) == {"op": "hello", "version": 1}
+                        proc.terminate()
+                        assert stream.read(1) == b"", "pending registration survived shutdown"
+                        assert proc.wait(timeout=1) == 0
         finally:
             if proc.poll() is None:
                 proc.terminate()
