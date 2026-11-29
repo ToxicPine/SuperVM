@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 import struct
 from dataclasses import dataclass
 from pathlib import Path
+
+from image import embed
 
 
 PT_LOAD = 1
@@ -272,7 +273,6 @@ def immutable_text_ranges(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--vmlinux", required=True, type=Path)
-    parser.add_argument("--kernel-image", required=True, type=Path)
     parser.add_argument("--system-map", required=True, type=Path)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
@@ -286,10 +286,6 @@ def main() -> None:
         )
     symbols = system_map_symbols(args.system_map)
     validate_kernel_config(kernel_config(args.config))
-    if args.kernel_image.resolve() != args.vmlinux.resolve():
-        raise ValueError(
-            "kernel-image must point to the exact vmlinux used for the ranges"
-        )
     validate_elf_boot(args.vmlinux, segments)
     ranges = immutable_text_ranges(symbols, segments)
 
@@ -298,7 +294,7 @@ def main() -> None:
         "pageSize": PAGE_SIZE,
         "ranges": ranges,
     }
-    args.output.write_text(json.dumps(document, indent=2) + "\n")
+    embed(args.vmlinux, args.output, document)
 
 
 if __name__ == "__main__":

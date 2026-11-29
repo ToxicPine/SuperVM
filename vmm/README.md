@@ -52,15 +52,15 @@ Run `nix build .#vmm` from the repository root. The package installs
 ```sh
 crosvm run \
   --disable-sandbox \
-  --private-ram-map /nix/store/...-guest-kernel-image-ranges/ranges.json \
   --private-ram-mergeable \
   [other crosvm arguments] \
-  /nix/store/...-guest-kernel-image-ranges/kernel-image
+  ./boot-artifacts/kernel
 ```
 
-The map contains absolute guest-physical ranges and is independent of kernel and
-architecture metadata. The companion x86-64 artifact bundles the exact `vmlinux`
-ELF image described by its map; boot that image so its linked addresses match.
+The packaged x86 kernel carries the candidate layout. The ARM64 fixture
+uses the same artifact contract and `--private-ram-seal`; general ARM64
+kernel-text sealing and KSM are not yet enabled. See the
+[guest seal contract](../docs/guest-seal.md).
 
 Private RAM maps currently require KVM and `--disable-sandbox`. They reject
 protected VMs, vmm-swap, file-backed RAM, VFIO, `pmem-ext2`, built-in
@@ -98,7 +98,7 @@ order by [`package.nix`](package.nix) on both architectures. The earlier
 in-process virtio-fs patch was dropped in the rebase: the supported Snix
 path uses vhost-user virtio-fs instead.
 
-Patch 6 names each private range `crosvm_guest_private` with
+The private-memory patch names each private range `crosvm_guest_private` with
 `PR_SET_VMA_ANON_NAME`, so it shows as `[anon:crosvm_guest_private]` in
 `/proc/<pid>/smaps` and host memory accounting can attribute the carve-out as
 guest RAM. Naming needs a host kernel built with `CONFIG_ANON_VMA_NAME`; without

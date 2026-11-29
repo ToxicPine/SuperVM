@@ -38,14 +38,12 @@ in
     };
 
     x86SealFixtureInitrd =
-      nixpkgs.legacyPackages.x86_64-linux.callPackage ./kernel-image-ranges/fixture-initrd.nix
+      nixpkgs.legacyPackages.x86_64-linux.callPackage ./sealing/fixture-initrd.nix
         { };
 
     # Seal-only fixture; not part of the ARM64 development boot bundle.
-    arm64SealFixture =
-      nixpkgs.legacyPackages.aarch64-linux.callPackage ./kernel-image-ranges/arm64-fixture.nix
-        {
-          guestKernel = guestKernelFor "aarch64-linux";
-        };
+    arm64SealFixture = nixpkgs.legacyPackages.aarch64-linux.callPackage ./sealing/arm64-fixture.nix {
+      guestKernel = guestKernelFor "aarch64-linux";
+    };
   };
 }

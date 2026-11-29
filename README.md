@@ -57,9 +57,7 @@ boot inputs only; it does not prepare a state image or start any services.
 
 `lib.supervm.mkBootArtifacts { profile = { flakeRef = "..."; attribute = "..."; }; }`
 builds a guest bundle with `system`, `kernel`, `base-initrd`, `cmdline`, and a versioned
-`boot.json` descriptor. Drop `profile` for the default guest. On x86_64 the
-bundle includes `ranges.json` from the same derivation as the direct-boot
-kernel. Set `system = "aarch64-linux"` for ARM64 when using the library.
+`boot.json` descriptor. Drop `profile` for the default guest. The x86_64 kernel carries its seal placement layout; no separate map is needed. Set `system = "aarch64-linux"` for ARM64 when using the library.
 Choose `daxMode = "never"` in `mkBootArtifacts` for ordinary
 reads, or `daxMode = "always"` to explicitly allow all eligible regular files.
 Both DAX profiles specify 4 KiB host and guest pages, and a 64 KiB guest

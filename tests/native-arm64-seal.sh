@@ -17,7 +17,7 @@ fi
 fixture=$1 evidence=$2
 command -v fdtget >/dev/null || { echo "native-arm64-seal: fdtget (dtc) is required" >&2; exit 2; }
 vmm=$(command -v "${CROSVM:-crosvm}")
-for file in kernel initrd private-map.json; do test -s "$fixture/$file"; done
+for file in kernel initrd; do test -s "$fixture/$file"; done
 umask 077
 mkdir -- "$evidence"
 # Keep the socket out of arbitrarily long evidence directory paths.
@@ -33,12 +33,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-cp -- "$fixture/private-map.json" "$evidence/private-map.json"
+"${PYTHON:-python3}" "$root/nixos/sealing/image.py" "$fixture/kernel" >"$evidence/private-map.json"
 "$vmm" run --hypervisor kvm --disable-sandbox --suspended-vcpus -m 512 -c 2 \
   --serial type=stdout,console=true \
   --fdt-position end --dump-device-tree-blob "$evidence/guest.dtb" \
   -s "$work/control.sock" -p 'console=ttyS0 nokaslr panic=-1' \
-  --private-ram-seal --private-ram-map "$evidence/private-map.json" \
+  --private-ram-seal \
   --initrd "$fixture/initrd" "$fixture/kernel" \
   >"$evidence/serial.log" 2>"$evidence/crosvm.log" &
 pid=$!
@@ -56,7 +56,7 @@ CROSVM="$vmm" ARM64_GUEST_LOG="$evidence/serial.log" \
   "$evidence/transition" seal-only
 # The seal completion must not prevent normal boot from reaching init.
 deadline=$((SECONDS + 15))
-until grep -Fq 'SuperVM ARM64 fixture entered userspace' "$evidence/serial.log"; do
+until grep -Fq 'SuperVM seal fixture entered userspace' "$evidence/serial.log"; do
   if (( SECONDS >= deadline )) || ! kill -0 "$pid" 2>/dev/null; then
     echo "native-arm64-seal: init did not run; see $evidence/serial.log" >&2
     exit 1

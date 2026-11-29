@@ -50,8 +50,11 @@ let
       kernel = cfg.boot.kernelPackages.kernel;
       kernelParams = cfg.boot.kernelParams ++ [ "init=${cfg.system.build.toplevel}/init" ];
       linuxTarget = pkgs.linux.target or pkgs.stdenv.hostPlatform.linux-kernel.target;
-      ranges = pkgs.callPackage ./kernel-image-ranges { guestKernel = kernel; };
-      image = if isArm64 then "${kernel.out}/${linuxTarget}" else "${ranges}/kernel-image";
+      image =
+        if isArm64 then
+          "${kernel.out}/${linuxTarget}"
+        else
+          pkgs.callPackage ./sealing { guestKernel = kernel; };
       cmdline = pkgs.writeText "supervm-kernel-cmdline" (
         "console=ttyS0 reboot=k panic=1 ${toString kernelParams}\n"
       );
@@ -66,7 +69,7 @@ let
         daxAllocationBytes = if cfg.supervm.dax.mode == "never" then null else 65536;
         virtiofsTag = cfg.supervm.lowerTag;
         inherit kernelParams;
-        sealing = if isArm64 then "none" else "x86-precomputed-ranges";
+        sealing = if isArm64 then "none" else "embedded-layout-v1";
         storeOnDisk = false;
         volumes = [
           {
@@ -82,20 +85,14 @@ let
       manifest = pkgs.writeText "supervm-boot.json" (builtins.toJSON bootDescriptor);
     in
     assert pkgs.stdenv.hostPlatform.system == system;
-    pkgs.runCommand "supervm-boot-artifacts" { passthru = { inherit bootDescriptor; }; } (
-      ''
-        mkdir -p "$out"
-        ln -s ${lib.escapeShellArg image} "$out/kernel"
-        ln -s ${lib.escapeShellArg baseInitrd} "$out/base-initrd"
-        ln -s ${lib.escapeShellArg cfg.system.build.toplevel} "$out/system"
-        ln -s ${manifest} "$out/boot.json"
-        ln -s ${cmdline} "$out/cmdline"
-
-      ''
-      + lib.optionalString (!isArm64) ''
-        ln -s ${ranges}/ranges.json "$out/ranges.json"
-      ''
-    );
+    pkgs.runCommand "supervm-boot-artifacts" { passthru = { inherit bootDescriptor; }; } ''
+      mkdir -p "$out"
+      ln -s ${lib.escapeShellArg image} "$out/kernel"
+      ln -s ${lib.escapeShellArg baseInitrd} "$out/base-initrd"
+      ln -s ${lib.escapeShellArg cfg.system.build.toplevel} "$out/system"
+      ln -s ${manifest} "$out/boot.json"
+      ln -s ${cmdline} "$out/cmdline"
+    '';
 
 in
 

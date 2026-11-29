@@ -26,9 +26,8 @@ for file in "$work/boot-x86" "$work/boot-arm"; do
     exit 1
   fi
 done
-kernel=$(awk '/\/kernel-image / { print $3 }' "$work/boot-x86")
-ranges=$(awk '/\/ranges.json / { print $3 }' "$work/boot-x86")
-[[ -n $kernel && -n $ranges && ${kernel%/*} == "${ranges%/*}" ]]
+grep -q -- '-supervm-sealed-x86-kernel ' "$work/boot-x86"
+! grep -Fq '"$out/ranges.json"' "$work/boot-x86"
 ! grep -Fq '"$out/ranges.json"' "$work/boot-arm"
 
 for mode in inode always; do

@@ -34,20 +34,18 @@ assert state["fsType"] == "ext4" and not state["readOnly"]
 assert state["initialSizeMiB"] == 4096 and "image" not in state
 for name in ("kernel", "base-initrd"):
     assert (bundle / name).stat().st_size > 0, name
-ranges = bundle / "ranges.json"
+assert not (bundle / "ranges.json").exists()
 if sys.argv[2] == "x86_64-linux":
+    import subprocess
     assert boot["requiredHostPageBytes"] == 4096
-    assert boot["sealing"] == "x86-precomputed-ranges"
-    assert ranges.stat().st_size > 0
-    # Follow only the bundle links: kernel-image in turn links to vmlinux.
-    kernel_image = bundle / (bundle / "kernel").readlink()
-    manifest = bundle / ranges.readlink()
-    assert kernel_image.parent.resolve() == manifest.parent.resolve()
-    assert kernel_image.name == "kernel-image" and manifest.name == "ranges.json"
+    assert boot["sealing"] == "embedded-layout-v1"
+    layout = json.loads(subprocess.check_output(
+        [sys.executable, "nixos/sealing/image.py", str(bundle / "kernel")]))
+    assert layout["schemaVersion"] == 1 and layout["pageSize"] == 4096
+    assert layout["ranges"]
 else:
     assert boot["requiredHostPageBytes"] is None
     assert boot["sealing"] == "none"
-    assert not ranges.exists() and not ranges.is_symlink()
 system = (bundle / "system").resolve()
 assert (system / "init").is_file()
 assert f"init={system}/init" in boot["kernelParams"]

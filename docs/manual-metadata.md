@@ -104,7 +104,7 @@ crosvm run -m 1024 -c 2 --serial type=stdout,console=true,stdin=true \
   -p "$(cat "$bundle/cmdline")" -s "$work/crosvm.sock" \
   --block "$state_image,ro=false,o_direct=false" \
   --vhost-user "type=fs,socket=$work/fs.sock" --vsock "$cid" \
-  --disable-sandbox --private-ram-map "$bundle/ranges.json" --private-ram-seal \
+  --disable-sandbox --private-ram-seal \
   --initrd "$work/initrd" "$bundle/kernel"
 ```
 
@@ -124,8 +124,7 @@ no KVM access and does not exercise actual device attachment or sealing.
 ## DAX and ARM64 development
 
 The same `vmm` and `snix` packages are available on both Linux architectures.
-For an ARM64 guest use its kernel `Image`, omit `--private-ram-map` and
-`--private-ram-seal`, and use a matching ARM64 state volume. The separate
+For an ARM64 guest use its kernel `Image`, omit `--private-ram-seal`, and use a matching ARM64 state volume. The separate
 ARM64 seal fixture is not this guest profile.
 
 For `dax=inode` or explicit `dax=always`, use the matching guest bundle,
