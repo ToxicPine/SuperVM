@@ -20,28 +20,6 @@
         "url": "https://chromium.googlesource.com/crosvm/crosvm"
       }
     },
-    "microvm-super": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ],
-        "spectrum": "spectrum"
-      },
-      "locked": {
-        "lastModified": 1785541299,
-        "narHash": "sha256-O5oWcQWxFOaUs022RDzTDwI5fGns2WhyRVD0jzhKA3U=",
-        "owner": "ToxicPine",
-        "repo": "microvm.nix",
-        "rev": "7c1dbf70e5549b818d501317b0e0cbd94737922f",
-        "type": "github"
-      },
-      "original": {
-        "owner": "ToxicPine",
-        "ref": "supervm",
-        "repo": "microvm.nix",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1785090369,
@@ -61,7 +39,6 @@
     "root": {
       "inputs": {
         "crosvm-src": "crosvm-src",
-        "microvm-super": "microvm-super",
         "nixpkgs": "nixpkgs",
         "snix-src": "snix-src"
       }
@@ -81,22 +58,6 @@
         "rev": "1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92",
         "type": "git",
         "url": "https://git.snix.dev/snix/snix.git"
-      }
-    },
-    "spectrum": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1783694892,
-        "narHash": "sha256-xO8f7Qng+18FK2UlB9vcrkxCaQMCt5WjCH24aW/11eg=",
-        "ref": "refs/heads/main",
-        "rev": "24c4346e30fdea8d8e80f34aec3554a15a667d24",
-        "revCount": 1410,
-        "type": "git",
-        "url": "https://spectrum-os.org/git/spectrum"
-      },
-      "original": {
-        "type": "git",
-        "url": "https://spectrum-os.org/git/spectrum"
       }
     }
   },

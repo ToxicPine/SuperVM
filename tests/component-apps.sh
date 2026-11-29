@@ -11,13 +11,14 @@ nix eval --impure --expr '
     pkgs = f.packages.x86_64-linux;
     boot = pkgs.guest-boot-artifacts.bootDescriptor;
     state = builtins.head boot.volumes;
+    noDax = f.lib.supervm.mkBootArtifacts { daxMode = "never"; };
   in
     assert pkgs.guest-boot-artifacts.drvPath == (f.lib.supervm.mkBootArtifacts { system = "x86_64-linux"; }).drvPath;
 
     assert boot.daxMode == "inode";
     assert boot.requiredHostPageBytes == 4096 && boot.guestPageBytes == 4096;
     assert boot.daxAllocationBytes == 65536;
-    assert pkgs.guest-boot-artifacts-no-dax.bootDescriptor.daxAllocationBytes == null;
+    assert noDax.bootDescriptor.daxAllocationBytes == null;
     assert (f.lib.supervm.mkBootArtifacts {
       system = "aarch64-linux";
       daxMode = "never";
@@ -27,16 +28,16 @@ nix eval --impure --expr '
       daxMode = "never";
     }).bootDescriptor.guestPageBytes == 4096;
 
-    assert pkgs.guest-boot-artifacts-no-dax.bootDescriptor.daxMode == "never";
-    assert pkgs.guest-boot-artifacts-no-dax.bootDescriptor.sealing == boot.sealing;
-    assert pkgs.guest-boot-artifacts-no-dax.drvPath != pkgs.guest-boot-artifacts.drvPath;
+    assert noDax.bootDescriptor.daxMode == "never";
+    assert noDax.bootDescriptor.sealing == boot.sealing;
+    assert noDax.drvPath != pkgs.guest-boot-artifacts.drvPath;
 
     assert !boot.storeOnDisk;
     assert builtins.length boot.volumes == 1;
     assert state.initialSizeMiB == 4096 && state.fsType == "ext4";
     assert !state.readOnly && !(state ? image);
     assert builtins.attrNames apps == [ "snix" "vmm" ];
-    assert builtins.attrNames pkgs == [ "guest-boot-artifacts" "guest-boot-artifacts-no-dax" "snix" "vmm" ];
+    assert builtins.attrNames pkgs == [ "guest-boot-artifacts" "snix" "vmm" ];
     assert builtins.attrNames f.checks.aarch64-linux == [ "snix" "snix-castore-fs" "vmm" ];
     assert builtins.all (system:
       let

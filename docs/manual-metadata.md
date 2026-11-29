@@ -7,6 +7,12 @@ Use the same closure root for the virtio-fs worker and metadata listener.
 If running both against a shared store, point both at the same host storage
 services; do not open a database exclusively held by another process.
 
+Before starting the metadata listener, ensure the host's `vhost_vsock`
+transport is loaded. A device node alone is not evidence that the module is
+active: binding to host CID 2 can fail with `EADDRNOTAVAIL` until
+`vhost_vsock` loads. On NixOS set `boot.kernelModules = [ "vhost_vsock" ];`
+on the host, or open `/dev/vhost-vsock` first on kernels where that autoloads it.
+
 Choose a CID through your host's VM CID allocator. Keep that allocation
 until both the VM and the associated listeners have stopped. A CID alone
 does not authorize requests, and these commands do not allocate one.
@@ -55,7 +61,9 @@ This is an experimental single-guest recipe for a trusted 4 KiB-page x86_64
 Linux KVM host. Build the matching no-DAX bundle before starting:
 
 ```sh
-nix build .#guest-boot-artifacts-no-dax --out-link boot-artifacts
+nix build --impure --out-link boot-artifacts --expr '
+  let f = builtins.getFlake ("path:" + toString ./.);
+  in f.lib.supervm.mkBootArtifacts { system = builtins.currentSystem; daxMode = "never"; }'
 bundle=$(readlink -f boot-artifacts)
 ```
 

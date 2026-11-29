@@ -1,6 +1,5 @@
 {
   nixpkgs,
-  microvm,
   snixPackageFor,
 }:
 
@@ -34,10 +33,7 @@ in
     mkBootArtifacts = import ./mk-boot-artifacts.nix {
       inherit (nixpkgs) lib;
       inherit guestKernelFor;
-      templateModules = import ./template.nix {
-        inherit microvm;
-        overlayStoreModule = overlayStore;
-      };
+      overlayStoreModule = overlayStore;
       defaultGuestConfigurationFor = system: import ./default-guest.nix { inherit nixpkgs system; };
     };
 

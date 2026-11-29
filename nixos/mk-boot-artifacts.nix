@@ -2,7 +2,7 @@
 
 {
   lib,
-  templateModules,
+  overlayStoreModule,
   defaultGuestConfigurationFor,
   guestKernelFor,
 }:
@@ -26,19 +26,20 @@ let
 
   sys = guestConfiguration.extendModules {
     modules = [
+      overlayStoreModule
+      (import ./template.nix {
+        inherit daxMode;
+        guestKernel = guestKernelFor system;
+      })
       ({ config, pkgs, ... }: {
         assertions = [
           {
             assertion = pkgs.stdenv.hostPlatform.system == system;
-            message = "SuperVM guest profile architecture must match the requested runner system";
+            message = "SuperVM guest profile architecture must match the requested boot bundle";
           }
         ];
       })
-    ]
-    ++ templateModules {
-      inherit daxMode;
-      guestKernel = guestKernelFor system;
-    };
+    ];
   };
   # Endpoints and writable state are supplied at launch; they are not
   # embedded in the boot bundle.
@@ -46,12 +47,13 @@ let
     let
       pkgs = sys.pkgs;
       cfg = sys.config;
-      kernel = cfg.microvm.kernel;
+      kernel = cfg.boot.kernelPackages.kernel;
+      kernelParams = cfg.boot.kernelParams ++ [ "init=${cfg.system.build.toplevel}/init" ];
       linuxTarget = pkgs.linux.target or pkgs.stdenv.hostPlatform.linux-kernel.target;
       ranges = pkgs.callPackage ./kernel-image-ranges { guestKernel = kernel; };
       image = if isArm64 then "${kernel.out}/${linuxTarget}" else "${ranges}/kernel-image";
       cmdline = pkgs.writeText "supervm-kernel-cmdline" (
-        "console=ttyS0 reboot=k panic=1 ${toString cfg.microvm.kernelParams}\n"
+        "console=ttyS0 reboot=k panic=1 ${toString kernelParams}\n"
       );
 
       bootDescriptor = {
@@ -63,20 +65,19 @@ let
         guestPageBytes = 4096;
         daxAllocationBytes = if cfg.supervm.dax.mode == "never" then null else 65536;
         virtiofsTag = cfg.supervm.lowerTag;
-        kernelParams = cfg.microvm.kernelParams;
+        inherit kernelParams;
         sealing = if isArm64 then "none" else "x86-precomputed-ranges";
-        storeOnDisk = cfg.microvm.storeOnDisk;
-        # Preserve guest device order without exporting host image paths.
-        volumes = map (volume: {
-          inherit (volume)
-            mountPoint
-            fsType
-            serial
-            readOnly
-            direct
-            ;
-          initialSizeMiB = volume.size;
-        }) cfg.microvm.volumes;
+        storeOnDisk = false;
+        volumes = [
+          {
+            mountPoint = cfg.supervm.dataDir;
+            fsType = "ext4";
+            serial = null;
+            readOnly = false;
+            direct = false;
+            initialSizeMiB = cfg.supervm.stateVolumeMiB;
+          }
+        ];
       };
       manifest = pkgs.writeText "supervm-boot.json" (builtins.toJSON bootDescriptor);
     in

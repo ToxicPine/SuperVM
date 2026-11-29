@@ -12,8 +12,7 @@
       url = "git+https://git.snix.dev/snix/snix.git?rev=1ec7a4a4666342e07b7eb9eaf90fa9913ec8fd92";
       flake = false;
     };
-    microvm-super.url = "github:ToxicPine/microvm.nix/supervm";
-    microvm-super.inputs.nixpkgs.follows = "nixpkgs";
+
   };
 
   outputs =
@@ -22,7 +21,6 @@
       nixpkgs,
       crosvm-src,
       snix-src,
-      microvm-super,
     }:
     let
       inherit (nixpkgs) lib;
@@ -42,7 +40,6 @@
 
       nixos = import ./nixos {
         inherit nixpkgs;
-        microvm = microvm-super;
         snixPackageFor = system: components.${system}.snix;
       };
 
@@ -57,10 +54,7 @@
         components.${system}
         // {
           guest-boot-artifacts = nixos.lib.mkBootArtifacts { inherit system; };
-          guest-boot-artifacts-no-dax = nixos.lib.mkBootArtifacts {
-            inherit system;
-            daxMode = "never";
-          };
+
         }
       );
 

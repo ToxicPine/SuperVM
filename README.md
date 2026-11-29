@@ -24,7 +24,7 @@ On x86_64 or ARM64 Linux with Nix flakes enabled:
 nix build .#vmm .#snix
 nix run .#vmm -- --help
 nix run .#snix -- --help
-nix build .#guest-boot-artifacts-no-dax --out-link boot-artifacts
+nix build .#guest-boot-artifacts --out-link boot-artifacts
 ```
 
 `snix store` prepares storage and serves virtio-fs; `snix nix-daemon` serves
@@ -60,7 +60,7 @@ builds a guest bundle with `system`, `kernel`, `base-initrd`, `cmdline`, and a v
 `boot.json` descriptor. Drop `profile` for the default guest. On x86_64 the
 bundle includes `ranges.json` from the same derivation as the direct-boot
 kernel. Set `system = "aarch64-linux"` for ARM64 when using the library.
-Choose `daxMode = "never"` (or `.#guest-boot-artifacts-no-dax`) for ordinary
+Choose `daxMode = "never"` in `mkBootArtifacts` for ordinary
 reads, or `daxMode = "always"` to explicitly allow all eligible regular files.
 Both DAX profiles specify 4 KiB host and guest pages, and a 64 KiB guest
 allocation unit; these are configured requirements, not parity evidence.
@@ -70,7 +70,7 @@ Pass the command line as one argument to crosvm: `-p "$(cat "$bundle/cmdline")"`
 `boot.json` lists the guest volumes in attachment order, with filesystem,
 initial size, mount point, and block device options. It deliberately does
 not include host image filenames. The default guest expects one writable
-ext4 state volume; use an existing matching volume or format a new image,
+ext4 state volume attached as the first block device (`/dev/vda`); use an existing matching volume or format a new image,
 never an existing image with data.
 
 The bundle does not start a VM or provision storage. Use its `system` as

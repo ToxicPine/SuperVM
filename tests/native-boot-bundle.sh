@@ -12,7 +12,9 @@ case $(uname -m) in
   x86_64|aarch64) system=$(uname -m)-linux ;;
   *) echo 'native-boot-bundle: unsupported architecture' >&2; exit 2 ;;
 esac
-bundle=$(nix build --no-link --print-out-paths .#guest-boot-artifacts-no-dax)
+bundle=$(nix build --no-link --print-out-paths --impure --expr '
+  let f = builtins.getFlake ("path:" + toString ./.);
+  in f.lib.supervm.mkBootArtifacts { system = builtins.currentSystem; daxMode = "never"; }')
 python3 - "$bundle" "$system" <<'PY'
 import json
 from pathlib import Path

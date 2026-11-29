@@ -19,16 +19,40 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 
 let
   cfg = config.supervm;
+  upperDir = "${cfg.dataDir}/upper-store";
+  workDir = "${cfg.dataDir}/work";
+  stateDir = "${cfg.dataDir}/nix-state";
+  logDir = "${cfg.dataDir}/log";
+  lowerStore = "unix://${cfg.lowerStoreDaemonSocket}";
+  overlayUri =
+    "local-overlay://?"
+    + lib.concatStringsSep "&" (
+      lib.mapAttrsToList (key: value: "${key}=${lib.escapeURL value}") {
+        lower-store = lowerStore;
+        upper-layer = upperDir;
+        state = stateDir;
+        log = logDir;
+        # The virtio-fs lower layer has an authoritative remote metadata store.
+        check-mount = "false";
+      }
+    );
   metadataCredential = "/run/supervm-private/metadata";
 in
 {
   options.supervm = with lib; {
     enable = mkEnableOption "a /nix/store composed from a Snix lower store";
+
+    stateVolumeMiB = mkOption {
+      type = types.ints.positive;
+      default = 4096;
+      description = "Capacity in MiB when creating a new private state image. Existing images are not resized.";
+    };
 
     dataDir = mkOption {
       type = types.path;
@@ -67,21 +91,6 @@ in
       '';
     };
 
-    lowerStoreFsSocket = mkOption {
-      type = types.str;
-      description = ''
-        Host-side vhost-user socket serving the lower store's contents.
-
-        Whoever runs that server owns its lifetime; microvm.nix only connects
-        to the socket. For SuperVM that is the `supervm` wrapper, because the
-        castore and DAX cache behind it are shared between VMs and outlive any
-        one of them.
-
-        Distinct from {option}`lowerStoreDaemonSocket`, which is inside the guest and
-        carries metadata rather than contents.
-      '';
-    };
-
     lowerStoreDaemonSocket = mkOption {
       type = types.path;
       default = "/lower-store/socket";
@@ -91,35 +100,19 @@ in
       '';
     };
 
-    dax = {
-      mode = mkOption {
-        type = types.enum [
-          "never"
-          "inode"
-          "always"
-        ];
-        default = "inode";
-        description = ''
-          DAX policy for the lower store. `never` uses ordinary virtio-fs
-          reads, `inode` maps only files selected by the Snix metadata policy,
-          and `always` maps every regular file.
-
-          The active modes require a guest kernel with `CONFIG_FUSE_DAX`,
-          which stock nixpkgs kernels do not provide.
-        '';
-      };
-
-      window = mkOption {
-        type = with types; nullOr ints.positive;
-        default = 8 * 1024 * 1024 * 1024;
-        description = ''
-          Size of the DAX window, for hypervisors that expect the VMM to pick
-          one. Leave null for those that ask the server instead; see
-          {option}`microvm.shares.*.dax.window`.
-        '';
-      };
+    dax.mode = mkOption {
+      type = types.enum [
+        "never"
+        "inode"
+        "always"
+      ];
+      default = "inode";
+      description = ''
+        Lower-store DAX mode. `never` uses ordinary virtio-fs reads,
+        `inode` maps files selected by Snix policy, and `always` opts in
+        all regular files. Active modes require a DAX-capable guest kernel.
+      '';
     };
-
   };
 
   config = lib.mkIf cfg.enable {
@@ -142,28 +135,74 @@ in
       };
     };
 
-    microvm.shares = [
+    assertions = [
       {
-        proto = "virtiofs";
-        tag = cfg.lowerTag;
-        mountPoint = cfg.lowerDir;
-        readOnly = true;
-        server.socket = cfg.lowerStoreFsSocket;
-        inherit (cfg) dax;
+        assertion = cfg.lowerDir != "/nix/store" && cfg.lowerDir != cfg.dataDir;
+        message = "SuperVM lower, upper and merged stores require distinct mount points.";
+      }
+      {
+        assertion = !config.nix.optimise.automatic && !config.nix.settings.auto-optimise-store;
+        message = "Nix store optimisation is incompatible with the SuperVM overlay.";
       }
     ];
 
-    microvm.storeOverlay = {
-      inherit (cfg) lowerDir;
-      upperDir = "${cfg.dataDir}/upper-store";
-      workDir = "${cfg.dataDir}/work";
-      stateDir = "${cfg.dataDir}/nix-state";
-      logDir = "${cfg.dataDir}/log";
-      lowerStore = "unix://${cfg.lowerStoreDaemonSocket}";
+    fileSystems = {
+      "/" = lib.mkDefault {
+        device = "rootfs";
+        fsType = "tmpfs";
+        options = [
+          "size=50%"
+          "mode=0755"
+        ];
+        neededForBoot = true;
+      };
 
-      # Nix cannot recognise this as an overlay of two local stores: the lower
-      # layer is a virtio-fs mount whose metadata lives behind a daemon.
-      checkMount = false;
+      # The direct-boot contract attaches one private state disk first.
+      "${cfg.dataDir}" = {
+        device = "/dev/vda";
+        fsType = "ext4";
+        neededForBoot = true;
+      };
+
+      "${cfg.lowerDir}" = {
+        device = cfg.lowerTag;
+        fsType = "virtiofs";
+        options = [
+          "ro"
+          "dax=${cfg.dax.mode}"
+        ];
+        neededForBoot = true;
+      };
+
+      "/nix/store" = {
+        neededForBoot = true;
+        overlay = {
+          lowerdir = [ cfg.lowerDir ];
+          upperdir = upperDir;
+          workdir = workDir;
+        };
+      };
+    };
+
+    # Only the daemon opens the authoritative local overlay. Clients talk to
+    # it over the ordinary Nix socket instead of opening the database directly.
+    nix.settings.extra-experimental-features = [ "local-overlay-store" ];
+    environment.variables.NIX_REMOTE = "daemon";
+    systemd.sockets.nix-daemon.enable = lib.mkDefault true;
+    systemd.services.nix-daemon = {
+      after = [ "supervm-lower-store.socket" ];
+      requires = [ "supervm-lower-store.socket" ];
+      enable = lib.mkDefault true;
+      serviceConfig.ExecStart = lib.mkForce [
+        ""
+        (utils.escapeSystemdExecArgs [
+          "@${config.nix.package}/bin/nix-daemon"
+          "nix-daemon"
+          "--daemon"
+          "--store"
+          overlayUri
+        ])
+      ];
     };
 
     # The guest end of the metadata transport. Nix speaks `unix://`, so the
@@ -201,15 +240,11 @@ in
         ProtectHome = true;
         PrivateTmp = true;
         CapabilityBoundingSet = "";
-        RestrictAddressFamilies = [ "AF_UNIX" "AF_VSOCK" ];
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_VSOCK"
+        ];
       };
-    };
-
-    # The daemon opens the lower store when it starts, so the socket must be
-    # listening first. Both are sockets.target units, so no cycle is involved.
-    systemd.services.nix-daemon = {
-      after = [ "supervm-lower-store.socket" ];
-      requires = [ "supervm-lower-store.socket" ];
     };
 
     # Nix must not be told to garbage collect or optimise a store whose lower

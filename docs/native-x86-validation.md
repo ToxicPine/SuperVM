@@ -32,7 +32,9 @@ Build the no-DAX boot bundle and minimal fixture initrd, then run the
 disposable, two-vCPU VM:
 
 ```sh
-bundle=$(nix build --no-link --print-out-paths .#guest-boot-artifacts-no-dax)
+bundle=$(nix build --no-link --print-out-paths --impure --expr '
+  let f = builtins.getFlake ("path:" + toString ./.);
+  in f.lib.supervm.mkBootArtifacts { system = "x86_64-linux"; daxMode = "never"; }')
 ranges=$(dirname "$(readlink -f "$bundle/ranges.json")")
 initrd=$(nix build --no-link --print-out-paths --impure --expr '
   (builtins.getFlake ("path:" + toString ./.)).lib.supervm.x86SealFixtureInitrd')
