@@ -1,0 +1,79 @@
+From ae35f95a8c8f0ec269f3297a0f15042ae2c2442c Mon Sep 17 00:00:00 2001
+From: unit_e1 <unit_e1@arbion-mac-mini.lan>
+Date: Sun, 29 Nov 2026 00:10:32 +0000
+Subject: [PATCH] Bound host private RAM map input and candidate region count
+
+---
+ src/crosvm/sys/linux/private_ram.rs | 28 ++++++++++++++++++++++++++--
+ 1 file changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/src/crosvm/sys/linux/private_ram.rs b/src/crosvm/sys/linux/private_ram.rs
+index 59c741152..7de090550 100644
+--- a/src/crosvm/sys/linux/private_ram.rs
++++ b/src/crosvm/sys/linux/private_ram.rs
+@@ -19,7 +19,7 @@
+ //! consumer schema.
+ 
+ use std::fs::File;
+-use std::io::BufReader;
++use std::io::Read;
+ use std::path::Path;
+ 
+ use anyhow::bail;
+@@ -32,6 +32,8 @@ use vm_memory::MemoryRegionPurpose;
+ use vm_memory::RamBacking;
+ 
+ const SUPPORTED_SCHEMA_VERSION: u32 = 1;
++const MAX_MAP_BYTES: u64 = 64 * 1024;
++const MAX_CANDIDATE_RANGES: usize = 1024;
+ 
+ #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+ #[serde(rename_all = "camelCase")]
+@@ -82,6 +84,10 @@ impl PrivateRamMap {
+             bail!("private RAM map contains no ranges");
+         }
+ 
++        if self.ranges.len() > MAX_CANDIDATE_RANGES {
++            bail!("private RAM map exceeds {MAX_CANDIDATE_RANGES} candidate ranges");
++        }
++
+         self.ranges.sort_by_key(|range| range.guest_physical_start);
+         let mut previous_end = 0;
+         let mut normalized = Vec::<PrivateRamRange>::with_capacity(self.ranges.len());
+@@ -127,14 +133,32 @@ impl PrivateRamMap {
+     }
+ }
+ 
++fn read_map(source: impl Read) -> Result<PrivateRamMap> {
++    let mut bytes = Vec::new();
++    source.take(MAX_MAP_BYTES + 1).read_to_end(&mut bytes)?;
++    if bytes.len() as u64 > MAX_MAP_BYTES {
++        bail!("private RAM map exceeds 64 KiB");
++    }
++    Ok(serde_json::from_slice(&bytes)?)
++}
++
+ pub(super) fn load(path: &Path) -> Result<Vec<PrivateRamRange>> {
+     let file = File::open(path)
+         .with_context(|| format!("failed to open private RAM map {}", path.display()))?;
+-    let map: PrivateRamMap = serde_json::from_reader(BufReader::new(file))
++    let map = read_map(file)
+         .with_context(|| format!("failed to parse private RAM map {}", path.display()))?;
+     map.validate_and_normalize()
+ }
+ 
++#[test]
++fn map_reader_refuses_oversize_before_json_decode() {
++    let source = std::io::repeat(b' ').take(MAX_MAP_BYTES + 1);
++    assert_eq!(
++        read_map(source).unwrap_err().to_string(),
++        "private RAM map exceeds 64 KiB"
++    );
++}
++
+ /// Splits an architecture-provided layout so that exactly `private_ranges`
+ /// receive private anonymous backing.
+ pub(super) fn apply_to_layout(
+-- 
+2.54.0
+

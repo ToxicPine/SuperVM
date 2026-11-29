@@ -67,6 +67,8 @@
             ./patches/0017-snix-control-probe.patch
             ./patches/0018-common-seal-protection-granularity.patch
             ./patches/0019-preflight-private-slot-inventory.patch
+            ./patches/0020-bound-private-ram-map-input.patch
+
           ];
         });
 

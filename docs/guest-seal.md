@@ -195,3 +195,8 @@ The x86 sealing device snapshots and validates its private-slot inventory
 before exposing readiness. That same inventory installs write traps and
 resolves the later guest report. An empty, overlapping, or misaligned
 inventory fails startup; it is not deferred until the guest submits.
+
+The host private-RAM map is an operator input, separate from the guest
+report. crosvm reads at most 64 KiB plus one overflow byte and rejects
+more than 1024 candidate ranges before sorting or splitting RAM. These
+are parser bounds, not a promise that KVM can install that many slots.
