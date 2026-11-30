@@ -111,8 +111,15 @@ linux_latest.override {
       PROC_VMCORE = lib.mkForce unset;
       HIBERNATION = lib.mkForce no;
 
+      # Block-layer integrity metadata reserves 4 MiB at boot for devices that
+      # carry T10 protection information, which a guest's virtio disks do not.
+      # The other options select it.
+      BLK_DEV_INTEGRITY = lib.mkForce no;
+      DM_INTEGRITY = lib.mkForce no;
+      TCM_IBLOCK = lib.mkForce no;
     }
     // lib.optionalAttrs isArm64 {
+      SCSI_HISI_SAS = lib.mkForce no;
       ARM64_4K_PAGES = yes;
       BLK_DEV_INITRD = yes;
       DEVTMPFS = yes;
