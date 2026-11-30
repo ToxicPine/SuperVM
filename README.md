@@ -68,10 +68,10 @@ At 32 guests:
 
 | Guests                                          | Host memory | Each further guest |
 | ----------------------------------------------- | ----------- | ------------------ |
-| SuperVM, sharing files and kernel text          | 4,260 MiB   | 125 MiB            |
-| SuperVM, each guest confined to its own closure | 4,365 MiB   | 127 MiB            |
-| SuperVM with sharing off                        | 7,180 MiB   | 222 MiB            |
-| crosvm without the patches                      | 6,812 MiB   | 212 MiB            |
+| SuperVM, sharing files and kernel text          | 4,184 MiB   | 123 MiB            |
+| SuperVM, each guest confined to its own closure | 4,202 MiB   | 122 MiB            |
+| SuperVM with sharing off                        | 6,954 MiB   | 216 MiB            |
+| crosvm without the patches                      | 6,676 MiB   | 209 MiB            |
 
 ## Software architecture
 
