@@ -8,6 +8,8 @@
 { lib, pkgs, ... }:
 
 {
+  imports = [ ./free-initramfs.nix ];
+
   supervm = {
     enable = true;
     dax.mode = daxMode;
