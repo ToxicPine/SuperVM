@@ -6,15 +6,16 @@ These are pending changes, not current CLI guarantees. See
 
 ## Per-guest file endpoints
 
-Each guest's `snix store virtiofs` process held 16 to 21 MiB when idle in the
-three-guest measurement, 46 MiB for the one that filled the cache, and about 95
-MiB with `--no-dax`. That is still the largest per-guest cost outside the VM
-itself, and about what kernel sealing saves. Measure what it holds, with and
-without `--metadata-index`, before changing how endpoints are structured. The
-store daemon held 190 to 300 MiB after importing the example's closures.
+In the 32-guest benchmark each guest's `snix store virtiofs` process held about
+11 MiB when idle, and 58 MiB with `--no-dax`. Measure what it holds, with and
+without `--metadata-index`, before changing how endpoints are structured.
 
-At poweroff the guest logs `virtio-fs: response too short (0)`: the endpoint
-reports its `FUSE_DESTROY` reply as empty. Harmless, and worth fixing.
+## Guest memory
+
+Each further benchmark guest costs 125 MiB, of which about 110 MiB is guest RAM.
+The prototype measured 98 MiB at commit
+[2f8691e](https://github.com/ToxicPine/SuperVM/commit/2f8691eb8da0cc0f19e9b1621a6e84ae3cd0f1e8).
+The difference has not been traced.
 
 ## DAX cache
 
@@ -38,8 +39,6 @@ long as the fetch takes.
 
 The example boots in about 24 seconds, most of it console output through a
 polled serial port; `systemd.show_status=false` brings that to about 7 seconds.
-The prototype ran crosvm with `--balloon-page-reporting`, which the current
-recipe does not and which is untested here.
 
 ## Ownership and validation
 
@@ -48,7 +47,6 @@ application crate. Keep generic backing hooks, inode validation and protocol
 support independently reviewable. Measure local gRPC and worker overhead before
 changing service ownership or caching.
 
-Restore a small benchmark in the spirit of the prototype's `bench/`: fleet
-memory with shared pages counted once, cold and warm file reads, and boot time.
-Add concurrent VM churn and native ARM64 coverage. Native builds and the small
-KVM fixture do not establish full guest support or parity.
+The [benchmark](../bench/README.md) measures fleet memory and first boot. Add
+cold and warm file reads, concurrent VM churn and native ARM64 coverage. Native
+builds and the small KVM fixture do not establish full guest support or parity.

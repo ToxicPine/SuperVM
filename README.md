@@ -49,24 +49,19 @@ which can leak secrets such as encryption keys.
 
 ![Aggregate memory usage by VM count](media/memory_consumption.png)
 
-Idle 512 MiB minimal NixOS guests at 1, 4 and 32 VMs, with shared pages counted
-once. LameVM runs the same guest with mainline microvm.nix and nixpkgs crosvm.
-Measured at commit
-[2f8691e](https://github.com/ToxicPine/SuperVM/commit/2f8691eb8da0cc0f19e9b1621a6e84ae3cd0f1e8).
+Idle 512 MiB minimal NixOS guests at 1, 4 and 32 VMs, with shared pages and host
+services counted once. The crosvm bars are the same guest and kernel on crosvm
+without SuperVM's patches, each guest reading its store from a disk image.
+Measured by the [benchmark](bench/README.md) on one x86_64 host on 2026-11-30.
 
-Three idle example guests with 1 GiB of RAM each, measured on one x86_64 host on
-2026-11-29:
+At 32 guests:
 
-| Host memory                                  | Sharing on | Sharing off |
-| -------------------------------------------- | ---------- | ----------- |
-| Per guest: the VM and its Snix file endpoint | ~235 MiB   | ~370 MiB    |
-| File cache, once per host                    | 191 MiB    | none        |
-| Nix metadata service, once per host          | 5 MiB      | 5 MiB       |
-| Kernel text merged by KSM, per guest         | 15.5 MiB   | none        |
-
-"Sharing on" is the example's `dax=always` with `--private-ram-mergeable`; "off"
-is `dax=never` with `--private-ram-seal`. The shared store daemon is not
-counted.
+| Guests                                          | Host memory | Each further guest |
+| ----------------------------------------------- | ----------- | ------------------ |
+| SuperVM, sharing files and kernel text          | 4,260 MiB   | 125 MiB            |
+| SuperVM, each guest confined to its own closure | 4,365 MiB   | 127 MiB            |
+| SuperVM with sharing off                        | 7,180 MiB   | 222 MiB            |
+| crosvm without the patches                      | 6,812 MiB   | 212 MiB            |
 
 ## Software architecture
 
@@ -176,7 +171,7 @@ Then start the guest's file endpoint and boot:
     --block "$work/state.img,ro=false,o_direct=false" \
     --vhost-user "type=fs,socket=$work/fs.sock" --vsock "$cid" \
     --require-fs-shmem "$work/fs.sock" \
-    --disable-sandbox --private-ram-seal \
+    --disable-sandbox --private-ram-seal --balloon-page-reporting \
     --initrd "$bundle/base-initrd" "$bundle/kernel"
   wait
 ) 9>"$XDG_RUNTIME_DIR/supervm-cid-$cid.lock"
@@ -189,6 +184,9 @@ that is expected.
 `flock` holds a lock file for the CID until every process started inside the
 parentheses has exited. A second launch with the same CID then stops at once.
 Without the lock it would boot, with a vsock device that never works.
+
+`--balloon-page-reporting` lets the guest return memory it has freed to the
+host, which otherwise keeps every page a guest has ever touched.
 
 Keep `state.img` and pass it again to preserve the guest's changes. To run
 another VM, give it its own work directory, state disk and CID. Guests started

@@ -27,31 +27,42 @@
         inherit (supervm.lib.supervm) guestKernelFor;
         overlayStoreModule = supervm.nixosModules.overlayStore;
       };
-      guest =
+      mkStockBundle = import ./stock.nix {
+        inherit lib;
+        inherit (supervm.lib.supervm) guestKernelFor;
+        freeInitramfsModule = supervm + "/example/guest/free-initramfs.nix";
+      };
+      # crosvm at the revision SuperVM patches, without the patches.
+      stockCrosvm =
         system:
+        supervm.packages.${system}.vmm.overrideAttrs (old: {
+          pname = "crosvm-stock";
+          patches = lib.subtractLists old.passthru.supervmPatches old.patches;
+        });
+      guest =
+        system: modules:
         lib.nixosSystem {
           inherit system;
-          modules = [
-            ./guest.nix
-            { supervm.metadataPort = metadataPort; }
-          ];
+          modules = [ ./guest.nix ] ++ modules;
         };
+      supervmGuest = system: guest system [ { supervm.metadataPort = metadataPort; } ];
 
       # One bundle per benchmark family. See `FAMILIES` in bench.py.
       bundles = forSystems (system: {
         shared = mkBootArtifacts {
-          configuration = guest system;
+          configuration = supervmGuest system;
           daxMode = "always";
         };
         isolated = mkBootArtifacts {
-          configuration = guest system;
+          configuration = supervmGuest system;
           daxMode = "always";
           lowerStoreMetadata = "bundle";
         };
         unshared = mkBootArtifacts {
-          configuration = guest system;
+          configuration = supervmGuest system;
           daxMode = "never";
         };
+        stock = mkStockBundle { configuration = guest system [ ]; };
       });
 
       runner =
@@ -72,24 +83,49 @@
             # The benchmark measures the cgroup it runs in, so give it one of its own.
             exec systemd-run --user --scope --quiet --collect -p Delegate=yes -- \
               python3 ${./bench.py} \
-              --crosvm ${components.vmm}/bin/crosvm \
+              --modified-crosvm ${components.vmm}/bin/crosvm \
               --snix ${components.snix}/bin/snix \
               --bundle shared=${bundle.shared} \
               --bundle isolated=${bundle.isolated} \
               --bundle unshared=${bundle.unshared} \
+              --stock-crosvm ${stockCrosvm system}/bin/crosvm \
+              --bundle stock=${bundle.stock} \
               --metadata-port ${toString metadataPort} \
               "$@"
           '';
         };
+
+      chart =
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        pkgs.writeShellApplication {
+          name = "supervm-bench-chart";
+          runtimeInputs = [ (pkgs.python3.withPackages (python: [ python.matplotlib ])) ];
+          text = ''exec python3 ${./chart.py} "$@"'';
+        };
     in
     {
-      packages = forSystems (system: bundles.${system} // { default = runner system; });
+      packages = forSystems (
+        system:
+        bundles.${system}
+        // {
+          default = runner system;
+          chart = chart system;
+        }
+      );
 
       apps = forSystems (system: {
         default = {
           type = "app";
           program = lib.getExe self.packages.${system}.default;
           meta.description = "Measure host memory for a fixed number of idle guests";
+        };
+        chart = {
+          type = "app";
+          program = lib.getExe self.packages.${system}.chart;
+          meta.description = "Chart the totals of several benchmark results";
         };
       });
     };

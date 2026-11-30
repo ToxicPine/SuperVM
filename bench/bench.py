@@ -57,6 +57,7 @@ class Fault(StrEnum):
     KSM_STOPPED = "ksm_stopped"
     TOOL_MISSING = "tool_missing"
     NOT_EXECUTABLE = "not_executable"
+    CROSVM_MISSING = "crosvm_missing"
     BUNDLE_MISSING = "bundle_missing"
     BUNDLE_INVALID = "bundle_invalid"
     COMMAND_FAILED = "command_failed"
@@ -101,6 +102,9 @@ class Family:
     shares_files: bool  # guests map store files from one host cache
     merges_kernel_text: bool  # the host may merge the guests' sealed kernel text
     sees_whole_store: bool  # every store path and host metadata, or its own closure only
+    # Unpatched crosvm boots the guest from a read-only image of its closure, and no
+    # Snix process runs. Otherwise the guest runs on the crosvm SuperVM modifies.
+    uses_stock_crosvm: bool = False
 
 
 FAMILIES = {
@@ -109,6 +113,13 @@ FAMILIES = {
         Family("shared", shares_files=True, merges_kernel_text=True, sees_whole_store=True),
         Family("isolated", shares_files=True, merges_kernel_text=True, sees_whole_store=False),
         Family("unshared", shares_files=False, merges_kernel_text=False, sees_whole_store=True),
+        Family(
+            "stock",
+            shares_files=False,
+            merges_kernel_text=False,
+            sees_whole_store=False,
+            uses_stock_crosvm=True,
+        ),
     )
 }
 
@@ -116,7 +127,8 @@ FAMILIES = {
 class Options(argparse.Namespace):
     guests_per_family: int
     family: list[str]
-    crosvm: Path
+    modified_crosvm: Path | None
+    stock_crosvm: Path | None
     snix: Path
     bundle: list[tuple[str, Path]]
     metadata_port: int
@@ -129,6 +141,15 @@ class Options(argparse.Namespace):
     @property
     def families(self) -> list[Family]:
         return [FAMILIES[name] for name in self.family or FAMILIES]
+
+    def crosvm_for(self, family: Family) -> Path:
+        if family.uses_stock_crosvm:
+            crosvm, option = self.stock_crosvm, "--stock-crosvm"
+        else:
+            crosvm, option = self.modified_crosvm, "--modified-crosvm"
+        if crosvm is None:
+            raise BenchError(Fault.CROSVM_MISSING, family=family.name, option=option)
+        return crosvm
 
     def bundle_of(self, family: Family) -> Path:
         bundles = dict(self.bundle)
@@ -203,12 +224,13 @@ def file_endpoint_command(
     return [*command, "--ready-file", str(ready_file), str(socket)]
 
 
-def vmm_command(
+def modified_crosvm_command(
     options: Options, family: Family, state_disk: Path, file_socket: Path, vsock_cid: int | None
 ) -> list[str]:
     bundle = options.bundle_of(family)
     command = [
-        *(str(options.crosvm), "run", "-m", str(options.guest_ram_mib), "-c", str(GUEST_VCPUS)),
+        *(str(options.crosvm_for(family)), "run", "-m", str(options.guest_ram_mib)),
+        *("-c", str(GUEST_VCPUS)),
         *("--serial", "type=stdout,console=true"),
         *("-p", (bundle / "cmdline").read_text().strip()),
         *("--block", f"{state_disk},ro=false,o_direct=false"),
@@ -223,6 +245,30 @@ def vmm_command(
     if options.page_reporting:
         command += ["--balloon-page-reporting"]
     return [*command, "--initrd", str(bundle / "base-initrd"), str(bundle / "kernel")]
+
+
+def stock_crosvm_command(options: Options, family: Family) -> list[str]:
+    """The guest's store is a read-only disk, and nothing is shared."""
+    bundle = options.bundle_of(family)
+    command = [
+        *(str(options.crosvm_for(family)), "run", "-m", str(options.guest_ram_mib)),
+        *("-c", str(GUEST_VCPUS)),
+        *("--serial", "type=stdout,console=true"),
+        *("-p", (bundle / "cmdline").read_text().strip()),
+        *("--block", f"{bundle / 'store.img'},ro=true"),
+        "--disable-sandbox",
+    ]
+    if options.page_reporting:
+        command += ["--balloon-page-reporting"]
+    return [*command, "--initrd", str(bundle / "base-initrd"), str(bundle / "kernel")]
+
+
+def check_bundle(options: Options, family: Family) -> None:
+    bundle = options.bundle_of(family)
+    if not family.uses_stock_crosvm:
+        boot_descriptor(bundle)
+    elif not all((bundle / name).exists() for name in ("kernel", "cmdline", "store.img")):
+        raise BenchError(Fault.BUNDLE_INVALID, path=str(bundle))
 
 
 def role_of(command: list[str]) -> Role:
@@ -546,6 +592,8 @@ class Fleet:
     vsock_cid_locks: list[IO[bytes]] = field(default_factory=list)
 
     def start_shared_services(self) -> None:
+        if self.family.uses_stock_crosvm:
+            return
         socket = self.work_dir / "store.sock"
         command = store_daemon_command(self.options, socket)
         store = self.cgroup.spawn(command, self.log_dir / "store-daemon.log")
@@ -586,21 +634,31 @@ class Fleet:
             return cid, lock
         raise BenchError(Fault.NO_FREE_VSOCK_CID)
 
-    def start_guest(self, state_disk: Path, file_socket: Path, guest_number: int) -> Process:
+    def start_guest_on_modified_crosvm(
+        self, state_disk: Path, file_socket: Path, guest_number: int
+    ) -> Process:
+        command = partial(
+            modified_crosvm_command, self.options, self.family, state_disk, file_socket
+        )
         log = self.log_dir / f"guest-{guest_number}.serial.log"
         if not self.family.sees_whole_store:  # no host metadata, so no vsock device
-            command = vmm_command(self.options, self.family, state_disk, file_socket, None)
-            return self.cgroup.spawn(command, log)
+            return self.cgroup.spawn(command(vsock_cid=None), log)
         cid, lock = self.claim_vsock_cid()
-        command = vmm_command(self.options, self.family, state_disk, file_socket, cid)
         # The VMM inherits the lock, so its claim on the CID lasts as long as it does.
-        return self.cgroup.spawn(command, log, inherited_fds=(lock.fileno(),))
+        return self.cgroup.spawn(command(vsock_cid=cid), log, inherited_fds=(lock.fileno(),))
+
+    def start_guest_on_stock_crosvm(self, guest_number: int) -> Process:
+        log = self.log_dir / f"guest-{guest_number}.serial.log"
+        return self.cgroup.spawn(stock_crosvm_command(self.options, self.family), log)
 
     def boot_guests(self, count: int) -> float:
         """Start `count` more guests. Returns the seconds they took to reach a login prompt."""
-        _, state_disk_bytes = boot_descriptor(self.options.bundle_of(self.family))
-        prepared = []
+        launches: list[Callable[[], Process]] = []
         for guest_number in range(len(self.guests) + 1, len(self.guests) + count + 1):
+            if self.family.uses_stock_crosvm:
+                launches.append(partial(self.start_guest_on_stock_crosvm, guest_number))
+                continue
+            _, state_disk_bytes = boot_descriptor(self.options.bundle_of(self.family))
             guest_dir = self.work_dir / f"guest-{guest_number}"
             guest_dir.mkdir()
             state_disk = guest_dir / "state.img"
@@ -609,10 +667,12 @@ class Fleet:
             mkfs_log = self.log_dir / f"guest-{guest_number}.mkfs.log"
             run_logged(["mkfs.ext4", "-q", str(state_disk)], mkfs_log)
             file_socket = self.start_file_endpoint(guest_dir, guest_number)
-            prepared.append((state_disk, file_socket, guest_number))
+            launches.append(
+                partial(self.start_guest_on_modified_crosvm, state_disk, file_socket, guest_number)
+            )
 
         started = time.monotonic()
-        booting = [self.start_guest(*guest) for guest in prepared]
+        booting = [launch() for launch in launches]
         self.guests += booting
         for guest in booting:
             at_login_prompt = partial(guest.has_logged, GUEST_LOGIN_PROMPT)
@@ -679,18 +739,22 @@ def check_host(options: Options) -> None:
     for tool in ("nix", "mkfs.ext4"):
         if shutil.which(tool) is None:
             raise BenchError(Fault.TOOL_MISSING, tool=tool)
-    for program in (options.crosvm, options.snix):
+    for program in sorted({options.snix, *map(options.crosvm_for, families)}):
         if not os.access(program, os.X_OK):
             raise BenchError(Fault.NOT_EXECUTABLE, path=str(program))
     for family in families:
-        boot_descriptor(options.bundle_of(family))
+        check_bundle(options, family)
 
 
 def import_guests(options: Options, log: Path) -> None:
     """Copy every family's guest into the benchmark's store, before anything is measured."""
     for name in ("blobs", "chunks"):
         (options.store_dir / name).mkdir(parents=True, exist_ok=True)
-    bundles = [options.bundle_of(family) for family in options.families]
+    bundles = [
+        options.bundle_of(family) for family in options.families if not family.uses_stock_crosvm
+    ]
+    if not bundles:
+        return
     roots = sorted({root for bundle in bundles for root in closure_roots(bundle)})
     list_closure = ["nix", "--extra-experimental-features", "nix-command", "path-info"]
     list_closure += ["--json", "--json-format", "1", "--recursive", *roots]
@@ -779,7 +843,8 @@ def parse_options(argv: list[str]) -> Options:
     add = parser.add_argument
     add("guests_per_family", metavar="GUESTS", type=positive_int, help="guests in each family")
     add("--family", action="append", choices=list(FAMILIES), help="repeatable; default: all")
-    add("--crosvm", required=True, type=Path, help="crosvm executable")
+    add("--modified-crosvm", type=Path, help="crosvm with SuperVM's patches")
+    add("--stock-crosvm", type=Path, help="crosvm without them, for the stock family")
     add("--snix", required=True, type=Path, help="snix executable")
     add("--bundle", action="append", default=[], type=family_bundle, metavar="FAMILY=PATH")
     add("--metadata-port", type=int, default=5731, help="host vsock port the bundles' guests use")
@@ -794,9 +859,10 @@ def parse_options(argv: list[str]) -> Options:
         help="the most RAM a guest can use; the host backs only what a guest has touched",
     )
     add(
-        "--page-reporting",
-        action="store_true",
-        help="guests return memory they free to the host, as it is otherwise kept",
+        "--no-page-reporting",
+        dest="page_reporting",
+        action="store_false",
+        help="guests keep the memory they free, and so does the host",
     )
     add("--host-reserve-mib", type=int, default=2048, help="host memory to leave available")
     add("--settle-interval", type=float, default=30, help="seconds between settling checks")

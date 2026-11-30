@@ -28,35 +28,40 @@ memory has to hold still before each of its two readings.
 | Option                  | Default                  | Meaning                                                    |
 | ----------------------- | ------------------------ | ---------------------------------------------------------- |
 | `GUESTS`                | required                 | Guests in each family.                                     |
-| `--family NAME`         | all three                | Run only this family. Repeatable.                          |
+| `--family NAME`         | all four                 | Run only this family. Repeatable.                          |
 | `--guest-ram-mib N`     | 512                      | The most RAM a guest can use. See [guest RAM](#guest-ram). |
-| `--page-reporting`      | off                      | Guests return memory they free to the host.                |
+| `--no-page-reporting`   | reporting on             | Guests keep the memory they free, and so does the host.    |
 | `--host-reserve-mib N`  | 2048                     | Stop adding guests before the host has less available.     |
 | `--settle-interval SEC` | 30                       | Seconds between the readings that decide memory is still.  |
 | `--store-dir DIR`       | `~/.cache/supervm-bench` | The benchmark's own Snix store, kept between runs.         |
 
-`nix run` supplies the remaining options: `--crosvm`, `--snix`, one
-`--bundle FAMILY=PATH` per family, and `--metadata-port`. To benchmark other
-builds, run the script yourself in a cgroup of its own:
+`nix run` supplies the remaining options: `--modified-crosvm`, `--stock-crosvm`,
+`--snix`, one `--bundle FAMILY=PATH` per family, and `--metadata-port`. To
+benchmark other builds, run the script yourself in a cgroup of its own:
 
 ```sh
 systemd-run --user --scope -p Delegate=yes -- ./bench/bench.py 32 \
-  --crosvm PATH --snix PATH --bundle shared=PATH --family shared
+  --modified-crosvm PATH --snix PATH --bundle shared=PATH --family shared
 ```
 
 ## Families
 
-Each family is the same [minimal NixOS guest](guest.nix), launched as the
-top-level README launches a guest.
+Each family is the same [minimal NixOS guest](guest.nix) on the same guest
+kernel. The first three are launched as the top-level README launches a guest.
 
 | Family     | Store files                      | Kernel text          | Guest can read       |
 | ---------- | -------------------------------- | -------------------- | -------------------- |
 | `shared`   | mapped from one host cache       | sealed and merged    | the whole store      |
 | `isolated` | mapped from one host cache       | sealed and merged    | its own closure only |
 | `unshared` | read into each guest's own cache | sealed, never merged | the whole store      |
+| `stock`    | read from a disk image           | not sealed           | its own closure only |
 
 `shared` and `unshared` guests ask one metadata endpoint about store paths.
 `isolated` guests carry their own path database and have no vsock device.
+
+`stock` is the baseline: [crosvm without the patches](flake.nix), no Snix
+process, and each guest's store on a read-only
+[image of its closure](stock.nix).
 
 ## Result
 
@@ -117,7 +122,8 @@ object on its own line, and the exit status is then 1:
 | `device_inaccessible`         | No read-write access to `path`.                                            |
 | `ksm_stopped`                 | The KSM scanner is off and a chosen family merges kernel text.             |
 | `tool_missing`                | `nix` or `mkfs.ext4` is not on `PATH`.                                     |
-| `not_executable`              | `--crosvm` or `--snix` does not name a program.                            |
+| `not_executable`              | `path`, given as a crosvm or as `--snix`, is not a program.                |
+| `crosvm_missing`              | A chosen family needs the crosvm that `option` names.                      |
 | `bundle_missing`              | No `--bundle` for a chosen family.                                         |
 | `bundle_invalid`              | `path` is not a boot bundle.                                               |
 | `command_failed`              | `command` exited with `status`.                                            |
@@ -171,10 +177,13 @@ because the store daemon held less with two guests running than it had with one.
 
 `--guest-ram-mib` is a ceiling, not an allocation. The host backs a page of
 guest RAM when the guest first touches it, so an idle guest costs the host less
-than its RAM size. What the host has backed it keeps, even after the guest frees
-the memory, unless `--page-reporting` is given. With it the guest returns freed
-pages and the host releases them. The prototype's benchmark ran its guests that
-way. The top-level README's recipe does not, so it is off by default here.
+than its RAM size. A guest returns the pages it frees and the host releases
+them, as in the top-level README's recipe. With `--no-page-reporting` the host
+keeps whatever it has backed.
+
+A SuperVM VMM maps guest RAM afresh when it seals the kernel text. Its
+`guest_ram` then counts only the pages the guest has touched since, about 20 MiB
+fewer per guest than the host holds. `cgroup_bytes.shmem` counts them all.
 
 ## Checking the script
 

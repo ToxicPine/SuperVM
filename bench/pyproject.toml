@@ -4,3 +4,7 @@ python-version = "3.12"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+# chart.py imports matplotlib, which the checks run without.
+[tool.ty.rules]
+unresolved-import = "ignore"

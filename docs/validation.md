@@ -1,8 +1,8 @@
 # Validation
 
-Recorded 2026-11-29. Native x86 testing used the IdeaPad running NixOS, host
-Linux 6.18.62, 4 KiB pages, and a Linux 7.1.5 guest. These results describe the
-listed checks, not a claim that every deployment path is validated.
+Recorded 2026-11-29 and 2026-11-30. Native x86 testing used the IdeaPad running
+NixOS, host Linux 6.18.62, 4 KiB pages, and a Linux 7.1.5 guest. These results
+describe the listed checks, not a claim that every deployment path is validated.
 
 ## Verified coverage
 
@@ -14,7 +14,8 @@ listed checks, not a claim that every deployment path is validated.
   both `dax=never` and `dax=always` modes. The DAX run mapped the expected
   content-addressed tmpfs file. Both completed the Nix handshake with a host
   listener over plain `--vsock`; the listener kept serving after the VMM was
-  killed and exited cleanly on SIGTERM.
+  killed and exited cleanly on SIGTERM. Unmounting the store logged no short
+  reply.
 - The example guest booted with the README's commands. Three guests used one
   metadata listener on vsock port 5000 and whole-store file endpoints; each
   listed its 498-path closure through Nix, and one read and queried a store path
@@ -35,6 +36,11 @@ listed checks, not a claim that every deployment path is validated.
 - Three idle guests with KSM on merged 15,876 of 15,900 KiB of sealed kernel
   text each, in both arrangements. The host scanner was enabled for that test
   and restored afterward.
+- The [benchmark](../bench/README.md) ran 1, 4 and 32 guests of the `shared` and
+  `stock` families, and 32 of the other two. Each sealed guest merged its kernel
+  text.
+- A booted benchmark guest emptied its initramfs: unevictable memory fell from
+  72 MiB to none.
 - The crosvm package build runs the `vm_memory` and `crosvm` unit tests.
 - ARM64 guest configuration and boot artifacts evaluate, and every object the
   guest kernel patches touch cross-compiles for it. Native ARM64 KVM, sealing,
@@ -47,12 +53,12 @@ The x86 runs used these Nix outputs:
 
 ```text
 2ir342cqnqnll8wadl49x45r513ziqqb-crosvm-super-0-unstable-2026-11-25
-9gaf6lz8282pa11f1m6cnqfqp3fh4gip-supervm-snix
+1ccr5izahfgz0rm1gjdw09rcph7wb5gq-supervm-snix
 4zj2ri30xiyg0s1k635076v18j1v2vf0-supervm-seal-fixture
 ```
 
-The example, isolation and KSM runs used the preceding Snix build, `bnp5bwaf…`,
-which differs only in DAX cache publication.
+The example, isolation, KSM and small-window runs of 2026-11-29 used earlier
+Snix builds, which differ in DAX cache publication and the `FUSE_DESTROY` reply.
 
 ## Reproduce
 
