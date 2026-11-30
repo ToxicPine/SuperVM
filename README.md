@@ -202,13 +202,11 @@ Keep `state.img` and pass it again to preserve the guest's changes. To run
 another VM, give it its own work directory, state disk and CID. Guests started
 with the same `--dax-cache-domain` share file pages.
 
-`--dax-cache-max-bytes` caps the files kept in a cache domain for sharing. A
-full cache forgets the files mapped least recently; it never refuses a guest. A
-guest that already maps a forgotten file keeps it, and the next guest to need it
-loads a second copy, so a cap below what your guests read costs memory instead
-of saving it. The example reads about 200 MiB. See the
-[launch guide](docs/running.md) for readiness checks, updates and host
-requirements.
+`--dax-cache-max-bytes` caps the files kept in a cache domain for later guests.
+A full cache forgets the files requested least recently; it never refuses a
+guest. A file that a guest still maps stays shared, outside the cap. The example
+reads about 200 MiB. See the [launch guide](docs/running.md) for readiness
+checks, updates and host requirements.
 
 ### Give a guest only its own closure
 

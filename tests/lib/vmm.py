@@ -223,23 +223,39 @@ def sealed_guest(
         )
         require(worker.child.poll() is None, "virtio-fs worker exited during guest access")
         require(metadata.child.poll() is None, "metadata endpoint exited during guest access")
+        backing: Path | None = None
         if dax_cache is not None:
             expected = payload.read_bytes()
+            materialized = [
+                file for file in dax_cache.glob("gen-*/*") if file.read_bytes() == expected
+            ]
             require(
-                any(
-                    file.stat().st_size == len(expected) and file.read_bytes() == expected
-                    for file in dax_cache.glob("gen-*/*")
-                ),
+                len(materialized) == 1,
                 "guest mmap did not materialize the expected host DAX backing file",
             )
+            backing = materialized[0]
+            # Linux keeps a virtio-fs mapping past the unmount, so the VMM still has it.
+            require(is_in_use(backing), "a VMM's mapping does not mark its backing file as in use")
 
         # The listener belongs to the host, not to this guest: it outlives the
         # VM and stops when its operator says so.
         vm.child.kill()
         vm.child.wait(timeout=10)
+        if backing is not None:
+            require(not is_in_use(backing), "a backing file stayed in use after its VMM exited")
         require(metadata.child.poll() is None, "metadata endpoint exited with a guest")
         metadata.child.terminate()
         require(metadata.child.wait(timeout=10) == 0, "metadata endpoint shutdown failed")
+
+
+def is_in_use(backing: Path) -> bool:
+    """Whether the DAX cache would keep this file: something holds its shared lock."""
+    with backing.open("rb") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
 
 
 def free_cid() -> int:

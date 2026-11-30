@@ -24,10 +24,13 @@
 //! one hard link per entry per trip round the ring, and no bookkeeping on a hit
 //! in the newer half.
 //!
-//! Eviction removes names, never contents. A VMM that already mapped an evicted
-//! file keeps those pages until it unmaps them, and a later request for the same
-//! blob materializes a second copy. The cap bounds what later guests can find
-//! and share, not the memory held by live mappings.
+//! A file in use is never forgotten. Opening an entry takes a shared lock on
+//! it, and the lock belongs to the descriptor sent to the VMM, so it lasts as
+//! long as any mapping made from that descriptor. A file still locked when its
+//! generation retires keeps a name in `.locks/mapped`, where a later request for
+//! the same blob finds it, and guests go on sharing one copy. Those names are
+//! outside the cap. Each goes once its file is unlocked, which is checked when
+//! a generation retires and when a worker starts.
 
 use std::{
     collections::HashSet,
@@ -52,11 +55,15 @@ const GENERATIONS: u64 = 4;
 /// Concurrent fetches across all processes; one digest always uses one stripe.
 const STRIPES: u8 = 16;
 
+/// Files that left the ring while a guest mapped them, by the same names.
+const MAPPED: &str = ".locks/mapped";
+
 /// A stripe is held while its blob is fetched, so a waiter outlasts one fetch.
 const MATERIALIZE_DEADLINE: Duration = Duration::from_secs(60);
 const STRIPE_WAIT: Duration = Duration::from_secs(75);
 
-/// The budget lock covers a few directory operations, never a fetch.
+/// The budget lock covers a few directory operations and, when a generation
+/// retires, one look at each of its files. It never covers a fetch.
 const BUDGET_WAIT: Duration = Duration::from_secs(10);
 
 /// A directory of blob contents materialized as files, keyed by blob digest.
@@ -135,9 +142,11 @@ impl DaxCache {
         fs::create_dir_all(dir.join(".locks"))?;
 
         let worker_lease = lifecycle_lock(&dir, false)?;
-        // A writer that died between retiring a generation and deleting it
-        // left nothing a lookup can reach.
-        sweep_retired(&dir);
+        // A writer may have died while retiring a generation, and guests may
+        // have stopped mapping files since anything last looked.
+        if let Err(error) = release_unused(&dir) {
+            warn!(%error, "failed to release unused DAX cache files");
+        }
         Ok(Self {
             handle: Arc::new(CacheHandle {
                 dir,
@@ -171,15 +180,24 @@ impl DaxCache {
         generation_dir(self.dir(), generation)
     }
 
-    /// Opens `name` in the newest generation that has it. A hit in the older
-    /// half of the ring is linked into the newest, so entries in use outlive
-    /// the generation they were first published in.
+    /// Opens `name` in the newest generation that has it, or else among the
+    /// files that left the ring while mapped. A hit there or in the older half
+    /// of the ring is linked into the newest generation, so entries in demand
+    /// outlive the generation they were first published in.
     fn find(&self, name: &str, size: u64) -> io::Result<Option<fs::File>> {
-        for (age, generation) in list_generations(self.dir())?.into_iter().enumerate() {
-            let path = self.generation_dir(generation).join(name);
+        let mut places: Vec<(PathBuf, bool)> = list_generations(self.dir())?
+            .into_iter()
+            .enumerate()
+            .map(|(age, generation)| {
+                let is_old = age as u64 >= GENERATIONS / 2;
+                (self.generation_dir(generation).join(name), is_old)
+            })
+            .collect();
+        places.push((self.dir().join(MAPPED).join(name), true));
+        for (path, is_old) in places {
             match Self::open_entry(&path) {
                 Ok(file) => {
-                    if age as u64 >= GENERATIONS / 2
+                    if is_old
                         && let Err(error) = self.publish(&path, name, size)
                         // Losing the name to a concurrent rotation is not an
                         // error: the open file is still the entry.
@@ -189,7 +207,7 @@ impl DaxCache {
                     }
                     return Ok(Some(file));
                 }
-                // The generation may also have been retired since it was listed.
+                // The name may also have gone since its directory was listed.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
@@ -296,9 +314,8 @@ impl DaxCache {
             .collect();
         lock.set_len(0)?;
         lock.write_all_at(record.as_bytes(), 0)?;
-        drop(lock);
-        if retired {
-            sweep_retired(self.dir());
+        if retired && let Err(error) = release_unused_locked(self.dir()) {
+            warn!(%error, "failed to release unused DAX cache files");
         }
         Ok(())
     }
@@ -315,11 +332,9 @@ impl DaxCache {
             .into_iter()
             .map(|generation| generation_dir(dir, generation))
             .collect();
-        for entry in fs::read_dir(dir.join(".locks"))? {
-            let entry = entry?;
-            if numbered(&entry.file_name(), "retired-").is_some() && entry.file_type()?.is_dir() {
-                generations.push(entry.path());
-            }
+        generations.extend(retired_generations(dir)?);
+        if dir.join(MAPPED).is_dir() {
+            generations.push(dir.join(MAPPED));
         }
         // An entry carried round the ring has one name per generation it visited.
         let mut counted = HashSet::new();
@@ -367,11 +382,17 @@ impl DaxCache {
         self.handle.dir.as_path()
     }
 
+    /// Opens a cache file and marks it as in use, for as long as this
+    /// descriptor, a copy of it, or a mapping made from either exists.
     fn open_entry(path: &Path) -> io::Result<fs::File> {
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
+        let file = open_unlocked(path)?;
+        file.lock_shared()?;
+        // The last name can go between the two steps above. Whoever removed it
+        // found the file unused, and nothing can share it from here on.
+        if file.metadata()?.nlink() == 0 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(file)
     }
 
     /// Returns an open file holding the contents of `digest`, materializing it
@@ -409,6 +430,13 @@ impl DaxCache {
                 let stripe_path = stripe_lock_path(self.dir(), digest.as_ref()[0] % STRIPES);
                 let lock = open_cache_lock(&stripe_path)?;
                 lock_within(&lock, STRIPE_WAIT)?;
+                // A rotation under way may be about to name this blob among the
+                // mapped files.
+                if !retired_generations(self.dir())?.is_empty()
+                    && let Err(error) = release_unused(self.dir())
+                {
+                    warn!(%error, "failed to release unused DAX cache files");
+                }
                 match self.find(&name, expected_size)? {
                     Some(file) => file,
                     None => {
@@ -610,20 +638,71 @@ fn published_bytes(generation: &Path) -> io::Result<u64> {
     }))
 }
 
-/// Delete retired generations. No lookup can reach them, so this needs no
-/// lock and tolerates another process doing the same.
-fn sweep_retired(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir.join(".locks")) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if numbered(&entry.file_name(), "retired-").is_some()
-            && let Err(error) = fs::remove_dir_all(entry.path())
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            warn!(%error, "failed to delete a retired DAX cache generation");
+/// Generations that a writer has taken out of the ring and not yet deleted.
+fn retired_generations(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut retired = Vec::new();
+    for entry in fs::read_dir(dir.join(".locks"))? {
+        let entry = entry?;
+        if numbered(&entry.file_name(), "retired-").is_some() && entry.file_type()?.is_dir() {
+            retired.push(entry.path());
         }
     }
+    Ok(retired)
+}
+
+fn open_unlocked(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Removes the name `path` unless its file is in use, and reports whether it
+/// did. The file stays locked until the name has gone, so that a request which
+/// opened it meanwhile sees the removal.
+fn remove_if_unused(path: &Path) -> io::Result<bool> {
+    let file = open_unlocked(path)?;
+    match file.try_lock() {
+        Ok(()) => fs::remove_file(path).map(|()| true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Deletes retired generations, keeping a name in [MAPPED] for each of their
+/// files that is in use, and drops the names there whose files no longer are.
+///
+/// The caller holds the budget lock. Two processes looking at one file at the
+/// same moment would each take the other for a guest.
+fn release_unused_locked(dir: &Path) -> io::Result<()> {
+    let mapped = dir.join(MAPPED);
+    for retired in retired_generations(dir)? {
+        for (path, _) in entries(&retired)? {
+            if remove_if_unused(&path)? {
+                continue;
+            }
+            fs::create_dir_all(&mapped)?;
+            match fs::hard_link(&path, mapped.join(path.file_name().expect("an entry name"))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        fs::remove_dir_all(retired)?;
+    }
+    match entries(&mapped) {
+        Ok(entries) => entries
+            .iter()
+            .try_for_each(|(path, _)| remove_if_unused(path).map(drop)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn release_unused(dir: &Path) -> io::Result<()> {
+    let lock = open_cache_lock(&dir.join(".locks/budget"))?;
+    lock_within(&lock, BUDGET_WAIT)?;
+    release_unused_locked(dir)
 }
 
 fn open_cache_lock(path: &Path) -> io::Result<fs::File> {
@@ -816,8 +895,7 @@ mod tests {
                     .map(|n| (n, name(&digests[n as usize])))
                     .collect()
             };
-            let first = open(&digests[0]);
-            for digest in &digests[1..4] {
+            for digest in &digests[..4] {
                 open(digest);
             }
             assert_eq!(published(&root), ring(0..4));
@@ -825,18 +903,101 @@ mod tests {
             open(&digests[4]);
             assert_eq!(published(&root), ring(1..5));
             assert!(!root.join(".locks/retired-0").exists());
-
-            // A descriptor to the forgotten entry, as a VMM mapping holds, keeps
-            // its contents. A new request for the blob gets a second copy.
-            assert_eq!(read_all(&first), [0; 4]);
-            let again = open(&digests[0]);
-            assert_ne!(
-                first.metadata().unwrap().ino(),
-                again.metadata().unwrap().ino()
-            );
+            assert!(!root.join(MAPPED).exists());
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_mapped_file_outlives_its_generation_until_it_is_unmapped() {
+        let dir = test_cache_dir();
+        let root = dir.path().to_path_buf();
+        let cache = DaxCache::new(&root)
+            .unwrap()
+            .with_cache_limit(16u64.try_into().unwrap());
+        let (engine, digests) = four_byte_blobs(6).await;
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let open = |index: usize| {
+                cache
+                    .open_blob(&digests[index], 4, engine.as_ref(), &handle)
+                    .unwrap()
+            };
+            let inode = |file: &std::fs::File| file.metadata().unwrap().ino();
+            let mapped = |index: usize| root.join(MAPPED).join(name(&digests[index]));
+            // A descriptor held open stands for a VMM's mapping.
+            let held = open(0);
+            (1..5).for_each(|index| drop(open(index)));
+            assert_eq!(
+                published(&root),
+                (1..5)
+                    .map(|index| (index as u64, name(&digests[index])))
+                    .collect::<Vec<_>>()
+            );
+            assert!(mapped(0).exists() && !mapped(1).exists());
+
+            // A second request shares the file and brings it back into the ring.
+            assert_eq!(inode(&open(0)), inode(&held));
+            assert!(published(&root).contains(&(5, name(&digests[0]))));
+
+            // Once nothing maps the file, its name outside the ring goes with
+            // the next generation to retire.
+            drop(held);
+            open(5);
+            assert!(!mapped(0).exists());
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The kernel behaviour that lets the cache see a VMM's mappings.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mapping_keeps_its_file_in_use_after_the_descriptor_closes() {
+        use std::os::fd::AsRawFd;
+
+        let dir = test_cache_dir();
+        let path = dir.path().join("ab".repeat(32));
+        std::fs::write(&path, b"data").unwrap();
+        let file = DaxCache::open_entry(&path).unwrap();
+        // SAFETY: maps four bytes of a file this test owns, read-only.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        drop(file);
+        assert!(!remove_if_unused(&path).unwrap());
+        // SAFETY: unmaps exactly the mapping made above.
+        assert_eq!(unsafe { libc::munmap(mapping, 4) }, 0);
+        assert!(remove_if_unused(&path).unwrap());
+    }
+
+    #[test]
+    fn a_new_worker_finishes_an_interrupted_rotation() {
+        let dir = test_cache_dir();
+        let retired = dir.path().join(".locks/retired-0");
+        std::fs::create_dir_all(&retired).unwrap();
+        let (used, unused) = ("ab".repeat(32), "cd".repeat(32));
+        std::fs::write(retired.join(&used), b"data").unwrap();
+        std::fs::write(retired.join(&unused), b"data").unwrap();
+        let held = DaxCache::open_entry(&retired.join(&used)).unwrap();
+
+        DaxCache::new(dir.path()).unwrap();
+        assert!(!retired.exists());
+        let mapped = dir.path().join(MAPPED);
+        assert!(mapped.join(&used).exists() && !mapped.join(&unused).exists());
+
+        drop(held);
+        DaxCache::new(dir.path()).unwrap();
+        assert!(!mapped.join(&used).exists());
     }
 
     #[tokio::test]
@@ -911,9 +1072,9 @@ mod tests {
     async fn a_blob_that_cannot_be_published_is_still_served() {
         let dir = test_cache_dir();
         let root = dir.path().to_path_buf();
-        let cache = DaxCache::new(&root).unwrap();
         // A directory cannot be opened as the budget lock.
-        std::fs::create_dir(root.join(".locks/budget")).unwrap();
+        std::fs::create_dir_all(root.join(".locks/budget")).unwrap();
+        let cache = DaxCache::new(&root).unwrap();
         let engine = blob_engine_with_helloworld().await;
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
@@ -1056,14 +1217,17 @@ mod tests {
         std::fs::create_dir(&retired).unwrap();
         std::fs::hard_link(&entry, retired.join("ab".repeat(32))).unwrap();
         std::fs::write(retired.join("01".repeat(32)), b"more").unwrap();
+        let mapped = dir.path().join(MAPPED);
+        std::fs::create_dir(&mapped).unwrap();
+        std::fs::write(mapped.join("02".repeat(32)), b"held").unwrap();
         let staging = dir.path().join(".locks/0.tmp");
         std::fs::hard_link(&entry, &staging).unwrap();
         let stripe_lock = dir.path().join(".locks/0");
         std::fs::write(&stripe_lock, b"").unwrap();
         std::fs::write(dir.path().join(".locks/budget"), b"0 4\n").unwrap();
         let expected = CachePruneStats {
-            entries: 2,
-            logical_bytes: 8,
+            entries: 3,
+            logical_bytes: 12,
             staging_entries: 1,
             staging_logical_bytes: 4,
         };
@@ -1073,7 +1237,7 @@ mod tests {
         );
         assert!(entry.exists() && retired.exists());
         assert_eq!(DaxCache::prune_offline(dir.path(), true).unwrap(), expected);
-        assert!(!entry.exists() && !staging.exists() && !retired.exists());
+        assert!(!entry.exists() && !staging.exists() && !retired.exists() && !mapped.exists());
         assert!(stripe_lock.exists());
         assert!(unrelated.is_file() && symlink.is_symlink() && directory.is_dir());
         assert_eq!(

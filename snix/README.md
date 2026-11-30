@@ -73,14 +73,14 @@ The cache is tmpfs, so it uses RAM or swap, and has no cap by default.
 `--dax-cache-max-bytes` sets one; give every worker in a domain the same value.
 Entries live in four generation directories. New entries, and old ones that are
 requested again, join the newest. Once it holds a quarter of the cap, the oldest
-generation is deleted, so files in use stay and the rest age out.
+generation is deleted, so files requested lately stay and the rest age out.
 
-The cap limits what is kept for sharing, not memory:
+The cap limits what is kept for later guests, not what guests are using:
 
 - Reaching it never fails a request.
-- Eviction removes a file's name, not its contents. A VMM that mapped the file
-  keeps those pages, and the next guest to want it loads a second copy. A cap
-  below what your guests read therefore costs memory.
+- A file that a guest still maps is kept outside the cap, and other guests go on
+  sharing it. It goes when a later eviction, or a worker starting, finds it
+  unmapped.
 - A file larger than the cap is served alone in the cache, with a warning.
 - A file that cannot be added to the cache is served unshared.
 
