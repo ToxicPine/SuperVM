@@ -1,0 +1,52 @@
+Subject: [PATCH] fix(server): report the length of the DESTROY reply
+
+The server answers FUSE_DESTROY but returns a length of zero for it. A
+virtio-fs transport puts that length in the used ring, and Linux then logs
+"virtio-fs: response too short (0)" when the guest unmounts.
+---
+diff --git a/src/api/server/async_io.rs b/src/api/server/async_io.rs
+index 87ce8b1..d5cef47 100644
+--- a/src/api/server/async_io.rs
++++ b/src/api/server/async_io.rs
+@@ -201,10 +201,7 @@ impl<F: AsyncFileSystem + Sync> Server<F> {
+                     self.interrupt(ctx);
+                     Ok(0)
+                 }
+-                x if x == Opcode::Destroy as u32 => {
+-                    self.destroy(ctx);
+-                    Ok(0)
+-                }
++                x if x == Opcode::Destroy as u32 => self.destroy(ctx),
+                 _ => {
+                     ctx.async_reply_error(io::Error::from_raw_os_error(libc::ENOSYS))
+                         .await
+diff --git a/src/api/server/sync_io.rs b/src/api/server/sync_io.rs
+index ba32efb..5b79bc7 100644
+--- a/src/api/server/sync_io.rs
++++ b/src/api/server/sync_io.rs
+@@ -204,10 +204,7 @@ impl<F: FileSystem + Sync> Server<F> {
+                     self.interrupt(ctx);
+                     Ok(0)
+                 }
+-                x if x == Opcode::Destroy as u32 => {
+-                    self.destroy(ctx);
+-                    Ok(0)
+-                }
++                x if x == Opcode::Destroy as u32 => self.destroy(ctx),
+                 _ => ctx.reply_error(io::Error::from_raw_os_error(libc::ENOSYS)),
+             },
+         };
+@@ -1042,11 +1039,9 @@ impl<F: FileSystem + Sync> Server<F> {
+         }
+     }
+ 
+-    pub(super) fn destroy<S: BitmapSlice>(&self, mut ctx: SrvContext<'_, F, S>) {
++    pub(super) fn destroy<S: BitmapSlice>(&self, mut ctx: SrvContext<'_, F, S>) -> Result<usize> {
+         self.fs.destroy();
+-        if let Err(e) = ctx.reply_ok(None::<u8>, None) {
+-            warn!("fuse channel reply destroy failed {:?}", e);
+-        }
++        ctx.reply_ok(None::<u8>, None)
+     }
+ 
+     pub(super) fn ioctl<S: BitmapSlice>(&self, mut ctx: SrvContext<'_, F, S>) -> Result<usize> {

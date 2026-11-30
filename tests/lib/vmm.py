@@ -175,6 +175,9 @@ def sealed_guest(
     /bin/busybox mount -t virtiofs -o ro,dax={dax_mode} nixstore /nix/store
     test "$(/bin/busybox cat {root})" = sealed-guest-fs-test
     {python} /probe.py {port} {mmap_probe_arg}
+    # Unmounting sends FUSE_DESTROY, whose reply the kernel checks like any other.
+    /bin/busybox umount /nix/store
+    if /bin/busybox dmesg | /bin/busybox grep -q "virtio-fs: response too short"; then exit 1; fi
     printf '%s\n' SUPERVM_GUEST_FS_AND_METADATA_PASS
     while true; do /bin/busybox sleep 10; done
     """)

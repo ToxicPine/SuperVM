@@ -21,4 +21,5 @@ workspace. Record the workspace changes in patch 0001.
 
 The Linux package also applies separate dependency patches: `vhost/` corrects
 the SHMEM bit to 22 for vhost 0.16.0, while `fuse-backend-rs/` advertises FUSE
-7.36 for extended init and per-inode DAX fields.
+7.36 for extended init and per-inode DAX fields, and reports the length of its
+`FUSE_DESTROY` reply.

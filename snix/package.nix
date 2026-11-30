@@ -30,30 +30,31 @@ let
 
   depotFor = system: depotForSourceSystem system system;
 
-  # fuse-backend-rs 0.14.0 already implements the FUSE 7.36 INIT_EXT
-  # layout and per-inode DAX bits, but advertises protocol 7.33. Apply the
-  # compatibility correction as a patch to that dependency rather than
-  # modifying Snix's crate override machinery.
-  fuseBackendRsAbiPatch = ./patches/fuse-backend-rs/0001-fix-linux-advertise-FUSE-protocol-7.36.patch;
+  # Corrections to two dependencies, applied to them as patches rather than
+  # by modifying Snix's crate override machinery.
+  dependencyPatches = {
+    # fuse-backend-rs 0.14.0 already implements the FUSE 7.36 INIT_EXT layout
+    # and per-inode DAX bits, but advertises protocol 7.33. It also reports its
+    # DESTROY reply as empty.
+    fuse-backend-rs = [
+      ./patches/fuse-backend-rs/0001-fix-linux-advertise-FUSE-protocol-7.36.patch
+      ./patches/fuse-backend-rs/0002-fix-server-report-the-length-of-the-DESTROY-reply.patch
+    ];
+    vhost = [ ./patches/vhost/0001-vhost_user-fix-SHMEM-protocol-feature-bit-to-22.patch ];
+  };
 
   withVirtioFsAbiPatches =
     package:
     package.override (old: {
       crateOverrides =
         old.crateOverrides
-        // (lib.mapAttrs
-          (
-            crate: patch: prev:
-            let
-              inherited = (old.crateOverrides.${crate} or (_: { })) prev;
-            in
-            inherited // { patches = (inherited.patches or [ ]) ++ [ patch ]; }
-          )
-          {
-            fuse-backend-rs = fuseBackendRsAbiPatch;
-            vhost = ./patches/vhost/0001-vhost_user-fix-SHMEM-protocol-feature-bit-to-22.patch;
-          }
-        );
+        // (lib.mapAttrs (
+          crate: patches: prev:
+          let
+            inherited = (old.crateOverrides.${crate} or (_: { })) prev;
+          in
+          inherited // { patches = (inherited.patches or [ ]) ++ patches; }
+        ) dependencyPatches);
     });
 
   checksFor =
