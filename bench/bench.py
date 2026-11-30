@@ -87,13 +87,14 @@ class Role(StrEnum):
 
 
 class Backing(StrEnum):
-    """What backs a part of a process's memory. Only a VMM's is told apart."""
+    """What backs a part of a process's memory."""
 
     ALL = "all"
     GUEST_RAM = "guest_ram"
     SEALED_KERNEL_TEXT = "sealed_kernel_text"
     SHARED_FILE_CACHE = "shared_file_cache"
     VMM_OWN = "vmm_own"
+    FILE_ENDPOINT_OWN = "file_endpoint_own"
 
 
 @dataclass(frozen=True)
@@ -479,7 +480,12 @@ def parse_smaps(smaps: str) -> Iterator[Mapping]:
             yield Mapping(permissions, path, frozenset(line.split()[1:]), pss_bytes, ksm_bytes)
 
 
-def vmm_backing(mapping: Mapping, file_cache: Path) -> Backing:
+def mapping_backing(role: Role, mapping: Mapping, file_cache: Path) -> Backing:
+    is_guest_ram = mapping.path.startswith("/memfd:crosvm_guest")
+    if role == Role.FILE_ENDPOINT:
+        return Backing.GUEST_RAM if is_guest_ram else Backing.FILE_ENDPOINT_OWN
+    if role != Role.VMM:
+        return Backing.ALL
     if mapping.path.startswith(f"{file_cache}/"):
         return Backing.SHARED_FILE_CACHE
     # A host without names for anonymous mappings leaves sealed text unlabelled.
@@ -487,9 +493,7 @@ def vmm_backing(mapping: Mapping, file_cache: Path) -> Backing:
     is_private_anonymous = mapping.path == "" and mapping.permissions.endswith("p")
     if "crosvm_guest_private" in mapping.path or (is_private_anonymous and "dc" in mapping.flags):
         return Backing.SEALED_KERNEL_TEXT
-    if "memfd:crosvm_guest" in mapping.path:
-        return Backing.GUEST_RAM
-    return Backing.VMM_OWN
+    return Backing.GUEST_RAM if is_guest_ram else Backing.VMM_OWN
 
 
 @dataclass(frozen=True)
@@ -515,7 +519,7 @@ def memory_by_role(cgroup: Cgroup, file_cache: Path) -> tuple[list[RoleMemory], 
             role = role_of(command)
             process_counts[role] = process_counts.get(role, 0) + 1
             for mapping in parse_smaps(smaps):
-                backing = vmm_backing(mapping, file_cache) if role == Role.VMM else Backing.ALL
+                backing = mapping_backing(role, mapping, file_cache)
                 pss_bytes[role, backing] = pss_bytes.get((role, backing), 0) + mapping.pss_bytes
                 if mapping.ksm_bytes is not None:
                     ksm_bytes = (ksm_bytes or 0) + mapping.ksm_bytes

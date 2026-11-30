@@ -103,9 +103,13 @@ A page that KSM merged between four guests counts four times in
 
 `role` is `vmm`, `file_endpoint`, `metadata_endpoint` or `store_daemon`.
 `backing` splits a VMM's memory into `guest_ram`, `sealed_kernel_text`,
-`shared_file_cache` and `vmm_own`; every other role has the single backing
-`all`. PSS divides a shared page among the processes that map it, so merged
-kernel text and shared files shrink per guest as guests are added.
+`shared_file_cache` and `vmm_own`, and a file endpoint's into `guest_ram` and
+`file_endpoint_own`. Every other role has the single backing `all`.
+
+PSS divides a shared page among the processes that map it, so merged kernel text
+and shared files shrink per guest as guests are added. A file endpoint maps its
+guest's RAM to serve requests, so the guest RAM it has touched is divided
+between it and the VMM. A guest's RAM is the sum of both `guest_ram` entries.
 
 ## Failures
 
