@@ -1,0 +1,475 @@
+Subject: [PATCH] castore: resolve directory children as FUSE requests them
+
+Fetching a directory allocated an inode for every entry, and each lookup in
+it copied the whole listing. Keep one shared listing per directory and give
+an entry its inode number when a lookup or a listing first reaches it. An
+entry keeps that number for as long as its directory is cached, as before.
+
+diff --git a/snix/castore/src/fs/inode_tracker.rs b/snix/castore/src/fs/inode_tracker.rs
+index 350742d..898319b 100644
+--- a/snix/castore/src/fs/inode_tracker.rs
++++ b/snix/castore/src/fs/inode_tracker.rs
+@@ -243,6 +243,30 @@ impl InodeTracker {
+         ino
+     }
+ 
++    /// Resolve just this name. A cached directory keeps the number it first
++    /// handed out, even if FORGET has since released the child's inode data.
++    pub fn resolve_child(
++        &mut self,
++        parent: u64,
++        index: usize,
++    ) -> std::io::Result<(u64, Arc<InodeData>)> {
++        let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
++        let dir = self.get(parent).ok_or_else(stale)?;
++        let InodeData::Directory(DirectoryInodeData::Populated(_, attrs, children)) = &*dir else {
++            return Err(stale());
++        };
++        let child = children.get(index).ok_or_else(stale)?;
++        let data = || InodeData::from_node(&child.node, attrs.child(&child.name));
++        if let Some(&ino) = child.ino.get() {
++            if let Some(data) = self.get(ino) {
++                return Ok((ino, data));
++            }
++            self.restore(ino, data());
++        }
++        let ino = *child.ino.get_or_init(|| self.put(data()));
++        Ok((ino, self.get(ino).expect("resolved child inode")))
++    }
++
+     /// Records that the kernel was handed `delta` more references to `ino`,
+     /// e.g. one per successful `lookup` reply or per `readdirplus` entry.
+     ///
+@@ -326,7 +350,7 @@ impl InodeTracker {
+                 // Sweep children the kernel no longer references.
+                 let sweepable: Vec<u64> = children
+                     .iter()
+-                    .map(|(child_ino, _, _)| *child_ino)
++                    .filter_map(|child| child.ino.get().copied())
+                     .filter(|child_ino| !self.lookup_counts.contains_key(child_ino))
+                     .collect();
+                 for child_ino in sweepable {
+@@ -688,21 +712,21 @@ mod tests {
+             no_attrs(),
+         )));
+ 
+-        let kids: Vec<(u64, PathComponent, Node)> = children
++        let kids = children
+             .iter()
+             .enumerate()
+             .map(|(i, &ino)| {
+                 let name = format!("c{i}");
+                 let name: PathComponent = name.as_str().try_into().unwrap();
+-                (
+-                    ino,
++                crate::fs::inodes::DirectoryChild {
++                    ino: ino.into(),
+                     name,
+-                    Node::File {
++                    node: Node::File {
+                         digest: *fixtures::BLOB_A_DIGEST,
+                         size: 0,
+                         executable: false,
+                     },
+-                )
++                }
+             })
+             .collect();
+ 
+diff --git a/snix/castore/src/fs/inodes.rs b/snix/castore/src/fs/inodes.rs
+index 6845214..79b4b7e 100644
+--- a/snix/castore/src/fs/inodes.rs
++++ b/snix/castore/src/fs/inodes.rs
+@@ -1,6 +1,6 @@
+ //! This module contains all the data structures used to track information
+ //! about inodes, which present snix-castore nodes in a filesystem.
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ use crate::{B3Digest, Node, attrs::AttrTree, path::PathComponent};
+ 
+@@ -17,6 +17,14 @@ pub enum InodeData {
+     Directory(DirectoryInodeData),
+ }
+ 
++/// The inode number is assigned when a lookup or listing reaches this name.
++#[derive(Debug)]
++pub struct DirectoryChild {
++    pub name: PathComponent,
++    pub node: Node,
++    pub ino: OnceLock<u64>,
++}
++
+ /// This encodes the two different states of [InodeData::Directory].
+ /// Either the data still is sparse (we only saw a [crate::Node::Directory],
+ /// but didn't fetch the [crate::Directory] struct yet, or we processed a
+@@ -29,8 +37,8 @@ pub enum InodeData {
+ pub enum DirectoryInodeData {
+     /// digest, size, declared attributes
+     Sparse(B3Digest, u64, Arc<AttrTree>),
+-    /// digest, declared attributes, [(child_inode, name, node)]
+-    Populated(B3Digest, Arc<AttrTree>, Vec<(u64, PathComponent, Node)>),
++    /// digest, declared attributes, sorted directory entries
++    Populated(B3Digest, Arc<AttrTree>, Arc<[DirectoryChild]>),
+ }
+ 
+ impl InodeData {
+diff --git a/snix/castore/src/fs/mod.rs b/snix/castore/src/fs/mod.rs
+index cf3183d..c0ba22b 100644
+--- a/snix/castore/src/fs/mod.rs
++++ b/snix/castore/src/fs/mod.rs
+@@ -23,7 +23,7 @@ use self::{
+     file_attr::ROOT_FILE_ATTR,
+     index::{Record, SharedIndex},
+     inode_tracker::InodeTracker,
+-    inodes::{DirectoryInodeData, InodeData},
++    inodes::{DirectoryChild, DirectoryInodeData, InodeData},
+ };
+ use crate::{
+     B3Digest, Node,
+@@ -333,113 +333,50 @@ where
+         self.inode_tracker.read().get(ino).map(|_| ino)
+     }
+ 
+-    /// For a given inode, look up the given directory behind it (from
+-    /// self.inode_tracker), and return its children.
+-    /// The inode_tracker MUST know about this inode already, and it MUST point
+-    /// to a [InodeData::Directory].
+-    /// It is ok if it's a [DirectoryInodeData::Sparse] - in that case, a lookup
+-    /// in self.directory_service is performed, and self.inode_tracker is updated with the
+-    /// [DirectoryInodeData::Populated].
+-    #[allow(clippy::type_complexity)]
++    /// Fetch the sorted listing once. Looking up one name should neither copy
++    /// the listing nor populate the inode tracker with all its siblings.
+     #[instrument(skip(self), err)]
+-    fn get_directory_children(
+-        &self,
+-        ino: u64,
+-    ) -> io::Result<(B3Digest, Vec<(u64, PathComponent, Node)>)> {
+-        let data = self
+-            .inode_tracker
+-            .read()
+-            .get(ino)
+-            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
+-        match *data {
+-            // if it's populated already, return children.
+-            InodeData::Directory(DirectoryInodeData::Populated(
+-                parent_digest,
+-                ref attrs,
+-                ref children,
+-            )) => {
+-                // The kernel may still reference children of this cached
+-                // directory that it has since forgotten, and which we therefore
+-                // evicted. Reinstate their data under the same inode numbers
+-                // before handing them out, so a subsequent getattr/open/read on
+-                // any of them resolves instead of spuriously going stale. Each
+-                // child is restored with what the tree declares for it, exactly
+-                // as when it was first allocated.
+-                let missing = {
+-                    let inode_tracker = self.inode_tracker.read();
+-                    children
+-                        .iter()
+-                        .any(|(child_ino, _, _)| inode_tracker.get(*child_ino).is_none())
+-                };
+-                if missing {
+-                    let mut inode_tracker = self.inode_tracker.write();
+-                    for (child_ino, name, child_node) in children {
+-                        inode_tracker.restore(
+-                            *child_ino,
+-                            InodeData::from_node(child_node, attrs.child(name)),
+-                        );
+-                    }
+-                }
+-
+-                Ok((parent_digest, children.clone()))
+-            }
+-            // if it's sparse, fetch data using directory_service, populate child nodes
+-            // and update it in [self.inode_tracker].
+-            InodeData::Directory(DirectoryInodeData::Sparse(parent_digest, _, ref attrs)) => {
+-                let directory = self
+-                    .tokio_handle
+-                    .block_on(async { self.directory_service.get(&parent_digest).await })
+-                    .map_err(|err| {
+-                        warn!(%err, "error from directory service");
+-                        io::Error::other(err)
+-                    })?
+-                    .ok_or_else(|| {
+-                        warn!(directory.digest=%parent_digest, "directory not found");
+-                        // If the Directory can't be found, this is a hole, bail out.
+-                        io::Error::from_raw_os_error(libc::EIO)
+-                    })?;
+-
+-                // Turn the retrieved directory into a InodeData::Directory(DirectoryInodeData::Populated(..)),
+-                // allocating inodes for the children on the way.
+-                // FUTUREWORK: there's a bunch of cloning going on here, which we can probably avoid.
+-                let children = {
+-                    let mut inode_tracker = self.inode_tracker.write();
+-
+-                    let children: Vec<(u64, PathComponent, Node)> = directory
+-                        .into_nodes()
+-                        .map(|(child_name, child_node)| {
+-                            // Each child is allocated with what the tree
+-                            // declares for it, so an inode is never shared
+-                            // between two nodes carrying different
+-                            // declarations.
+-                            let inode_data =
+-                                InodeData::from_node(&child_node, attrs.child(&child_name));
+-
+-                            let child_ino = inode_tracker.put(inode_data);
+-                            (child_ino, child_name, child_node)
+-                        })
+-                        .collect();
+-
+-                    // replace.
+-                    inode_tracker.replace(
+-                        ino,
+-                        Arc::new(InodeData::Directory(DirectoryInodeData::Populated(
+-                            parent_digest,
+-                            attrs.clone(),
+-                            children.clone(),
+-                        ))),
+-                    );
+-
+-                    children
+-                };
+-
+-                Ok((parent_digest, children))
++    fn get_directory_children(&self, ino: u64) -> io::Result<Arc<[DirectoryChild]>> {
++        let stale = || io::Error::from_raw_os_error(libc::ESTALE);
++        let data = self.inode_tracker.read().get(ino).ok_or_else(stale)?;
++        let (digest, attrs) = match &*data {
++            InodeData::Directory(DirectoryInodeData::Populated(_, _, children)) => {
++                return Ok(children.clone());
+             }
+-            // if the parent inode was not a directory, this doesn't make sense
+-            InodeData::Regular(..) | InodeData::Symlink(_) => {
+-                Err(io::Error::from_raw_os_error(libc::ENOTDIR))
++            InodeData::Directory(DirectoryInodeData::Sparse(digest, _, attrs)) => {
++                (*digest, attrs.clone())
+             }
++            _ => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
++        };
++
++        let directory = self
++            .tokio_handle
++            .block_on(self.directory_service.get(&digest))
++            .map_err(io::Error::other)?
++            .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
++        let mut tracker = self.inode_tracker.write();
++        // A concurrent fetch can win while this one waits for the store.
++        let current = tracker.get(ino).ok_or_else(stale)?;
++        if let InodeData::Directory(DirectoryInodeData::Populated(_, _, children)) = &*current {
++            return Ok(children.clone());
+         }
++        let children: Arc<[_]> = directory
++            .into_nodes()
++            .map(|(name, node)| DirectoryChild {
++                name,
++                node,
++                ino: Default::default(),
++            })
++            .collect();
++        tracker.replace(
++            ino,
++            Arc::new(InodeData::Directory(DirectoryInodeData::Populated(
++                digest,
++                attrs,
++                children.clone(),
++            ))),
++        );
++        Ok(children)
+     }
+ 
+     /// This will turn a lookup request for a name in the root to a ino and
+@@ -934,44 +871,25 @@ where
+                 .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE));
+         }
+ 
+-        // This goes from a parent inode to a node.
+-        let ino = if parent == ROOT_ID {
+-            // If the parent is [ROOT_ID], we need to check [self.root_nodes] (fetching from a [RootNode] provider if needed)
+-            self.name_in_root_to_ino_and_data(&name)?.0
++        let (ino, inode_data) = if parent == ROOT_ID {
++            let (ino, _) = self.name_in_root_to_ino_and_data(&name)?;
++            let mut tracker = self.inode_tracker.write();
++            let data = tracker
++                .get(ino)
++                .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
++            tracker.increment_lookup(ino, 1);
++            (ino, data)
+         } else {
+-            // else the parent must be a directory, otherwise we would never come up with this request.
+-            // Lookup the parent in [self.inode_tracker] (which must be a [InodeData::Directory]), and find the child with that name.
+-            let (parent_digest, children) = self.get_directory_children(parent)?;
+-
+-            Span::current().record("directory.digest", parent_digest.to_string());
+-            // Search for that name in the list of children (which we know are sorted)
+-            // and return the FileAttrs.
+-            let idx = children
+-                .binary_search_by_key(&&name, |(_, n, _)| n)
+-                .map_err(|_| {
+-                    // Child not found, return ENOENT.
+-                    io::Error::from_raw_os_error(libc::ENOENT)
+-                })?;
+-
+-            children[idx].0
++            let children = self.get_directory_children(parent)?;
++            let index = children
++                .binary_search_by(|child| child.name.cmp(&name))
++                .map_err(|_| io::Error::from_raw_os_error(libc::ENOENT))?;
++            let mut tracker = self.inode_tracker.write();
++            let (ino, data) = tracker.resolve_child(parent, index)?;
++            tracker.increment_lookup(ino, 1);
++            (ino, data)
+         };
+ 
+-        // The tracker is the authority on what this inode is: it holds the
+-        // declarations the inode was allocated with, which cannot be recovered
+-        // from the [Node] alone. A request for an inode we no longer track is
+-        // stale.
+-        let inode_data = self
+-            .inode_tracker
+-            .read()
+-            .get(ino)
+-            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
+-
+-        debug!(inode_data=?&inode_data, ino=ino, "Some");
+-
+-        // We are about to hand the kernel an Entry for this inode, which adds
+-        // one to its lookup count; a later FORGET draws it back down.
+-        self.inode_tracker.write().increment_lookup(ino, 1);
+-
+         Ok(self.inode_data_to_fuse_entry(&inode_data, ino))
+     }
+ 
+@@ -1124,18 +1042,16 @@ where
+         }
+ 
+         // Non root-node case: lookup the children, or return an error if it's not a directory.
+-        let (parent_digest, children) = self.get_directory_children(inode)?;
+-        Span::current().record("directory.digest", parent_digest.to_string());
++        let children = self.get_directory_children(inode)?;
+ 
+-        for (i, (ino, child_name, child_node)) in
+-            children.into_iter().skip(offset as usize).enumerate()
+-        {
++        for (i, child) in children.iter().enumerate().skip(offset as usize) {
++            let (ino, _) = self.inode_tracker.write().resolve_child(inode, i)?;
+             // the second parameter will become the "offset" parameter on the next call.
+             let written = add_entry(fuse_backend_rs::api::filesystem::DirEntry {
+                 ino,
+-                offset: offset + (i as u64) + 1,
+-                type_: node_to_dirent_type(&child_node),
+-                name: child_name.as_ref(),
++                offset: i as u64 + 1,
++                type_: node_to_dirent_type(&child.node),
++                name: child.name.as_ref(),
+             })?;
+             // If the buffer is full, add_entry will return `Ok(0)`.
+             if written == 0 {
+@@ -1273,36 +1189,31 @@ where
+         }
+ 
+         // Non root-node case: lookup the children, or return an error if it's not a directory.
+-        let (parent_digest, children) = self.get_directory_children(inode)?;
+-        Span::current().record("directory.digest", parent_digest.to_string());
+-
+-        for (i, (ino, name, child_node)) in children.into_iter().skip(offset as usize).enumerate() {
+-            // Read the child back out of the tracker rather than rebuilding it
+-            // from the [Node]: the declarations it was allocated with are not
+-            // recoverable from the node.
+-            let inode_data = self
+-                .inode_tracker
+-                .read()
+-                .get(ino)
+-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
+-
++        let children = self.get_directory_children(inode)?;
++
++        for (i, child) in children.iter().enumerate().skip(offset as usize) {
++            let (ino, inode_data) = {
++                let mut tracker = self.inode_tracker.write();
++                let child = tracker.resolve_child(inode, i)?;
++                tracker.increment_lookup(child.0, 1);
++                child
++            };
+             // the second parameter will become the "offset" parameter on the next call.
+             let written = add_entry(
+                 fuse_backend_rs::api::filesystem::DirEntry {
+                     ino,
+-                    offset: offset + (i as u64) + 1,
+-                    type_: node_to_dirent_type(&child_node),
+-                    name: name.as_ref(),
++                    offset: i as u64 + 1,
++                    type_: node_to_dirent_type(&child.node),
++                    name: child.name.as_ref(),
+                 },
+                 self.inode_data_to_fuse_entry(&inode_data, ino),
+-            )?;
+-            // If the buffer is full, add_entry will return `Ok(0)`.
+-            if written == 0 {
++            );
++            // Undo the tentative lookup if this entry did not reach the kernel.
++            if !matches!(written, Ok(n) if n > 0) {
++                self.inode_tracker.write().forget(ino, 1);
++                written?;
+                 break;
+             }
+-            // readdirplus hands the kernel an Entry for each returned name, just
+-            // like lookup, so each adds one to that inode's lookup count.
+-            self.inode_tracker.write().increment_lookup(ino, 1);
+         }
+ 
+         Ok(())
+@@ -2094,6 +2005,51 @@ mod tests {
+         (rt, fs)
+     }
+ 
++    #[test]
++    fn missing_name_does_not_allocate_sibling_inodes() {
++        let (_rt, fs) = make_fs_with_dir();
++        let ctx = Context::default();
++        let parent = fs
++            .lookup(&ctx, ROOT_ID, &std::ffi::CString::new(DIR_NAME).unwrap())
++            .unwrap()
++            .inode;
++        assert_eq!(
++            fs.lookup(&ctx, parent, c"missing")
++                .unwrap_err()
++                .raw_os_error(),
++            Some(libc::ENOENT)
++        );
++        let children = fs.get_directory_children(parent).unwrap();
++        assert!(!children.is_empty());
++        assert!(children.iter().all(|child| child.ino.get().is_none()));
++        let name = std::ffi::CString::new(children[0].name.as_ref()).unwrap();
++        let ino = fs.lookup(&ctx, parent, &name).unwrap().inode;
++        fs.forget(&ctx, ino, 1);
++        assert_eq!(fs.lookup(&ctx, parent, &name).unwrap().inode, ino);
++    }
++
++    #[test]
++    fn full_readdirplus_buffer_does_not_pin_child() {
++        let (_rt, fs) = make_fs_with_dir();
++        let ctx = Context::default();
++        let name = std::ffi::CString::new(DIR_NAME).unwrap();
++        let parent = fs.lookup(&ctx, ROOT_ID, &name).unwrap().inode;
++
++        let mut first_child = None;
++        fs.readdirplus(&ctx, parent, 0, 4096, 0, &mut |dirent, _| {
++            first_child = Some(dirent.ino);
++            Ok(0)
++        })
++        .unwrap();
++
++        fs.forget(&ctx, parent, 1);
++        let child = first_child.expect("directory must have a child");
++        assert_eq!(
++            fs.getattr(&ctx, child, None).unwrap_err().raw_os_error(),
++            Some(libc::ESTALE)
++        );
++    }
++
+     /// Enumerating a directory allocates inodes for its children without taking
+     /// a reference on them (readdir hands out d_ino but no Entry). Forgetting
+     /// the directory must therefore reclaim those never-looked-up children,

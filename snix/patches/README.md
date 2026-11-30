@@ -9,6 +9,7 @@ both Linux architectures.
 | 0002  | Castore filesystem, inode leases, DAX backing hook and shared index reader |
 | 0003  | Closure snapshots and a read-only Nix protocol over any store view         |
 | 0004  | Storage commands, verified closure ingestion and virtio-fs CLI             |
+| 0005  | Directory inodes allocated as lookups and listings reach them              |
 
 Apply the complete numbered series in order.
 
