@@ -16,11 +16,21 @@ that is invisible to every other guest.
 
 ## Why this exists
 
-To fit more independent VMs on one host by sharing the parts they have in
-common, while keeping their writable memory and state private. Sharing is
-explicit: whoever runs the host decides which files are shared and which guests
-share them, and those pages are mapped directly rather than found by scanning
-guest memory for duplicates.
+VM and container design is a search for better trades between isolation and
+cost. For a provider of personal agents, such as Meta's Muse or OpenAI's Dots,
+memory is the cost that limits how many fit on a server. Each agent's computer
+is mostly idle, so guests can take turns on the CPUs, but an idle guest still
+occupies its memory.
+
+Much of that memory is duplicated between VMs on the same server: each holds its
+own copy of the same kernel and files. Keeping one copy for all of them is easy
+when the VMs are identical and hard when they differ. Personal agents' computers
+differ, because each installs and runs what its owner needs. SuperVM
+deduplicates what differing guests still have in common: each runs its own NixOS
+configuration, and they share the store files they both use.
+
+It also chooses what is shared: per file, plus read-only kernel text. Guests
+share what they could all read anyway and keep secret-dependent code private.
 
 ## Why it is so efficient
 
